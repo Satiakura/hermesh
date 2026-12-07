@@ -1000,6 +1000,9 @@ public nonisolated struct Hermesh_Relay_V1_Wake: Sendable {
   /// Its last rings, newest first.
   public var recent: [Hermesh_Relay_V1_WakeRing] = []
 
+  /// Opaque configuration identity, unchanged by rings; absent on old relays.
+  public var revision: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1076,6 +1079,8 @@ public nonisolated struct Hermesh_Relay_V1_ListWakesResponse: Sendable {
   // methods supported on all messages.
 
   public var wakes: [Hermesh_Relay_V1_Wake] = []
+
+  public var supportsCheckExact: Bool = false
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1188,6 +1193,26 @@ public nonisolated struct Hermesh_Relay_V1_CheckWakeResponse: Sendable {
   fileprivate var _check: Hermesh_Relay_V1_WakeCheck? = nil
 }
 
+public nonisolated struct Hermesh_Relay_V1_CheckWakeExactRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var clientID: String = String()
+
+  public var name: String = String()
+
+  public var expectedRevision: String = String()
+
+  public var grantID: String = String()
+
+  public var grantVersion: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Hermesh_Relay_V1_ClearWakeRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1203,6 +1228,36 @@ public nonisolated struct Hermesh_Relay_V1_ClearWakeRequest: Sendable {
 }
 
 public nonisolated struct Hermesh_Relay_V1_ClearWakeResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Hermesh_Relay_V1_ClearWakeExactRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var clientID: String = String()
+
+  public var name: String = String()
+
+  public var expectedRevision: String = String()
+
+  public var grantID: String = String()
+
+  public var grantVersion: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Hermesh_Relay_V1_ClearWakeExactResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -3474,7 +3529,7 @@ nonisolated extension Hermesh_Relay_V1_MachineUpdate: SwiftProtobuf.Message, Swi
         var hadOneofValue = false
         if let current = self.update {
           hadOneofValue = true
-          if case .rootChain(let m) = current {v = m}
+          if case .rootChain(let m) = current {v = m; self.update = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -3487,7 +3542,7 @@ nonisolated extension Hermesh_Relay_V1_MachineUpdate: SwiftProtobuf.Message, Swi
         var hadOneofValue = false
         if let current = self.update {
           hadOneofValue = true
-          if case .revocations(let m) = current {v = m}
+          if case .revocations(let m) = current {v = m; self.update = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -3500,7 +3555,7 @@ nonisolated extension Hermesh_Relay_V1_MachineUpdate: SwiftProtobuf.Message, Swi
         var hadOneofValue = false
         if let current = self.update {
           hadOneofValue = true
-          if case .machineCert(let m) = current {v = m}
+          if case .machineCert(let m) = current {v = m; self.update = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -3513,7 +3568,7 @@ nonisolated extension Hermesh_Relay_V1_MachineUpdate: SwiftProtobuf.Message, Swi
         var hadOneofValue = false
         if let current = self.update {
           hadOneofValue = true
-          if case .pushTargets(let m) = current {v = m}
+          if case .pushTargets(let m) = current {v = m; self.update = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -3526,7 +3581,7 @@ nonisolated extension Hermesh_Relay_V1_MachineUpdate: SwiftProtobuf.Message, Swi
         var hadOneofValue = false
         if let current = self.update {
           hadOneofValue = true
-          if case .grants(let m) = current {v = m}
+          if case .grants(let m) = current {v = m; self.update = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -3539,7 +3594,7 @@ nonisolated extension Hermesh_Relay_V1_MachineUpdate: SwiftProtobuf.Message, Swi
         var hadOneofValue = false
         if let current = self.update {
           hadOneofValue = true
-          if case .syncTargets(let m) = current {v = m}
+          if case .syncTargets(let m) = current {v = m; self.update = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
@@ -3822,7 +3877,7 @@ nonisolated extension Hermesh_Relay_V1_GetLatestGrantResponse: SwiftProtobuf.Mes
 
 nonisolated extension Hermesh_Relay_V1_Wake: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Wake"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}client_id\0\u{1}name\0\u{1}url\0\u{1}state\0\u{1}reason\0\u{3}last_ring_at\0\u{3}last_status\0\u{1}waiting\0\u{1}recent\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}client_id\0\u{1}name\0\u{1}url\0\u{1}state\0\u{1}reason\0\u{3}last_ring_at\0\u{3}last_status\0\u{1}waiting\0\u{1}recent\0\u{1}revision\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3839,6 +3894,7 @@ nonisolated extension Hermesh_Relay_V1_Wake: SwiftProtobuf.Message, SwiftProtobu
       case 7: try { try decoder.decodeSingularInt32Field(value: &self.lastStatus) }()
       case 8: try { try decoder.decodeSingularUInt32Field(value: &self.waiting) }()
       case 9: try { try decoder.decodeRepeatedMessageField(value: &self.recent) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.revision) }()
       default: break
       }
     }
@@ -3876,6 +3932,9 @@ nonisolated extension Hermesh_Relay_V1_Wake: SwiftProtobuf.Message, SwiftProtobu
     if !self.recent.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.recent, fieldNumber: 9)
     }
+    if !self.revision.isEmpty {
+      try visitor.visitSingularStringField(value: self.revision, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -3889,6 +3948,7 @@ nonisolated extension Hermesh_Relay_V1_Wake: SwiftProtobuf.Message, SwiftProtobu
     if lhs.lastStatus != rhs.lastStatus {return false}
     if lhs.waiting != rhs.waiting {return false}
     if lhs.recent != rhs.recent {return false}
+    if lhs.revision != rhs.revision {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4015,7 +4075,7 @@ nonisolated extension Hermesh_Relay_V1_ListWakesRequest: SwiftProtobuf.Message, 
 
 nonisolated extension Hermesh_Relay_V1_ListWakesResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ListWakesResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}wakes\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}wakes\0\u{3}supports_check_exact\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4024,6 +4084,7 @@ nonisolated extension Hermesh_Relay_V1_ListWakesResponse: SwiftProtobuf.Message,
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeRepeatedMessageField(value: &self.wakes) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.supportsCheckExact) }()
       default: break
       }
     }
@@ -4033,11 +4094,15 @@ nonisolated extension Hermesh_Relay_V1_ListWakesResponse: SwiftProtobuf.Message,
     if !self.wakes.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.wakes, fieldNumber: 1)
     }
+    if self.supportsCheckExact != false {
+      try visitor.visitSingularBoolField(value: self.supportsCheckExact, fieldNumber: 2)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Hermesh_Relay_V1_ListWakesResponse, rhs: Hermesh_Relay_V1_ListWakesResponse) -> Bool {
     if lhs.wakes != rhs.wakes {return false}
+    if lhs.supportsCheckExact != rhs.supportsCheckExact {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4216,6 +4281,56 @@ nonisolated extension Hermesh_Relay_V1_CheckWakeResponse: SwiftProtobuf.Message,
   }
 }
 
+nonisolated extension Hermesh_Relay_V1_CheckWakeExactRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".CheckWakeExactRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}client_id\0\u{1}name\0\u{3}expected_revision\0\u{3}grant_id\0\u{3}grant_version\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.clientID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.expectedRevision) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.grantID) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.grantVersion) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.clientID.isEmpty {
+      try visitor.visitSingularStringField(value: self.clientID, fieldNumber: 1)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 2)
+    }
+    if !self.expectedRevision.isEmpty {
+      try visitor.visitSingularStringField(value: self.expectedRevision, fieldNumber: 3)
+    }
+    if !self.grantID.isEmpty {
+      try visitor.visitSingularStringField(value: self.grantID, fieldNumber: 4)
+    }
+    if self.grantVersion != 0 {
+      try visitor.visitSingularUInt64Field(value: self.grantVersion, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Hermesh_Relay_V1_CheckWakeExactRequest, rhs: Hermesh_Relay_V1_CheckWakeExactRequest) -> Bool {
+    if lhs.clientID != rhs.clientID {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.expectedRevision != rhs.expectedRevision {return false}
+    if lhs.grantID != rhs.grantID {return false}
+    if lhs.grantVersion != rhs.grantVersion {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Hermesh_Relay_V1_ClearWakeRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ClearWakeRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}client_id\0\u{1}name\0")
@@ -4265,6 +4380,75 @@ nonisolated extension Hermesh_Relay_V1_ClearWakeResponse: SwiftProtobuf.Message,
   }
 
   public static func ==(lhs: Hermesh_Relay_V1_ClearWakeResponse, rhs: Hermesh_Relay_V1_ClearWakeResponse) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Hermesh_Relay_V1_ClearWakeExactRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ClearWakeExactRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}client_id\0\u{1}name\0\u{3}expected_revision\0\u{3}grant_id\0\u{3}grant_version\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.clientID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.expectedRevision) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.grantID) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.grantVersion) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.clientID.isEmpty {
+      try visitor.visitSingularStringField(value: self.clientID, fieldNumber: 1)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 2)
+    }
+    if !self.expectedRevision.isEmpty {
+      try visitor.visitSingularStringField(value: self.expectedRevision, fieldNumber: 3)
+    }
+    if !self.grantID.isEmpty {
+      try visitor.visitSingularStringField(value: self.grantID, fieldNumber: 4)
+    }
+    if self.grantVersion != 0 {
+      try visitor.visitSingularUInt64Field(value: self.grantVersion, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Hermesh_Relay_V1_ClearWakeExactRequest, rhs: Hermesh_Relay_V1_ClearWakeExactRequest) -> Bool {
+    if lhs.clientID != rhs.clientID {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.expectedRevision != rhs.expectedRevision {return false}
+    if lhs.grantID != rhs.grantID {return false}
+    if lhs.grantVersion != rhs.grantVersion {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Hermesh_Relay_V1_ClearWakeExactResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ClearWakeExactResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Hermesh_Relay_V1_ClearWakeExactResponse, rhs: Hermesh_Relay_V1_ClearWakeExactResponse) -> Bool {
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

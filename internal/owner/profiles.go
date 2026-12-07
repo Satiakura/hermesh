@@ -54,6 +54,12 @@ type Device struct {
 	screenSrv     *http.Server
 	screenPort    uint32
 	screenTickets map[string]screenTicket
+
+	herSkillArchiveMu sync.Mutex
+	herSkillArchive   *mobileHerSkillArchiveProof
+	herFamilyArchives mobileHerFamilyProofs
+	herWebSearchKey   *mobileHerWebSearchKeyProof // guarded by mu
+	herModelKey       *mobileHerModelKeyProof     // guarded by mu
 }
 
 // Open opens the device's profiles under cfg.DataDir, and an empty one to
@@ -192,6 +198,7 @@ func (d *Device) setCurrent(id string) error {
 		return err
 	}
 	d.current = id
+	d.herModelKey = nil
 	return nil
 }
 
@@ -257,6 +264,12 @@ func (d *Device) Close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, o := range d.profiles {
+		o.mu.Lock()
+		if run := o.erasing; run != nil && run.timer != nil {
+			run.timer.Stop()
+			o.erasing = nil
+		}
+		o.mu.Unlock()
 		o.closeConsole()
 		o.flushDirtyProjections(true)
 		o.st.db.Close()
@@ -280,7 +293,10 @@ func (d *Device) SetCellularOnly(v bool) {
 }
 
 func (d *Device) Pause() {
-	o := d.owner()
+	d.mu.Lock()
+	d.herModelKey = nil
+	o := d.profiles[d.current]
+	d.mu.Unlock()
 	o.flushDirtyProjections(false)
 	o.rep.pause()
 	o.keepRelay()

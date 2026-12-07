@@ -21,9 +21,70 @@ pub trait CredentialStore: Send + Sync {
     fn get(&self, provider: &str) -> Result<Option<String>, String>;
     fn set(&self, provider: &str, key: &str) -> Result<(), String>;
     fn delete(&self, provider: &str) -> Result<(), String>;
+    /// Called while Her's process-wide write lock is held. A store that can lock its persistent
+    /// state across separate processes should keep that lock from the comparison through the write.
+    fn update_if(&self, provider: &str, prior: &KeyFingerprint, replacement: Option<&str>) -> Result<bool, String> {
+        if KeyFingerprint::of(self.get(provider)?.as_deref()) != *prior {
+            return Ok(false);
+        }
+        match replacement {
+            Some(key) => self.set(provider, key)?,
+            None => self.delete(provider)?,
+        }
+        Ok(true)
+    }
 }
 
 static STORE: OnceLock<Box<dyn CredentialStore>> = OnceLock::new();
+/// Existing and guarded writers share this lock. Only names explicitly inspected through
+/// `edit_stamp` need an epoch, to catch same-process changes even if the original key is restored.
+static WRITES: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(PartialEq, Eq)]
+pub struct KeyFingerprint(Option<[u8; 32]>);
+
+impl KeyFingerprint {
+    fn of(key: Option<&str>) -> Self {
+        Self(key.map(|key| ring::digest::digest(&ring::digest::SHA256, key.as_bytes()).as_ref().try_into().unwrap()))
+    }
+}
+
+/// Opaque in-process snapshot of one saved entry. It contains no plaintext key.
+#[derive(PartialEq, Eq)]
+pub struct EditStamp {
+    fingerprint: KeyFingerprint,
+    epoch: u64,
+}
+
+impl EditStamp {
+    pub fn has_key(&self) -> bool {
+        self.fingerprint.0.is_some()
+    }
+}
+
+pub fn edit_stamp(provider: &str) -> Result<EditStamp, String> {
+    check_provider(provider)?;
+    let mut writes = WRITES.lock();
+    let store = STORE.get().ok_or("no credential store is available")?;
+    // Read the store directly; cached "missing" and a failed read are not an exact snapshot.
+    let fingerprint = KeyFingerprint::of(store.get(provider)?.as_deref());
+    Ok(EditStamp { fingerprint, epoch: *writes.entry(provider.to_string()).or_default() })
+}
+
+/// Rechecks the exact persisted key during the write. Her serializes its writers across
+/// processes too; external tools that write directly to Keychain do not take Her's lock.
+pub fn update_if_unchanged(provider: &str, stamp: &EditStamp, replacement: Option<&str>) -> Result<bool, String> {
+    check_provider(provider)?;
+    let replacement = replacement.map(checked_key).transpose()?;
+    let mut writes = WRITES.lock();
+    let store = STORE.get().ok_or("no credential store is available")?;
+    if writes.get(provider) != Some(&stamp.epoch) || !store.update_if(provider, &stamp.fingerprint, replacement)? {
+        return Ok(false);
+    }
+    wrote(&mut writes, provider, replacement);
+    Ok(true)
+}
+
 /// Provider → key (or its absence), read at most once per process.
 static CACHE: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -86,7 +147,10 @@ pub fn default_store(file: PathBuf) -> Option<Box<dyn CredentialStore>> {
     match std::env::var("HER_CREDENTIAL_STORE").as_deref() {
         Ok("none") => None,
         Ok("file") => Some(Box::new(FileStore { path: file })),
-        _ if cfg!(target_os = "macos") => Some(Box::new(KeychainStore)),
+        _ if cfg!(target_os = "macos") => Some(Box::new(KeychainStore {
+            // The account in Keychain is shared between Her homes, as is this lock.
+            lock: std::env::home_dir()?.join("Library/Caches/Her/keychain.lock"),
+        })),
         _ => Some(Box::new(FileStore { path: file })),
     }
 }
@@ -99,6 +163,11 @@ pub fn store_name() -> Option<&'static str> {
 pub fn get(provider: &str) -> Option<String> {
     let store = STORE.get()?;
     notice_changes();
+    if let Some(cached) = CACHE.lock().get(provider) {
+        return cached.clone();
+    }
+    // A cache miss must not republish the key that a concurrent writer just replaced.
+    let _reading = WRITES.lock();
     if let Some(cached) = CACHE.lock().get(provider) {
         return cached.clone();
     }
@@ -121,6 +190,15 @@ pub fn forget(provider: &str) {
 
 pub fn set(provider: &str, key: &str) -> Result<(), String> {
     check_provider(provider)?;
+    let key = checked_key(key)?;
+    let mut writes = WRITES.lock();
+    let store = STORE.get().ok_or("no credential store is available")?;
+    store.set(provider, key)?;
+    wrote(&mut writes, provider, Some(key));
+    Ok(())
+}
+
+fn checked_key(key: &str) -> Result<&str, String> {
     let key = key.trim();
     if key.is_empty() {
         return Err("the key is empty".into());
@@ -128,20 +206,24 @@ pub fn set(provider: &str, key: &str) -> Result<(), String> {
     if key.contains(['\n', '\r', '\0']) {
         return Err("the key must be one line".into());
     }
-    let store = STORE.get().ok_or("no credential store is available")?;
-    store.set(provider, key)?;
-    CACHE.lock().insert(provider.to_string(), Some(key.to_string()));
-    touch_stamp();
-    Ok(())
+    Ok(key)
 }
 
 pub fn delete(provider: &str) -> Result<(), String> {
     check_provider(provider)?;
+    let mut writes = WRITES.lock();
     let store = STORE.get().ok_or("no credential store is available")?;
     store.delete(provider)?;
-    CACHE.lock().insert(provider.to_string(), None);
-    touch_stamp();
+    wrote(&mut writes, provider, None);
     Ok(())
+}
+
+fn wrote(writes: &mut HashMap<String, u64>, provider: &str, key: Option<&str>) {
+    if let Some(epoch) = writes.get_mut(provider) {
+        *epoch += 1;
+    }
+    CACHE.lock().insert(provider.to_string(), key.map(str::to_string));
+    touch_stamp();
 }
 
 fn check_provider(provider: &str) -> Result<(), String> {
@@ -152,7 +234,9 @@ fn check_provider(provider: &str) -> Result<(), String> {
 }
 
 /// The macOS login keychain: generic passwords with service `her` and the provider as account.
-pub struct KeychainStore;
+pub struct KeychainStore {
+    lock: PathBuf,
+}
 
 const SECURITY: &str = "/usr/bin/security";
 const SERVICE: &str = "her";
@@ -178,11 +262,53 @@ impl CredentialStore for KeychainStore {
     }
 
     fn set(&self, provider: &str, key: &str) -> Result<(), String> {
+        let _writing = lock_file(&self.lock)?;
+        self.write_password(provider, key, true)
+    }
+
+    fn update_if(&self, provider: &str, prior: &KeyFingerprint, replacement: Option<&str>) -> Result<bool, String> {
+        let _writing = lock_file(&self.lock)?;
+        if KeyFingerprint::of(self.get(provider)?.as_deref()) != *prior {
+            return Ok(false);
+        }
+        match replacement {
+            // Without `-U`, Security only inserts: an external writer racing beyond our
+            // comparison wins, and its key is never overwritten.
+            Some(key) if prior.0.is_none() => match self.write_password(provider, key, false) {
+                Err(_) if self.get(provider)?.is_some() => return Ok(false),
+                other => other?,
+            },
+            Some(key) => self.write_password(provider, key, true)?,
+            None => self.delete_password(provider)?,
+        }
+        Ok(true)
+    }
+
+    fn delete(&self, provider: &str) -> Result<(), String> {
+        let _writing = lock_file(&self.lock)?;
+        self.delete_password(provider)
+    }
+}
+
+impl KeychainStore {
+    fn delete_password(&self, provider: &str) -> Result<(), String> {
+        let out = std::process::Command::new(SECURITY)
+            .args(["delete-generic-password", "-s", SERVICE, "-a", provider])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run {SECURITY}: {e}"))?;
+        match out.status.code() {
+            Some(0 | NOT_FOUND) => Ok(()),
+            _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        }
+    }
+    fn write_password(&self, provider: &str, key: &str, replace: bool) -> Result<(), String> {
         use std::io::Write as _;
         // `security -i` reads commands from stdin, so the key is not in any process's arguments.
         let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let update = if replace { " -U" } else { "" };
         let command = format!(
-            "add-generic-password -U -s {SERVICE} -a {provider} -l {} -w {}\n",
+            "add-generic-password{update} -s {SERVICE} -a {provider} -l {} -w {}\n",
             quote(&format!("her: {provider}")),
             quote(key)
         );
@@ -205,17 +331,19 @@ impl CredentialStore for KeychainStore {
         Ok(())
     }
 
-    fn delete(&self, provider: &str) -> Result<(), String> {
-        let out = std::process::Command::new(SECURITY)
-            .args(["delete-generic-password", "-s", SERVICE, "-a", provider])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run {SECURITY}: {e}"))?;
-        match out.status.code() {
-            Some(0 | NOT_FOUND) => Ok(()),
-            _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        }
+}
+
+fn lock_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock().map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
 }
 
 /// A TOML file of `provider = "key"` lines, readable only by its owner.
@@ -236,17 +364,7 @@ impl FileStore {
     /// until the file returned is dropped: each reads the keys, changes one and writes them back,
     /// and two at once would lose one change.
     fn lock(&self) -> Result<std::fs::File, String> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let path = self.path.with_extension("lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        file.lock().map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(file)
+        lock_file(&self.path.with_extension("lock"))
     }
 
     fn write(&self, table: &toml::Table) -> Result<(), String> {
@@ -291,6 +409,21 @@ impl CredentialStore for FileStore {
             self.write(&table)?;
         }
         Ok(())
+    }
+
+    fn update_if(&self, provider: &str, prior: &KeyFingerprint, replacement: Option<&str>) -> Result<bool, String> {
+        let _writing = self.lock()?;
+        let mut table = self.read()?;
+        let key = table.get(provider).map(|v| v.as_str().ok_or("invalid saved credential")).transpose()?;
+        if KeyFingerprint::of(key) != *prior {
+            return Ok(false);
+        }
+        match replacement {
+            Some(key) => { table.insert(provider.to_string(), toml::Value::String(key.to_string())); }
+            None => { table.remove(provider); }
+        }
+        self.write(&table)?;
+        Ok(true)
     }
 }
 

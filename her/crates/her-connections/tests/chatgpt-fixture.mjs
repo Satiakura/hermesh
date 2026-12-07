@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 export const root = path.resolve(import.meta.dirname, "../../..");
-export const her = path.join(root, "target/debug/her");
+export const her = path.join(process.env.CARGO_TARGET_DIR ?? path.join(root, "target"),
+  "debug", process.platform === "win32" ? "her.exe" : "her");
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export async function until(check, label, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -136,7 +137,8 @@ export async function fixture() {
   for (const key of Object.keys(env)) if (key.endsWith("_API_KEY") || key === "HER_MODEL") delete env[key];
   const children = [];
   function processFor(args) {
-    const child = spawn(her, args, { cwd: work, env, stdio: ["pipe", "pipe", "pipe"] }); children.push(child);
+    const child = spawn(her, args, { cwd: work, env, stdio: ["pipe", "pipe", "pipe"] });
+    children.push({ child, closed: new Promise(resolve => child.once("close", resolve)) });
     const result = { out: "", err: "", child, done: null };
     child.stdout.on("data", b => result.out += b); child.stderr.on("data", b => result.err += b);
     result.done = new Promise((resolve, reject) => { child.on("error", reject); child.on("exit", code => resolve({ code, out: result.out, err: result.err })); });
@@ -165,6 +167,11 @@ export async function fixture() {
     return { call, child: p.child };
   }
   return { work, home, base, env, state, cli, processFor, authorize, login, kernel,
-    async close() { for (const c of children) if (c.exitCode === null) c.kill(); server.closeAllConnections(); await new Promise(r => server.close(r)); fs.rmSync(work, { recursive: true, force: true }); },
+    async close() {
+      for (const { child } of children) if (child.exitCode === null && child.signalCode === null) child.kill();
+      server.closeAllConnections();
+      await Promise.all([new Promise(r => server.close(r)), ...children.map(({ closed }) => closed)]);
+      fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    },
   };
 }

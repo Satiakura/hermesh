@@ -124,6 +124,10 @@ pub(crate) struct AgentLink {
 }
 
 impl AgentLink {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     fn tree(&self) -> Result<Arc<AgentTree>, ToolError> {
         self.tree.upgrade().ok_or_else(|| ToolError::Failed("the session is closing".into()))
     }
@@ -183,6 +187,7 @@ struct TreeState {
 
 struct Agent {
     id: String,
+    session: Weak<Session>,
     name: String,
     /// What the user sees for it.
     description: String,
@@ -406,6 +411,25 @@ impl AgentTree {
             return false;
         };
         send_now(&agent.ops, Op::Interrupt);
+        true
+    }
+
+    /// Cancel only the live task whose identity the user saw. The tree lock excludes retiring
+    /// or redirecting the child while its own state lock excludes a change of active task.
+    pub(crate) fn stop_exact_task(&self, agent_id: &str, task_id: &str) -> bool {
+        let state = self.state.lock();
+        let mut matching = state.agents.iter().filter(|a| a.id == agent_id);
+        let Some(agent) = matching.next() else { return false };
+        if state.closing || matching.next().is_some() || agent.status != AgentStatus::Running || agent.redirect {
+            return false;
+        }
+        let Some(session) = agent.session.upgrade() else { return false };
+        let child = session.state.lock();
+        let Some(task) = child.active_task.as_ref() else { return false };
+        if task.id != task_id || task.cancel.is_cancelled() {
+            return false;
+        }
+        task.cancel.cancel();
         true
     }
 
@@ -676,6 +700,7 @@ impl AgentTree {
         }
         self.state.lock().agents.push(Agent {
             id: id.clone(),
+            session: kernel.session_ref(),
             name: name.clone(),
             description: description.clone(),
             status: AgentStatus::Running,

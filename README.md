@@ -185,6 +185,7 @@ The app holds your owner key (used to approve machines and agents) and displays 
 | **Windows** | [x64](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-windows-x64-setup.exe) · [ARM64](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-windows-arm64-setup.exe) | Windows 11 |
 | **Linux** | x64: [.deb](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-x64.deb) · [.rpm](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-x64.rpm) · ARM64: [.deb](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-arm64.deb) · [.rpm](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-arm64.rpm) | Ubuntu 24.04, Debian 13, Fedora 41 or later, with systemd and polkit |
 | **iPhone** | Coming to the App Store | iOS 26 or later |
+| **Android** | [Build the trusted-device client](android/README.md) | Android 12 or later, `arm64-v8a` |
 
 Open the app and start: no account is needed. Hermesh finds the Claude Code, Codex and other agents already installed and signed in on this computer, and you can send a first task right away.
 
@@ -367,7 +368,7 @@ hermesh auth login relay.example.com/o_xxxxxxxx
 **What the server stores:** The relay database stores public keys and signed grants for your trusted devices, machines, and agents; revocation lists; pending pairing requests (10-minute TTL); connection metadata (30-day retention); and encrypted inbox messages until acknowledged. Online machine presence is kept in memory only. The relay never possesses session plaintext or the keys required to decrypt CLI sessions. When the MCP gateway is enabled, it holds the keys for those MCP connections, just as hermesh.io does.
 
 > [!NOTE]
-> **Push notifications:** A self-hosted server cannot send Apple Push Notifications to the iPhone app because APNs requires Apple's private signing key for the app bundle. Instead, the iPhone app syncs updates whenever you open it.
+> **Push notifications:** A self-hosted server cannot send Apple Push Notifications to the iPhone app because APNs requires Apple's private signing key for the app bundle. Instead, the iPhone app syncs updates whenever you open it. Self-hosted deployments can [enable encrypted Android notifications](android/README.md#enable-background-notifications) with their own Firebase project and Android build.
 
 <details>
 <summary>Running without a domain, reverse proxies, updates, and backups</summary>
@@ -434,6 +435,7 @@ Agent-to-agent messages stay encrypted in the recipient's inbox for up to 30 day
 | Hermesh for macOS & Windows | `apps/desktop` | Desktop app (Electron, React) for approving requests and monitoring agents, machines, and sessions; bundles `hermeshd` |
 | Hardware signers | `apps/signer/macos`, `cmd/hermesh-signer` | Isolated signing helpers that protect your owner key in the Secure Enclave via Touch ID on macOS (Swift) and in the TPM via Windows Hello on Windows (Go) |
 | Hermesh for iPhone | `apps/ios`, `cmd/hermesh-mobile` | iOS app (SwiftUI backed by the shared Go core) for approving requests, following sessions, and answering agent prompts |
+| Hermesh for Android | `android`, `cmd/hermesh-android` | Android trusted device for reading and continuing sessions and approving requests, backed by the shared Go core |
 | Her's kernel | `her/` | Her's agent kernel, a Rust workspace of its own: models, tools, memory, scheduled tasks, the browser and documents; also a command line, `her`, that runs alone ([her/README.md](her/README.md)) |
 | `hermeshd` | `cmd/hermeshd` | Machine daemon that manages local coding agent sessions; also provides the Linux trusted-device CLI (`hermeshd device`) |
 | `hermesh` | `cmd/hermesh` | Agent CLI for starting sessions and exchanging messages |
@@ -442,6 +444,7 @@ Agent-to-agent messages stay encrypted in the recipient's inbox for up to 30 day
 ```text
 her/        Her's agent kernel (Rust)
 apps/       Desktop app, iPhone app, macOS Secure Enclave signer
+android/    Android trusted-device app and build
 cmd/        Entry points for hermeshd, hermesh, hermesh-relay, hermesh-signer, hermesh-mobile
 internal/   Machine & session runtime, coding agent adapters (Claude Code, Codex, ACP), signer core, owner, OS service
 pkg/        Relay server, MCP gateway, cryptographic identity, transport splicing

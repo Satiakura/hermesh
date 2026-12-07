@@ -273,6 +273,11 @@ func (h *Host) Connect(ctx context.Context, req *screenv1.ConnectRequest) (*scre
 		return nil, connect.NewError(connect.CodeUnavailable, err)
 	}
 	h.mu.Lock()
+	if h.isOff() {
+		h.mu.Unlock()
+		s.end("")
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("computer control was turned off"))
+	}
 	prev := h.cur
 	h.cur = s
 	h.mu.Unlock()
@@ -319,20 +324,23 @@ type hostSession struct {
 	gath   *gathering // the latest answer's
 	logged int        // how many candidates the log's latest line counted
 
-	wmu   sync.Mutex // writes to the helper
+	wmu   sync.Mutex // writes to the helper and the corresponding pressed buttons
 	stdin io.WriteCloser
+	held  [2]bool
+	x, y  float64
 
-	mu       sync.Mutex
-	input    *webrtc.DataChannel
-	format   *screenv1.ScreenEvent // the latest of each, for a channel that opens later
-	state    *screenv1.ScreenEvent
-	last     time.Time // the frame before
-	bitrate  int       // as last told to the helper
-	bitrateT time.Time
-	keyT     time.Time
-	ended    bool
-	checks   [3]uint64 // authenticated direct, public direct, relay requests
-	checkLog map[string]bool
+	mu             sync.Mutex
+	input          *webrtc.DataChannel
+	format         *screenv1.ScreenEvent // the latest of each, for a channel that opens later
+	state          *screenv1.ScreenEvent
+	releasePending bool
+	last           time.Time // the frame before
+	bitrate        int       // as last told to the helper
+	bitrateT       time.Time
+	keyT           time.Time
+	ended          bool
+	checks         [3]uint64 // authenticated direct, public direct, relay requests
+	checkLog       map[string]bool
 }
 
 func (h *Host) open(ctx context.Context, req *screenv1.ConnectRequest) (*hostSession, error) {
@@ -383,9 +391,9 @@ func (h *Host) open(ctx context.Context, req *screenv1.ConnectRequest) (*hostSes
 				s.sendEvent(format)
 				s.sendEvent(state)
 			})
-			dc.OnMessage(func(m webrtc.DataChannelMessage) { s.onInput(m.Data) })
+			dc.OnMessage(func(m webrtc.DataChannelMessage) { s.onInput(m.Data, false) })
 		case pointerChannel:
-			dc.OnMessage(func(m webrtc.DataChannelMessage) { s.onInput(m.Data) })
+			dc.OnMessage(func(m webrtc.DataChannelMessage) { s.onInput(m.Data, true) })
 		}
 	})
 	// What the session goes through, as it changes: for telling why one is
@@ -423,6 +431,17 @@ func (h *Host) open(ctx context.Context, req *screenv1.ConnectRequest) (*hostSes
 		}
 	}()
 	var once sync.Once
+	// Pion delivers ICE changes inline before updating the peer's state.
+	// Mark release here rather than in the asynchronous peer callback, which
+	// could run after the next connection and its first button-down.
+	s.pc.OnICEConnectionStateChange(func(st webrtc.ICEConnectionState) {
+		if st == webrtc.ICEConnectionStateDisconnected || st == webrtc.ICEConnectionStateChecking {
+			s.mu.Lock()
+			s.releasePending = true
+			s.mu.Unlock()
+			go s.releaseButtons()
+		}
+	})
 	s.pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		h.cfg.Log.Info("screen: connection", "session", s.id, "state", st.String(), "after", time.Since(s.opened).Round(time.Millisecond))
 		switch st {
@@ -715,18 +734,109 @@ func (s *hostSession) readRTCP(sender *webrtc.RTPSender) {
 
 var helperJSON = protojson.MarshalOptions{UseProtoNames: true}
 
-// onInput passes the viewer's input to the helper.
-func (s *hostSession) onInput(b []byte) {
+// permitsInput uses the helper's last live permission report, not the machine's
+// cached discovery status nor an assertion made by the viewer.
+func (s *hostSession) permitsInput(control bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.state.GetState()
+	return !s.ended && (!control || st.GetCanControl() && st.GetError() == "")
+}
+
+func (s *hostSession) pathConnected() bool {
+	if s.pc == nil { // pipe-only fixture
+		return true
+	}
+	ice := s.pc.ICEConnectionState()
+	return s.pc.ConnectionState() == webrtc.PeerConnectionStateConnected &&
+		(ice == webrtc.ICEConnectionStateConnected || ice == webrtc.ICEConnectionStateCompleted)
+}
+
+// setHelperState records permission loss before a later report can reopen input.
+func (s *hostSession) setHelperState(ev *screenv1.ScreenEvent) bool {
+	st := ev.GetState()
+	lost := !st.GetCanControl() || st.GetError() != ""
+	s.mu.Lock()
+	s.state = ev
+	s.releasePending = s.releasePending || lost
+	s.mu.Unlock()
+	return lost
+}
+
+// onInput passes input from the paired viewer to the helper only while the
+// live desktop permits it. Only pointer moves may travel over the lossy channel.
+func (s *hostSession) onInput(b []byte, lossy bool) {
 	var in screenv1.Input
-	if proto.Unmarshal(b, &in) != nil || in.Event == nil {
+	if len(b) > ClipboardMax+512 || proto.Unmarshal(b, &in) != nil || in.Event == nil ||
+		(lossy && in.GetMove() == nil) || len(in.GetClipboard().GetText()) > ClipboardMax ||
+		len(in.GetText().GetText()) > ClipboardMax {
 		return
 	}
+	kind := KindInput
+	var j []byte
+	var err error
 	if p := in.GetShowPointer(); p != nil {
-		s.toHelper(KindPointer, map[string]any{"shown": p.Shown})
+		// Changing the displayed pointer does not operate the host desktop.
+		kind = KindPointer
+		j, err = json.Marshal(map[string]any{"shown": p.Shown})
+	} else {
+		j, err = helperJSON.Marshal(&in)
+	}
+	button := in.GetButton()
+	if err != nil || (button != nil && (button.Button < screenv1.MouseButton_MOUSE_BUTTON_LEFT ||
+		button.Button > screenv1.MouseButton_MOUSE_BUTTON_RIGHT)) {
 		return
 	}
-	if j, err := helperJSON.Marshal(&in); err == nil {
-		s.rawToHelper(KindInput, j)
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.stdin == nil || !s.permitsInput(kind == KindInput) || !s.pathConnected() {
+		return
+	}
+	// If permission or connectivity just returned, release the old gesture
+	// before admitting a new one even if the release goroutine hasn't run yet.
+	s.flushButtonRelease()
+	if WriteMessage(s.stdin, kind, j) != nil {
+		return
+	}
+	switch {
+	case button != nil:
+		s.x, s.y = button.X, button.Y
+		s.held[button.Button-1] = button.Down
+	case in.GetMove() != nil:
+		s.x, s.y = in.GetMove().X, in.GetMove().Y
+	case in.GetWheel() != nil:
+		s.x, s.y = in.GetWheel().X, in.GetWheel().Y
+	}
+}
+
+// Release just this viewer's pressed buttons when the path drops, even if
+// ICE later reconnects. Closing the helper additionally releases on EOF.
+func (s *hostSession) releaseButtons() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	s.flushButtonRelease()
+}
+
+// flushButtonRelease must hold wmu, keeping the release ordered with inputs.
+func (s *hostSession) flushButtonRelease() {
+	s.mu.Lock()
+	pending := s.releasePending
+	s.releasePending = false
+	s.mu.Unlock()
+	if !pending {
+		return
+	}
+	for i, down := range s.held {
+		if !down {
+			continue
+		}
+		up := &screenv1.Input{Event: &screenv1.Input_Button{Button: &screenv1.Button{
+			Button: screenv1.MouseButton(i + 1), X: s.x, Y: s.y,
+		}}}
+		if j, err := helperJSON.Marshal(up); err == nil && s.stdin != nil {
+			WriteMessage(s.stdin, KindInput, j)
+		}
+		s.held[i] = false
 	}
 }
 
@@ -793,14 +903,15 @@ func (s *hostSession) readHelper(stdout io.Reader) {
 			if json.Unmarshal(p, &st) == nil {
 				s.h.cfg.Log.Info("screen: capture state", "session", s.id, "error", st.Error, "can_control", st.CanControl)
 				ev := &screenv1.ScreenEvent{Event: &screenv1.ScreenEvent_State{State: &screenv1.State{Error: st.Error, Detail: st.Detail, CanControl: st.CanControl}}}
-				s.mu.Lock()
-				s.state = ev
-				s.mu.Unlock()
+				if s.setHelperState(ev) {
+					go s.releaseButtons()
+				}
 				s.sendEvent(ev)
 			}
 		case KindClipboard:
 			var c struct{ Text string }
-			if json.Unmarshal(p, &c) == nil && c.Text != "" && len(c.Text) <= ClipboardMax {
+			if json.Unmarshal(p, &c) == nil && c.Text != "" && len(c.Text) <= ClipboardMax &&
+				s.permitsInput(true) && s.pathConnected() {
 				s.sendEvent(&screenv1.ScreenEvent{Event: &screenv1.ScreenEvent_Clipboard{Clipboard: &screenv1.Clipboard{Text: c.Text}}})
 			}
 		case KindLog:

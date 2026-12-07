@@ -365,6 +365,15 @@ type BackgroundController interface {
 	StopBackgroundTask(ctx context.Context, taskID string) error
 }
 
+// ExactBackgroundController can signal one live provider task. IDs are from
+// the same provider session; an unknown ID must never stop any other work.
+// A positive return acknowledges the request; final task state is a provider
+// event. This interface never delegates to BackgroundController.
+type ExactBackgroundController interface {
+	CanStopExactBackgroundTask(taskID, nativeItemID string) bool
+	StopExactBackgroundTask(ctx context.Context, taskID, nativeItemID string) (bool, error)
+}
+
 // ConversationRewinder is optionally implemented by live Sessions that can
 // truncate their in-memory conversation state before targetUserItemID without
 // restarting the provider process.

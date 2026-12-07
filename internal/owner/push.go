@@ -13,7 +13,7 @@ import (
 	"github.com/hermeshai/hermesh/pkg/identity"
 )
 
-// RegisterPush signs this device's push registration (its APNs token,
+// RegisterPush signs this device's push registration (its push token,
 // notice key and what it wants to hear about) with its device key and
 // gives it to the relay, which hands it to the owner's machines. An empty
 // token stops the notifications.
@@ -28,7 +28,7 @@ func (o *Owner) RegisterPush(ctx context.Context, req *localv1.RegisterPushReque
 	device, ownerID := o.device, o.ownerID
 	o.mu.Unlock()
 	reg := &identityv1.PushRegistration{OwnerId: ownerID, DevicePublicKey: identity.MarshalPublicKey(device.Public()), Token: req.Token,
-		Environment: req.Environment, NoticePublicKey: req.NoticePublicKey, Kinds: req.Kinds, IssuedAt: timestamppb.Now()}
+		Environment: req.Environment, NoticePublicKey: req.NoticePublicKey, Kinds: req.Kinds, IssuedAt: timestamppb.Now(), Platform: req.Platform}
 	signed, err := identity.Sign(reg, device)
 	if err != nil {
 		return err

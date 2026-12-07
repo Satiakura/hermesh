@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	localv1 "github.com/hermeshai/hermesh/gen/go/hermesh/local/v1"
@@ -85,4 +86,48 @@ func TestInProcessBinaryProtobufFFIUnaryAndStreamAcrossPause(t *testing.T) {
 		t.Fatalf("expected WatchSessions initial snapshot, got %+v (err=%v)", &subSnap, err)
 	}
 	c.CloseStream(ssid)
+}
+
+func TestAndroidJSONOwnerService(t *testing.T) {
+	c, err := StartInProcess(t.TempDir(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.o.Close)
+	t.Cleanup(c.Pause)
+
+	// Both initial startup and returning to the foreground keep LocalService
+	// private to the process; the Android UI can still inspect its state.
+	c.Pause()
+	c.Resume()
+	if c.Port() != 0 || c.ln != nil || c.Token() != "" {
+		t.Fatal("in-process owner started a loopback API")
+	}
+	res, code, msg := c.InvokeUnaryJSON("GetStatus", []byte("{}"), time.Second)
+	if code != "" {
+		t.Fatalf("GetStatus: %s: %s", code, msg)
+	}
+	var status localv1.GetStatusResponse
+	if err := protojson.Unmarshal(res, &status); err != nil || status.Initialized {
+		t.Fatalf("expected fresh owner status; got %s, %v", res, err)
+	}
+	_, code, _ = c.InvokeUnaryJSON("GetHerConversation", nil, time.Second)
+	if code != "invalid_argument" {
+		t.Fatalf("expected argument error for missing machine, got %q", code)
+	}
+
+	id := c.OpenJSONStream("/hermesh.session.v1.SessionService/WatchSessions", []byte("{}"))
+	defer c.CloseStream(id)
+	res, done, code, msg := c.NextStreamFrame(id)
+	if done || code != "" {
+		t.Fatalf("WatchSessions: done=%t, %s: %s", done, code, msg)
+	}
+	var snapshot sessionv1.WatchSessionsResponse
+	if err := protojson.Unmarshal(res, &snapshot); err != nil || !snapshot.Snapshot {
+		t.Fatalf("expected initial session snapshot; got %s, %v", res, err)
+	}
+	c.CloseStream(id)
+	if _, done, code, _ := c.NextStreamFrame(id); !done || code != "" {
+		t.Fatalf("expected EOF after cancelling WatchSessions, got done=%t, code=%q", done, code)
+	}
 }

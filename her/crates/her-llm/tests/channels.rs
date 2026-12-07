@@ -34,6 +34,7 @@ fn directory(catalog: &Catalog, home: &std::path::Path) -> ModelDirectory {
             checked_at: her_llm::discovery::now(),
             source: ListSource::Provider,
             credential: None,
+            mobile_verified: false,
             error: None,
             models: row.models.iter().map(|m| ListedModel { id: m.id.clone(), ..Default::default() }).collect(),
         };

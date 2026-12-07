@@ -170,9 +170,36 @@ export type AssistantContent = {
   type: "tool_call";
 };
 
+/** Verify a key with the reviewed provider and save it only if none has been added. */
+export type AuthAddKeyParams = {
+  key: string;
+  provider: string;
+  token: string;
+};
+
+export type AuthAddKeyResult = {
+  models: number;
+  provider: string;
+  saved: boolean;
+  verified: boolean;
+};
+
 /** Parameters of `auth/delete`. */
 export type AuthDeleteParams = {
   provider: string;
+};
+
+/** Review a change to an API key for a supported provider at its built-in endpoint. */
+export type AuthKeyOfferParams = {
+  /** Absent in the original request for adding a first key. */
+  action?: ModelKeyAction | null;
+  provider: string;
+};
+
+export type AuthKeyOfferResult = {
+  action?: ModelKeyAction | null;
+  provider: string;
+  token: string;
 };
 
 /** How a provider authenticates. */
@@ -189,6 +216,22 @@ export type AuthSetResult = {
   models?: number | null;
   /** The provider accepted the key (its model list answered). `false` when it could not be asked; the key is saved either way. */
   verified: boolean;
+};
+
+/** Submit a reviewed change to a stored key. Only replacement includes a new key. */
+export type AuthUpdateKeyParams = {
+  action: ModelKeyAction;
+  key?: string | null;
+  provider: string;
+  token: string;
+};
+
+export type AuthUpdateKeyResult = {
+  action: ModelKeyAction;
+  models?: number | null;
+  provider: string;
+  updated: boolean;
+  verified?: boolean | null;
 };
 
 /** A bot's avatar. */
@@ -232,6 +275,32 @@ export type BotAvatarResult = {
   data: string;
 };
 
+export type BotClearCommitParams = {
+  bot_id: string;
+  digest: string;
+  session_id: string;
+};
+
+export type BotClearPrepareParams = {
+  bot_id: string;
+  session_id: string;
+};
+
+export type BotClearReceipt = {
+  bot_id: string;
+  cleared: boolean;
+  digest: string;
+  session_id: string;
+};
+
+/** A review of the exact idle main conversation, without any of its contents. */
+export type BotClearReview = {
+  bot_id: string;
+  digest: string;
+  message_count: number;
+  session_id: string;
+};
+
 /** Parameters of `bots/conversation_new`: the bot, and the model and thinking this conversation runs with; none: those of the bot's main conversation. */
 export type BotConversationNewParams = {
   bot_id: string;
@@ -268,6 +337,26 @@ export type BotCreateParams = {
 /** Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. */
 export type BotIdParams = {
   bot_id: string;
+};
+
+export type BotMemoryClearCommitParams = {
+  bot_id: string;
+  digest: string;
+};
+
+export type BotMemoryClearReceipt = {
+  bot_id: string;
+  cleared: boolean;
+  digest: string;
+  file_count: number;
+};
+
+/** A review of the exact memory folder, with no content or host paths. */
+export type BotMemoryClearReview = {
+  bot_id: string;
+  digest: string;
+  file_count: number;
+  total_bytes: number;
 };
 
 /** A file of a bot's memory besides `MEMORY.md`. */
@@ -307,6 +396,29 @@ export type BotOpenParams = {
 /** Result of `bots/create` and `bots/update`. */
 export type BotResult = {
   bot: BotSummary;
+};
+
+export type BotRoutineDeleteCommitParams = {
+  bot_id: string;
+  digest: string;
+  routine_id: string;
+};
+
+export type BotRoutineDeleteReceipt = {
+  bot_id: string;
+  digest: string;
+  removed: boolean;
+  routine_id: string;
+};
+
+/** The selected idle scheduled task as reviewed before removing its definition. */
+export type BotRoutineDeleteReview = {
+  bot_id: string;
+  digest: string;
+  name: string;
+  routine_id: string;
+  state: RoutineState;
+  when: string;
 };
 
 /** Parameters of `bots/routine`, `bots/routine_run_now`, `bots/routine_stop` and `bots/routine_delete`. */
@@ -550,6 +662,24 @@ export type BrowserLiveInputParams = {
   tab?: string | null;
 };
 
+/** Starts a Live View for the exact managed browser handoff on this attachment. */
+export type BrowserLiveStartApprovedParams = {
+  approval_agent_id?: string | null;
+  approval_call_id: string;
+  max_height?: number | null;
+  max_width?: number | null;
+  quality?: number | null;
+  session_id: string;
+  tab?: string | null;
+};
+
+export type BrowserLiveStartApprovedResult = {
+  approval_call_id: string;
+  tab: string;
+  title: string;
+  url: string;
+};
+
 /** Parameters of `browser/live_start`. */
 export type BrowserLiveStartParams = {
   max_height?: number | null;
@@ -746,6 +876,42 @@ export type CardsAnswerResult = {
   state: CardState;
 };
 
+/** Declines the exact reviewed web fill card; other answers are not accepted. */
+export type CardsMobileManualDeclineParams = {
+  card_id: string;
+  digest: string;
+  session_id: string;
+};
+
+/** Receipt of the transition from open to declined on the attached conversation. */
+export type CardsMobileManualDeclined = {
+  card_id: string;
+  declined: boolean;
+  digest: string;
+  session_id: string;
+};
+
+/** Nonsecret details of a live card. No form fields, page address, or browser commands. */
+export type CardsMobileManualReview = {
+  asked_by: AskedBy;
+  card_id: string;
+  /** Opaque proof of the reviewed card on this attachment. */
+  digest: string;
+  expires_at: string;
+  host: string;
+  mode: SiteLoginMode;
+  origin: string;
+  session_id: string;
+  state: CardState;
+  verify_only: boolean;
+};
+
+/** Reviews one open web fill card on the caller's already attached Her conversation. */
+export type CardsMobileManualReviewParams = {
+  card_id: string;
+  session_id: string;
+};
+
 /** The skill catalog in the system prompt. */
 export type CatalogInfo = {
   budget: number;
@@ -910,6 +1076,15 @@ export type ChatGptCompleteParams = {
   state: string;
 };
 
+export type ChatGptDisconnectParams = {
+  disconnect_ref: string;
+};
+
+export type ChatGptDisconnectResult = {
+  disconnected: boolean;
+  revocation_confirmed: boolean;
+};
+
 /** `chatgpt/login`: starts signing in. Without `redirect_uri`, her catches the browser's redirect on its own machine; with it, the browser goes back to the client's device, and `chatgpt/complete` brings what the redirect carried. */
 export type ChatGptLoginParams = {
   /** A loopback address on the client's device (RFC 8252): `http://127.0.0.1:<port>/…`, `http://[::1]:<port>/…` or `http://localhost:<port>/…`. */
@@ -923,6 +1098,8 @@ export type ChatGptStatus = {
   account?: string | null;
   authorize_url?: string | null;
   connection?: ConnectionView | null;
+  /** Identifies this ready connection's authorization without exposing account or token data. */
+  disconnect_ref?: string | null;
   login_id?: string | null;
   message?: string | null;
   state: ChatGptLoginState;
@@ -3613,6 +3790,8 @@ export type ModelCanonical = {
   name: string;
 };
 
+export type ModelKeyAction = "replace" | "remove";
+
 /** Prices per million tokens. */
 export type ModelPrice = {
   cache_read?: number | null;
@@ -3690,6 +3869,8 @@ export type ModelsListResult = {
 export type ModelsRefreshParams = {
   /** Refresh the public model catalog too. */
   catalog?: boolean;
+  /** Require one provider's own configured list; never follow a shared list. */
+  exact?: boolean;
   /** One provider; all with credentials when absent. */
   provider?: string | null;
 };
@@ -4028,6 +4209,8 @@ export type ProviderIdParams = {
 
 /** A provider's model list as the kernel last saw it. */
 export type ProviderListing = {
+  /** The provider itself owns a configured list that supports an exact refresh. */
+  can_refresh?: boolean;
   /** Why the last refresh failed; the older list is still in use. */
   error?: ListingError | null;
   /** The last successful answer (RFC 3339). */
@@ -4053,6 +4236,10 @@ export type ProviderSummary = {
   key_env?: string[];
   /** Where its models came from; absent while it has no credentials. */
   listing?: ProviderListing | null;
+  /** Supported changes to this provider's currently stored key. */
+  mobile_key_actions?: ModelKeyAction[];
+  /** This host can verify and save the first API key using its built-in endpoint. */
+  mobile_key_add?: boolean;
   name: string;
   /** The name by language tag, as `ModelSummary::names`. */
   names?: { [key: string]: string };
@@ -4296,6 +4483,19 @@ export type ServerCapabilities = {
   workbooks: boolean;
 };
 
+export type SessionAgentStopParams = {
+  agent_id: string;
+  session_id: string;
+  task_id: string;
+};
+
+export type SessionAgentStopResult = {
+  agent_id: string;
+  session_id: string;
+  stop_requested: boolean;
+  task_id: string;
+};
+
 export type SessionAttachParams = {
   events?: EventFilter;
   history_limit?: number | null;
@@ -4378,6 +4578,28 @@ export type SessionNewResult = {
 
 export type SessionOpParams = {
   op: Op;
+  session_id: string;
+};
+
+/** Require approval before acting, only if the attached conversation still has the reviewed mode. */
+export type SessionPermissionModeAskParams = {
+  expected_mode: PermissionMode;
+  session_id: string;
+};
+
+export type SessionPermissionModeAskResult = {
+  mode: PermissionMode;
+  previous_mode: PermissionMode;
+  session_id: string;
+};
+
+/** Read the current setting of an attached Her conversation. */
+export type SessionPermissionModeParams = {
+  session_id: string;
+};
+
+export type SessionPermissionModeResult = {
+  mode: PermissionMode;
   session_id: string;
 };
 
@@ -4651,6 +4873,8 @@ export type SkillImage = {
   mime_type: string;
 };
 
+export type SkillInstallDecision = "add" | "replace";
+
 export type SkillInstallScope = "user" | "project";
 
 /** Where a skill comes from. Earlier layers win when names collide. */
@@ -4680,6 +4904,19 @@ export type SkillUse = {
 /** `skills/changed`: a skill directory or a setting about skills changed. */
 export type SkillsChangedParams = {
   cwd?: string | null;
+};
+
+export type SkillsCommitInstallArchiveParams = {
+  archive_sha256: string;
+  decision: SkillInstallDecision;
+  from: string;
+  review_token: string;
+};
+
+export type SkillsCommitInstallArchiveResult = {
+  replaced: boolean;
+  skill: SkillEntry;
+  target: string;
 };
 
 export type SkillsFilesParams = {
@@ -4737,6 +4974,19 @@ export type SkillsListResult = {
   /** In priority order. */
   skills: SkillEntry[];
   warnings: string[];
+};
+
+export type SkillsPrepareInstallArchiveParams = {
+  archive_sha256: string;
+  /** An archive staged in this Her console's uploads directory. */
+  from: string;
+};
+
+export type SkillsPrepareInstallArchiveResult = {
+  conflict?: string | null;
+  review_token: string;
+  skill: SkillEntry;
+  target: string;
 };
 
 export type SkillsReadParams = {
@@ -5222,6 +5472,20 @@ export type WebSearchFailure = {
   kind: WebSearchErrorKind;
 };
 
+export type WebSearchKeyAction = "add" | "replace" | "remove";
+
+export type WebSearchKeyOfferParams = {
+  action: WebSearchKeyAction;
+  source: string;
+};
+
+export type WebSearchKeyOfferResult = {
+  action: WebSearchKeyAction;
+  source: string;
+  /** Opaque, short-lived, single-use proof of the saved key's state. */
+  token: string;
+};
+
 /** Where a service's key comes from. */
 export type WebSearchKeySource = "saved" | "env" | "account";
 
@@ -5249,6 +5513,8 @@ export type WebSearchSource = {
   failure?: WebSearchFailure | null;
   id: string;
   key?: WebSearchKeySource | null;
+  /** This built-in service accepts the dedicated guarded key operations. */
+  key_editable?: boolean | null;
   /** The variable the key comes from. */
   key_env?: string | null;
   /** Where to get a key. */
@@ -5278,6 +5544,23 @@ export type WebSearchTestResult = {
   ok: boolean;
 };
 
+/** Do not print these parameters or the credential in an error. */
+export type WebSearchUpdateKeyParams = {
+  action: WebSearchKeyAction;
+  /** Required on add and replace; absent on remove. */
+  key?: string;
+  source: string;
+  token: string;
+};
+
+export type WebSearchUpdateKeyResult = {
+  action: WebSearchKeyAction;
+  source: string;
+  /** The fixed provider probe's sanitized outcome, only for add and replace. */
+  test?: WebSearchTestResult | null;
+  updated: boolean;
+};
+
 /** A session's tab in the user's own browser, as the extension reports it: the extension keeps which tab is whose, across reconnects and restarts of the service (browser-design §8.4.7). */
 export type YoursTab = {
   /** The agent is attached to it now, so a task is using it; Chrome shows its debugging bar. */
@@ -5292,10 +5575,15 @@ export type ZOrder = "front" | "back" | "forward" | "backward";
 /** Requests: [params, result]. */
 export interface Methods {
   "ai/action": [AiActionParams, AiActionResult];
+  "auth/addKey": [AuthAddKeyParams, AuthAddKeyResult];
   "auth/delete": [AuthDeleteParams, Empty];
+  "auth/keyOffer": [AuthKeyOfferParams, AuthKeyOfferResult];
   "auth/set": [AuthSetParams, AuthSetResult];
+  "auth/updateKey": [AuthUpdateKeyParams, AuthUpdateKeyResult];
   "bots/avatar": [BotIdParams, BotAvatarResult];
   "bots/clear": [BotIdParams, Empty];
+  "bots/clear_commit": [BotClearCommitParams, BotClearReceipt];
+  "bots/clear_prepare": [BotClearPrepareParams, BotClearReview];
   "bots/conversation_delete": [BotConversationParams, Empty];
   "bots/conversation_new": [BotConversationNewParams, BotConversationNewResult];
   "bots/conversations": [BotIdParams, BotConversationsResult];
@@ -5303,10 +5591,14 @@ export interface Methods {
   "bots/delete": [BotIdParams, Empty];
   "bots/memory": [BotIdParams, BotMemoryResult];
   "bots/memory_clear": [BotIdParams, Empty];
+  "bots/memory_clear_commit": [BotMemoryClearCommitParams, BotMemoryClearReceipt];
+  "bots/memory_clear_prepare": [BotIdParams, BotMemoryClearReview];
   "bots/open": [BotOpenParams, SessionNewResult];
   "bots/read": [BotIdParams, Empty];
   "bots/routine": [BotRoutineParams, BotRoutineResult];
   "bots/routine_delete": [BotRoutineParams, Empty];
+  "bots/routine_delete_commit": [BotRoutineDeleteCommitParams, BotRoutineDeleteReceipt];
+  "bots/routine_delete_prepare": [BotRoutineParams, BotRoutineDeleteReview];
   "bots/routine_run": [BotRoutineRunParams, BotRoutineRunResult];
   "bots/routine_run_now": [BotRoutineParams, Empty];
   "bots/routine_runs": [BotRoutineRunsParams, BotRoutineRunsResult];
@@ -5324,6 +5616,7 @@ export interface Methods {
   "browser/install": [Record<string, never>, Empty];
   "browser/live_input": [BrowserLiveInputParams, Empty];
   "browser/live_start": [BrowserLiveStartParams, BrowserLiveStartResult];
+  "browser/live_start_approved": [BrowserLiveStartApprovedParams, BrowserLiveStartApprovedResult];
   "browser/live_stop": [BrowserLiveStopParams, Empty];
   "browser/open_setup": [BrowserOpenSetupParams, Empty];
   "browser/reveal": [BrowserRevealParams, Empty];
@@ -5331,8 +5624,11 @@ export interface Methods {
   "browser/status": [Record<string, never>, BrowserStatus];
   "browser/use_extension": [BrowserUseExtensionParams, Empty];
   "cards/answer": [CardsAnswerParams, CardsAnswerResult];
+  "cards/mobile_manual_decline": [CardsMobileManualDeclineParams, CardsMobileManualDeclined];
+  "cards/mobile_manual_review": [CardsMobileManualReviewParams, CardsMobileManualReview];
   "chatgpt/cancel": [ChatGptCancelParams, ChatGptStatus];
   "chatgpt/complete": [ChatGptCompleteParams, ChatGptStatus];
+  "chatgpt/disconnect_exact": [ChatGptDisconnectParams, ChatGptDisconnectResult];
   "chatgpt/login": [ChatGptLoginParams, ChatGptStatus];
   "chatgpt/logout": [Record<string, never>, ChatGptStatus];
   "chatgpt/status": [Record<string, never>, ChatGptStatus];
@@ -5427,6 +5723,7 @@ export interface Methods {
   "providers/update": [ProvidersUpdateParams, ProvidersAddResult];
   "resource/read": [ResourceReadParams, ResourceReadResult];
   "server/shutdown": [Record<string, never>, Empty];
+  "session/agent_stop_exact": [SessionAgentStopParams, SessionAgentStopResult];
   "session/archive": [SessionIdParams, Empty];
   "session/attach": [SessionAttachParams, SnapshotResult];
   "session/close": [SessionIdParams, Empty];
@@ -5437,22 +5734,28 @@ export interface Methods {
   "session/list": [SessionListParams, SessionListResult];
   "session/new": [SessionNewParams, SessionNewResult];
   "session/op": [SessionOpParams, Empty];
+  "session/permission_mode": [SessionPermissionModeParams, SessionPermissionModeResult];
+  "session/permission_mode_ask": [SessionPermissionModeAskParams, SessionPermissionModeAskResult];
   "session/rename": [SessionRenameParams, Empty];
   "session/resume": [SessionResumeParams, SnapshotResult];
   "session/unarchive": [SessionIdParams, Empty];
   "sessions/subscribe": [SessionListParams, SessionListResult];
   "sessions/unsubscribe": [Record<string, never>, Empty];
+  "skills/commit_install_archive": [SkillsCommitInstallArchiveParams, SkillsCommitInstallArchiveResult];
   "skills/files": [SkillsFilesParams, SkillsFilesResult];
   "skills/install": [SkillsInstallParams, SkillsInstallResult];
   "skills/list": [SkillsListParams, SkillsListResult];
+  "skills/prepare_install_archive": [SkillsPrepareInstallArchiveParams, SkillsPrepareInstallArchiveResult];
   "skills/read": [SkillsReadParams, SkillsReadResult];
   "skills/remove": [SkillsRemoveParams, Empty];
   "skills/set_enabled": [SkillsSetEnabledParams, SkillsSetEnabledResult];
   "storage/usage": [Record<string, never>, StorageUsage];
   "tools/list": [ToolsListParams, ToolsListResult];
+  "web_search/key_offer": [WebSearchKeyOfferParams, WebSearchKeyOfferResult];
   "web_search/set_key": [WebSearchSetKeyParams, WebSearchSetKeyResult];
   "web_search/status": [Record<string, never>, WebSearchStatus];
   "web_search/test": [WebSearchTestParams, WebSearchTestResult];
+  "web_search/update_key": [WebSearchUpdateKeyParams, WebSearchUpdateKeyResult];
 }
 
 /** Requests the server sends, which the client answers: [params, result]. */

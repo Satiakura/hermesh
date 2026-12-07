@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io;
-use std::io::Read as _;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -32,6 +32,8 @@ use crate::config::LayerFiles;
 use crate::config_edit;
 use crate::paths::HerHome;
 use crate::trash::Trash;
+
+pub mod guarded;
 
 /// Where her records what it installed a skill from.
 pub const SOURCE_FILE: &str = ".her-source.json";
@@ -117,6 +119,7 @@ pub fn install(req: &InstallRequest<'_>) -> Result<Installed, InstallError> {
             .or_else(|| source_dir.file_name().map(|n| n.to_string_lossy().into_owned()).and_then(|n| folder_name(&n)))
             .ok_or_else(|| InstallError::Invalid(format!("'{}' cannot be a folder name", skill.name)))?;
         let target = req.root.join(&folder);
+        let _lock = if !req.dry_run && req.scope == SkillScope::User { Some(guarded::write_lock(req.root)?) } else { None };
         let conflict = target.symlink_metadata().is_ok().then(|| target.clone());
         if req.dry_run {
             return Ok(Installed { skill, target, conflict });
@@ -202,7 +205,11 @@ fn nanos() -> u128 {
 /// Extracts a zip archive, refusing paths that leave it, links and anything over the limits.
 fn unpack(archive: &Path, into: &Path) -> Result<(), InstallError> {
     let file = File::open(archive).map_err(io_err(format!("cannot read {}", archive.display())))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| InstallError::Invalid(format!("not a zip archive: {e}")))?;
+    unpack_from(file, into, false)
+}
+
+fn unpack_from(archive: impl Read + io::Seek, into: &Path, guarded: bool) -> Result<(), InstallError> {
+    let mut zip = zip::ZipArchive::new(archive).map_err(|e| InstallError::Invalid(format!("not a zip archive: {e}")))?;
     if zip.len() > MAX_FILES {
         return Err(InstallError::Invalid(format!("the archive has more than {MAX_FILES} entries")));
     }
@@ -216,6 +223,11 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), InstallError> {
         };
         if relative.components().next().is_some_and(|c| c.as_os_str() == "__MACOSX") || relative.ends_with(".DS_Store") {
             continue;
+        }
+        if guarded && cfg!(windows) && !relative.components().all(|c| {
+            matches!(c, std::path::Component::Normal(name) if name.to_str().is_some_and(guarded::windows_file_name))
+        }) {
+            return Err(InstallError::Invalid("the archive contains a file name Windows cannot safely install".into()));
         }
         if entry.is_symlink() {
             return Err(InstallError::Invalid(format!("the archive has a link: {}", relative.display())));
@@ -365,6 +377,7 @@ pub fn remove(path: &Path, user_root: &Path, trash: &Trash) -> Result<PathBuf, I
     if first.is_empty() || first.starts_with('.') || !real.join(SKILL_FILE).is_file() {
         return Err(not_removable());
     }
+    let _lock = guarded::write_lock(&root)?;
     trash.put(&real).map_err(io_err(format!("cannot move {} to the trash", real.display())))
 }
 

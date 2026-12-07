@@ -52,6 +52,9 @@ type Config struct {
 	// NoLocalMachine: this device can never be an execution machine (an
 	// iPhone), so requests to make it one are refused.
 	NoLocalMachine bool
+	// OnWorkspaceErase records an already authorized erase for app-owned data
+	// outside the core. Ordinary leave, sign-out and removal do not call it.
+	OnWorkspaceErase func(ownerID string)
 }
 
 // errNoLocalMachine refuses making a device that cannot run agents a machine.
@@ -137,6 +140,8 @@ type Owner struct {
 	// is each machine's Her as last seen, kept in the store.
 	herWake        chan struct{}
 	herBots        sync.Map // each assistant's delivery lock, by machine/assistant (herBotLock)
+	herHistory     sync.Map // each active Android Her stream, by machine/connection
+	herRoutines    sync.Map // active Android default-bot routine subscriptions
 	herMu          sync.Mutex
 	herSeen        map[string]*machinev1.HerStatus
 	herKeptVersion atomic.Uint64
@@ -160,6 +165,7 @@ type Owner struct {
 	cellularOnly   atomic.Bool              // true when device has only cellular (no Wi-Fi/wired): skip RFC1918 LAN addrs
 
 	sessionMu       sync.Mutex
+	sessionReplayMu sync.Mutex // excludes an explicit inline edit/withdraw while a local outbox row may be delivered
 	sessionWake     chan struct{}
 	sessionSubs     map[chan *sessionv1.WatchSessionsResponse]struct{}
 	projCacheMu     sync.Mutex
@@ -299,6 +305,7 @@ func (o *Owner) load() error {
 		return err
 	}
 	o.ownerID, o.relayURL, o.rootPub, o.trust, o.device, o.deviceCert = string(id), string(relay), pub, trust, dev, dc
+	o.loadEraseRun()
 	return nil
 }
 
@@ -343,6 +350,7 @@ func (o *Owner) Run(ctx context.Context) {
 	o.mu.Lock()
 	o.runCtx = ctx
 	o.mu.Unlock()
+	o.resumeErase()
 	if o.wantsLocalMachine() {
 		if err := o.startLocalMachine(); err != nil {
 			o.log.Warn("local machine did not start", "err", err)
@@ -1278,7 +1286,11 @@ func (o *Owner) Setup(ctx context.Context, req *localv1.SetupRequest) (*localv1.
 		return nil, err
 	}
 	chain := &identityv1.RootChain{Certs: signed[:1]}
-	if _, err := o.publicClient(relayURL).Claim(ctx, &relayv1.ClaimRequest{ClaimCode: req.ClaimCode, ClaimVerifier: req.ClaimVerifier, RootChain: chain, DeviceCert: signed[1]}); err != nil {
+	// A 307/308 would otherwise replay the claim credentials at a different URL.
+	claimClient := *o.cfg.HTTPClient
+	claimClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	relay := relayv1connect.NewRelayPublicServiceClient(&claimClient, strings.TrimSuffix(relayURL, "/"))
+	if _, err := relay.Claim(ctx, &relayv1.ClaimRequest{ClaimCode: req.ClaimCode, ClaimVerifier: req.ClaimVerifier, RootChain: chain, DeviceCert: signed[1]}); err != nil {
 		return nil, fmt.Errorf("claim relay: %w", err)
 	}
 	if err := o.saveIdentity(ownerID, relayURL, req.RootPublicKey, chain, device, signed[1], req.Account); err != nil {
@@ -2569,6 +2581,10 @@ func (o *Owner) ApproveMachinePairing(ctx context.Context, code, name string) (s
 	if err != nil {
 		return "", "", err
 	}
+	return o.approveMachineRequest(ctx, code, name, pr, nil)
+}
+
+func (o *Owner) approveMachineRequest(ctx context.Context, code, name string, pr *identityv1.PairingRequest, check func() error) (string, string, error) {
 	if pr.Kind != identityv1.PairingKind_PAIRING_KIND_MACHINE {
 		return "", "", connect.NewError(connect.CodeInvalidArgument, errors.New("this code belongs to an agent; use Add agent"))
 	}
@@ -2602,9 +2618,6 @@ func (o *Owner) ApproveMachinePairing(ctx context.Context, code, name string) (s
 		}
 		name = freeName(name, taken)
 	}
-	if name != defName {
-		o.setPendingName(machineID, name)
-	}
 	if pr.ConfirmMatch {
 		ctx = withShowMatch(ctx)
 	}
@@ -2614,6 +2627,11 @@ func (o *Owner) ApproveMachinePairing(ctx context.Context, code, name string) (s
 	if typed {
 		ctx = withConfirmed(ctx)
 	}
+	if check != nil {
+		if err := check(); err != nil {
+			return "", "", err
+		}
+	}
 	signed, err := o.signRoot(ctx, &identityv1.MachineCert{OwnerId: o.ownerID, MachineId: machineID, MachinePublicKey: pr.SubjectPublicKey, IssuedAt: timestamppb.Now()})
 	if err != nil {
 		return "", "", err
@@ -2622,8 +2640,16 @@ func (o *Owner) ApproveMachinePairing(ctx context.Context, code, name string) (s
 	if err != nil {
 		return "", "", err
 	}
+	if check != nil {
+		if err := check(); err != nil {
+			return "", "", err
+		}
+	}
 	if _, err := ctl.CompletePairing(ctx, &relayv1.CompletePairingRequest{Code: identity.NormalizePairingCode(code), Credential: signed[0]}); err != nil {
 		return "", "", err
+	}
+	if name != defName {
+		o.setPendingName(machineID, name)
 	}
 	match := ""
 	if pr.ConfirmMatch {
@@ -3546,7 +3572,6 @@ func (o *Owner) RenameClient(ctx context.Context, grantID, label string, icon *s
 // publishGrant signs g as the version after cur and publishes it; machines
 // then take no older one.
 func (o *Owner) publishGrant(ctx context.Context, g *identityv1.Grant, cur uint64) (uint64, []*localv1.MachineAck, error) {
-	grantID := g.GrantId
 	g.Version = cur + 1
 	if g.Custodian != "" && !o.mcpAllowed() {
 		return 0, nil, errMCPOff()
@@ -3562,9 +3587,13 @@ func (o *Owner) publishGrant(ctx context.Context, g *identityv1.Grant, cur uint6
 	if _, err := ctl.PublishGrant(ctx, &relayv1.PublishGrantRequest{Grant: signed[0]}); err != nil {
 		return 0, nil, err
 	}
-	o.st.putGrant(signed[0], false)
+	return o.finishGrantPublish(ctx, g, signed[0])
+}
+
+func (o *Owner) finishGrantPublish(ctx context.Context, g *identityv1.Grant, signed *identityv1.Signed) (uint64, []*localv1.MachineAck, error) {
+	o.st.putGrant(signed, false)
 	go o.refreshCards()
-	acks, err := o.revoke(ctx, &identityv1.RevocationList{OwnerId: o.ownerID, MinGrantVersions: map[string]uint64{grantID: g.Version}})
+	acks, err := o.revoke(ctx, &identityv1.RevocationList{OwnerId: o.ownerID, MinGrantVersions: map[string]uint64{g.GrantId: g.Version}})
 	return g.Version, acks, err
 }
 

@@ -95,8 +95,8 @@ HerSend:
 2. With the assistant's delivery lock held (one per machine and assistant):
    keeps the message in `her_waiting`, unless one with its id is kept
    already (a send tried again).
-3. Delivers what that assistant has waiting, oldest first, this message
-   among them (§4.2).
+3. Delivers what that assistant has waiting, oldest first within each
+   conversation, this message among them (§4.2).
 4. Answers `delivered`, or `waiting` with the message as kept (its `error`
    says why it waits), or an error.
 
@@ -109,9 +109,9 @@ answers `waiting` or `delivered`.
 
 `flushWaiting` (every 30 s, and when woken) and HerSend deliver the same
 way, an assistant at a time under its lock, so a message is never delivered
-by two at once and an assistant's messages arrive in the order they were
-written. Machines are delivered to side by side, so one that does not answer
-holds no other back.
+by two at once and each conversation receives its messages in the order
+they were written. Machines are delivered to side by side, so one that does
+not answer holds no other back.
 
 For each message, oldest first:
 
@@ -120,17 +120,22 @@ For each message, oldest first:
 - Lost on the way (a tunnel error, no answer in `herAnswerWithin`): it
   waits with why, and so do the rest; it is tried again later, by its id.
 - Refused by her: the message HerSend was called for is dropped and the
-  refusal answered; an older one waits with why, holding back the rest,
-  until the owner discards it (as before).
+  refusal answered; an older one waits with why, holding back only later
+  messages for that same conversation. An explicit AI sharing refusal or
+  confirmation that the named conversation no longer exists requires the
+  owner to discard the held message. The outbox retains its contents and
+  attachment references on device and never moves it to the current conversation.
 
 ### 4.3 On the app's connection
 
 The app's conversation is open most of the time; delivering on it is one
 call, as the fast way was. With `connection_id` and `session_id`, the core
-sends `session/op` on that connection. If that fails other than on the way
+sends the new message as `session/op` on that connection. If that fails other than on the way
 (the connection is gone, her says it is not attached), it opens one of its
 own: `bots/open` with `history_limit: 0`, so that no history comes back,
-then `session/op`, then closes it.
+then `session/op`, then closes it. Previously waiting messages always use
+this separate connection, and a named destination must match before any
+attachments or prompt are sent.
 
 ### 4.4 What is delivered
 

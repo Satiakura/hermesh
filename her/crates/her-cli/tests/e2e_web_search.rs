@@ -45,6 +45,66 @@ fn search_result(events: &[Value]) -> (String, bool, Value) {
 const THREE_PAGES: [&str; 3] = ["1. 指南\nhttps://docs.example.com/guide\n", "2. 报道\nhttps://news.example.org/story?id=1\n", "3. 旧闻\nhttps://old.example.net/archive\nPublished: 2020-01-01\n"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_web_search_key_requires_current_review_and_builtin_endpoint() {
+    const SAVED: &str = "fixture-search-value-1";
+    const NEWER: &str = "fixture-search-value-2";
+    let env = TestEnv::new("manual", "").await;
+    let file = env.home.path().join("credentials.toml");
+    std::fs::write(&file, format!("\"web-search.brave\" = \"{SAVED}\"\n\"test.other\" = \"unrelated\"\n")).unwrap();
+    let (_child, client, _incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    let initialized = client.request("initialize", json!({"protocol_version": 2, "client_info": {"name": "e2e"}})).await.unwrap();
+    let methods = initialized["methods"].as_array().unwrap();
+    assert!(methods.contains(&json!("web_search/key_offer")) && methods.contains(&json!("web_search/update_key")));
+    let status = client.request("web_search/status", json!({})).await.unwrap();
+    let row = |status: &Value, source: &str| status["sources"].as_array().unwrap().iter().find(|row| row["id"] == source).unwrap().clone();
+    assert_eq!(row(&status, "brave")["key_editable"], true);
+    assert_eq!(row(&status, "brave")["key"], "saved");
+    assert!(row(&status, "exa")["key_editable"].is_null());
+    assert!(row(&status, "deepseek")["key_editable"].is_null());
+    assert!(!status.to_string().contains(SAVED));
+
+    assert!(client.request("web_search/key_offer", json!({"source": "brave", "action": "add"})).await.is_err());
+    let offer = client.request("web_search/key_offer", json!({"source": "brave", "action": "remove"})).await.unwrap();
+    assert_eq!(offer["source"], "brave");
+    assert_eq!(offer["action"], "remove");
+    assert_eq!(offer["token"].as_str().unwrap().len(), 64);
+    assert!(!offer.to_string().contains(SAVED));
+
+    let malformed = client.request("web_search/update_key", json!({"source": "brave", "action": SAVED, "token": offer["token"], "key": null})).await.unwrap_err();
+    assert!(!malformed.to_string().contains(SAVED));
+    assert!(client.request("web_search/update_key", json!({"source": "tavily", "action": "remove", "token": offer["token"]})).await.is_err());
+    assert!(client.request("web_search/update_key", json!({"source": "brave", "action": "remove", "token": offer["token"], "key": null})).await.is_err());
+    client.request("credentials/set", json!({"name": "web-search.brave", "value": NEWER})).await.unwrap();
+    let remove = json!({"source": "brave", "action": "remove", "token": offer["token"]});
+    assert!(client.request("web_search/update_key", remove).await.is_err());
+    assert!(std::fs::read_to_string(&file).unwrap().contains(NEWER));
+
+    let fresh = client.request("web_search/key_offer", json!({"source": "brave", "action": "remove"})).await.unwrap();
+    let remove = json!({"source": "brave", "action": "remove", "token": fresh["token"]});
+    let reply = client.request("web_search/update_key", remove.clone()).await.unwrap();
+    assert_eq!(reply, json!({"source": "brave", "action": "remove", "updated": true}));
+    assert!(client.request("web_search/update_key", remove).await.is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "\"test.other\" = \"unrelated\"");
+    let after = client.request("web_search/status", json!({})).await.unwrap();
+    assert_eq!(row(&after, "brave")["configured"], false);
+    assert_eq!(row(&after, "brave")["enabled"], row(&status, "brave")["enabled"]);
+    assert_eq!(after["sources"].as_array().unwrap().iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+        status["sources"].as_array().unwrap().iter().map(|row| &row["id"]).collect::<Vec<_>>());
+    assert!(env.mock.search_calls().is_empty());
+
+    // The older desktop path can reach this fixture override; the guarded methods cannot.
+    let custom = search_env("").await;
+    let (_custom_child, custom_client, _incoming) = custom.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&custom_client).await;
+    let status = custom_client.request("web_search/status", json!({})).await.unwrap();
+    assert!(row(&status, "tavily")["key_editable"].is_null());
+    assert!(custom_client.request("web_search/key_offer", json!({"source": "tavily", "action": "add"})).await.is_err());
+    let attempted = json!({"source": "tavily", "action": "add", "token": "a".repeat(64), "key": SAVED});
+    assert!(custom_client.request("web_search/update_key", attempted).await.is_err());
+    assert!(custom.mock.search_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_first_usable_service_answers_and_when_it_fails_the_next() {
     let env = search_env("").await;
     let events = exec(&env, "[[mock:web_search:贵州茅台 三季报]] 查一下", &[]).await;

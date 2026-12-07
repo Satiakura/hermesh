@@ -185,6 +185,7 @@ Her 调度团队靠的是 **Hermesh** 网络，一张专为 AI Agent 搭的通�
 | **Windows** | [x64](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-windows-x64-setup.exe) · [ARM64](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-windows-arm64-setup.exe) | Windows 11 |
 | **Linux** | x64：[.deb](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-x64.deb) · [.rpm](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-x64.rpm) · ARM64：[.deb](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-arm64.deb) · [.rpm](https://github.com/hermeshai/hermesh/releases/latest/download/Hermesh-linux-arm64.rpm) | Ubuntu 24.04、Debian 13、Fedora 41 及以上，需 systemd 和 polkit |
 | **iPhone** | 即将上架 App Store | iOS 26 及以上 |
+| **Android** | [从源码构建可信设备客户端](android/README.md) | Android 12 及以上，`arm64-v8a` |
 
 打开应用就能用，不需要注册：Hermesh 会自己找到这台电脑上已经装好并登录的 Claude Code、Codex 等 Agent，马上可以发第一个任务。
 
@@ -367,7 +368,7 @@ hermesh auth login relay.example.com/o_xxxxxxxx
 **服务器存储的数据：** 数据库仅保存你的可信设备、机器与 Agent 的公钥及你签名的授权凭证、撤销列表、有效期 10 分钟的配对请求、保留 30 天的连接元数据，以及尚未取走的加密消息；机器在线状态仅保存在内存中。服务器从不保存会话内容，也不持有可解密 CLI 会话的密钥。开启 MCP 网关时，服务器会像 hermesh.io 一样保管这些 MCP 连接的密钥。
 
 > [!NOTE]
-> **与官方服务的一点区别：** 自建服务器无法向 iPhone 发送 APNs 推送通知（Apple 仅接受由 App 专属私钥签名的推送）。打开 iPhone 客户端时会立即同步最新状态。
+> **推送通知：** 自建服务器无法向 iPhone 发送 APNs 推送通知（Apple 仅接受由 App 专属私钥签名的推送）。打开 iPhone 客户端时会立即同步最新状态。使用自己的 Firebase 项目编译 Android 客户端后，也可为该客户端[启用加密推送](android/README.md#enable-background-notifications)。
 
 <details>
 <summary>无域名试用、版本更新、反向代理及数据备份</summary>
@@ -434,6 +435,7 @@ hermesh auth login relay.example.com/o_xxxxxxxx
 | Hermesh 桌面端 (macOS / Windows) | `apps/desktop` | 基于 Electron 与 React 的桌面应用：负责审批请求、展示 Agent / 机器 / 会话状态，内置 `hermeshd` |
 | 硬件签名器 (Signers) | `apps/signer/macos`, `cmd/hermesh-signer` | 独立签名进程，保护管理私钥并展示签名内容：macOS 下基于 Swift 与 Secure Enclave (Touch ID)，Windows 下基于 Go 与 TPM (Windows Hello) |
 | Hermesh iPhone 端 | `apps/ios`, `cmd/hermesh-mobile` | 基于 SwiftUI 与共享 Go 核心的 iOS 客户端：负责审批请求、跟进会话、回答 Agent 提问 |
+| Hermesh Android 端 | `android`, `cmd/hermesh-android` | 基于共享 Go 核心的 Android 可信设备客户端：查看和继续会话、处理审批 |
 | Her 内核 | `her/` | Her 的 Agent 内核，独立的 Rust 工作区：模型、工具、记忆、定时任务、浏览器与文档；也可作为命令行 `her` 单独使用，见 [her/README.md](her/README.md) |
 | `hermeshd` | `cmd/hermeshd` | 运行在每台执行机器上的守护进程，负责管理编码 Agent 会话；`hermeshd device` 提供 Linux 可信设备功能 |
 | `hermesh` | `cmd/hermesh` | 供 Agent 调用的命令行工具：管理会话与收发消息 |
@@ -442,6 +444,7 @@ hermesh auth login relay.example.com/o_xxxxxxxx
 ```text
 her/        Her 的 Agent 内核（Rust）
 apps/       桌面端应用、iPhone 端应用、macOS 签名器
+android/    Android 可信设备客户端与构建脚本
 cmd/        上述各可执行程序的入口
 internal/   机器与会话运行时、编码 Agent 适配器（Claude Code、Codex、ACP）、签名器核心、Owner、系统服务
 pkg/        中继服务、MCP 网关、密码学身份、传输层流拼接

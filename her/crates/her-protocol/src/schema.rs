@@ -151,6 +151,21 @@ pub fn document() -> Value {
             name::<api::Empty>(g),
         ),
         (
+            method::SESSION_PERMISSION_MODE,
+            Some(name::<api::SessionPermissionModeParams>(g)),
+            name::<api::SessionPermissionModeResult>(g),
+        ),
+        (
+            method::SESSION_PERMISSION_MODE_ASK,
+            Some(name::<api::SessionPermissionModeAskParams>(g)),
+            name::<api::SessionPermissionModeAskResult>(g),
+        ),
+        (
+            method::SESSION_AGENT_STOP_EXACT,
+            Some(name::<api::SessionAgentStopParams>(g)),
+            name::<api::SessionAgentStopResult>(g),
+        ),
+        (
             method::SESSION_HISTORY,
             Some(name::<api::SessionHistoryParams>(g)),
             name::<api::TranscriptPage>(g),
@@ -209,6 +224,21 @@ pub fn document() -> Value {
             name::<api::AuthSetResult>(g),
         ),
         (
+            method::AUTH_KEY_OFFER,
+            Some(name::<api::AuthKeyOfferParams>(g)),
+            name::<api::AuthKeyOfferResult>(g),
+        ),
+        (
+            method::AUTH_ADD_KEY,
+            Some(name::<api::AuthAddKeyParams>(g)),
+            name::<api::AuthAddKeyResult>(g),
+        ),
+        (
+            method::AUTH_UPDATE_KEY,
+            Some(name::<api::AuthUpdateKeyParams>(g)),
+            name::<api::AuthUpdateKeyResult>(g),
+        ),
+        (
             method::MODELS_REFRESH,
             Some(name::<api::ModelsRefreshParams>(g)),
             name::<api::ModelsRefreshResult>(g),
@@ -234,6 +264,7 @@ pub fn document() -> Value {
         (method::CHATGPT_STATUS, None, name::<api::ChatGptStatus>(g)),
         (method::CHATGPT_CANCEL, Some(name::<api::ChatGptCancelParams>(g)), name::<api::ChatGptStatus>(g)),
         (method::CHATGPT_LOGOUT, None, name::<api::ChatGptStatus>(g)),
+        (method::CHATGPT_DISCONNECT_EXACT, Some(name::<api::ChatGptDisconnectParams>(g)), name::<api::ChatGptDisconnectResult>(g)),
         (method::CONNECTIONS_LIST, None, name::<api::ConnectionsSnapshot>(g)),
         (method::CONNECTIONS_DISCOVER, None, name::<api::ConnectionsDiscoveryResult>(g)),
         (method::CONNECTIONS_CONNECT, Some(name::<api::ConnectionConnectParams>(g)), name::<api::ConnectionsSnapshot>(g)),
@@ -250,6 +281,8 @@ pub fn document() -> Value {
         (method::SKILLS_FILES, Some(name::<customize::SkillsFilesParams>(g)), name::<customize::SkillsFilesResult>(g)),
         (method::SKILLS_READ, Some(name::<customize::SkillsReadParams>(g)), name::<customize::SkillsReadResult>(g)),
         (method::SKILLS_INSTALL, Some(name::<customize::SkillsInstallParams>(g)), name::<customize::SkillsInstallResult>(g)),
+        (method::SKILLS_PREPARE_INSTALL_ARCHIVE, Some(name::<customize::SkillsPrepareInstallArchiveParams>(g)), name::<customize::SkillsPrepareInstallArchiveResult>(g)),
+        (method::SKILLS_COMMIT_INSTALL_ARCHIVE, Some(name::<customize::SkillsCommitInstallArchiveParams>(g)), name::<customize::SkillsCommitInstallArchiveResult>(g)),
         (method::SKILLS_REMOVE, Some(name::<customize::SkillsRemoveParams>(g)), name::<api::Empty>(g)),
         (method::SKILLS_SET_ENABLED, Some(name::<customize::SkillsSetEnabledParams>(g)), name::<customize::SkillsSetEnabledResult>(g)),
         (method::MCP_LIST, Some(name::<customize::McpListParams>(g)), name::<customize::McpListResult>(g)),
@@ -265,6 +298,8 @@ pub fn document() -> Value {
         (method::WEB_SEARCH_STATUS, None, name::<web_search::WebSearchStatus>(g)),
         (method::WEB_SEARCH_TEST, Some(name::<web_search::WebSearchTestParams>(g)), name::<web_search::WebSearchTestResult>(g)),
         (method::WEB_SEARCH_SET_KEY, Some(name::<web_search::WebSearchSetKeyParams>(g)), name::<web_search::WebSearchSetKeyResult>(g)),
+        (method::WEB_SEARCH_KEY_OFFER, Some(name::<web_search::WebSearchKeyOfferParams>(g)), name::<web_search::WebSearchKeyOfferResult>(g)),
+        (method::WEB_SEARCH_UPDATE_KEY, Some(name::<web_search::WebSearchUpdateKeyParams>(g)), name::<web_search::WebSearchUpdateKeyResult>(g)),
         (method::BROWSER_HOST, Some(name::<api::BrowserHostParams>(g)), name::<api::BrowserHostResult>(g)),
         (method::DOCX_HOST, None, name::<api::Empty>(g)),
         (method::MESH_HOST, Some(name::<api::MeshHostParams>(g)), name::<api::Empty>(g)),
@@ -282,6 +317,7 @@ pub fn document() -> Value {
         (method::BROWSER_INSTALL, None, name::<api::Empty>(g)),
         (method::BROWSER_ASSIGN_TAB, Some(name::<api::BrowserAssignTabParams>(g)), name::<api::Empty>(g)),
         (method::BROWSER_LIVE_START, Some(name::<api::BrowserLiveStartParams>(g)), name::<api::BrowserLiveStartResult>(g)),
+        (method::BROWSER_LIVE_START_APPROVED, Some(name::<api::BrowserLiveStartApprovedParams>(g)), name::<api::BrowserLiveStartApprovedResult>(g)),
         (method::BROWSER_LIVE_STOP, Some(name::<api::BrowserLiveStopParams>(g)), name::<api::Empty>(g)),
         (method::BROWSER_LIVE_INPUT, Some(name::<api::BrowserLiveInputParams>(g)), name::<api::Empty>(g)),
         (method::FILES_LIST, Some(name::<files::FilesListParams>(g)), name::<files::FilesListResult>(g)),
@@ -328,9 +364,13 @@ pub fn document() -> Value {
         (method::BOTS_READ, Some(name::<bot::BotIdParams>(g)), name::<api::Empty>(g)),
         (method::BOTS_UNREAD, Some(name::<bot::BotIdParams>(g)), name::<api::Empty>(g)),
         (method::BOTS_CLEAR, Some(name::<bot::BotIdParams>(g)), name::<api::Empty>(g)),
+        (method::BOTS_CLEAR_PREPARE, Some(name::<bot::BotClearPrepareParams>(g)), name::<bot::BotClearReview>(g)),
+        (method::BOTS_CLEAR_COMMIT, Some(name::<bot::BotClearCommitParams>(g)), name::<bot::BotClearReceipt>(g)),
         (method::BOTS_DELETE, Some(name::<bot::BotIdParams>(g)), name::<api::Empty>(g)),
         (method::BOTS_MEMORY, Some(name::<bot::BotIdParams>(g)), name::<bot::BotMemoryResult>(g)),
         (method::BOTS_MEMORY_CLEAR, Some(name::<bot::BotIdParams>(g)), name::<api::Empty>(g)),
+        (method::BOTS_MEMORY_CLEAR_PREPARE, Some(name::<bot::BotIdParams>(g)), name::<bot::BotMemoryClearReview>(g)),
+        (method::BOTS_MEMORY_CLEAR_COMMIT, Some(name::<bot::BotMemoryClearCommitParams>(g)), name::<bot::BotMemoryClearReceipt>(g)),
         (method::BOTS_CONVERSATION_NEW, Some(name::<bot::BotConversationNewParams>(g)), name::<bot::BotConversationNewResult>(g)),
         (method::BOTS_CONVERSATIONS, Some(name::<bot::BotIdParams>(g)), name::<bot::BotConversationsResult>(g)),
         (method::BOTS_CONVERSATION_DELETE, Some(name::<bot::BotConversationParams>(g)), name::<api::Empty>(g)),
@@ -344,7 +384,11 @@ pub fn document() -> Value {
         (method::BOTS_ROUTINE_RUN_NOW, Some(name::<bot::BotRoutineParams>(g)), name::<api::Empty>(g)),
         (method::BOTS_ROUTINE_STOP, Some(name::<bot::BotRoutineParams>(g)), name::<api::Empty>(g)),
         (method::BOTS_ROUTINE_DELETE, Some(name::<bot::BotRoutineParams>(g)), name::<api::Empty>(g)),
+        (method::BOTS_ROUTINE_DELETE_PREPARE, Some(name::<bot::BotRoutineParams>(g)), name::<bot::BotRoutineDeleteReview>(g)),
+        (method::BOTS_ROUTINE_DELETE_COMMIT, Some(name::<bot::BotRoutineDeleteCommitParams>(g)), name::<bot::BotRoutineDeleteReceipt>(g)),
         (method::CARDS_ANSWER, Some(name::<card::CardsAnswerParams>(g)), name::<card::CardsAnswerResult>(g)),
+        (method::CARDS_MOBILE_MANUAL_REVIEW, Some(name::<card::CardsMobileManualReviewParams>(g)), name::<card::CardsMobileManualReview>(g)),
+        (method::CARDS_MOBILE_MANUAL_DECLINE, Some(name::<card::CardsMobileManualDeclineParams>(g)), name::<card::CardsMobileManualDeclined>(g)),
     ];
     let client_notifications = [
         (method::CANCEL_REQUEST, name::<api::CancelRequestParams>(g)),
@@ -454,6 +498,9 @@ pub fn stability(name: &str) -> &'static str {
         "providers/",
         "models/configure",
         "models/catalog",
+        method::AUTH_KEY_OFFER,
+        method::AUTH_ADD_KEY,
+        method::AUTH_UPDATE_KEY,
     ];
     if INTERNAL.contains(&name) {
         "internal"

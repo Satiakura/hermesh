@@ -36,6 +36,21 @@ type Core struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	nextScreenID          int64
+	screen                *screenPackets
+	screenTransition      int
+	connectorAuth         *mobileConnectorOp
+	herDeliveryDir        string
+	herDelivery           *mobileDeliveryOp
+	herDeliveryEnded      string
+	privateDataDir        string
+	herSkillArchiveReview *mobileHerSkillArchiveProof
+	herWebSearchKey       *mobileHerWebSearchKeyProof
+	herModelKey           *mobileHerModelKeyProof
+	herBrowserInstalling  bool
+	foregroundLease       context.Context
+	cancelForegroundLease context.CancelFunc
+
 	streamsMu sync.Mutex
 	nextID    int64
 	streams   map[int64]*ffiStream
@@ -44,7 +59,7 @@ type Core struct {
 // Start opens the owner's data under dataDir, serves LocalService and keeps
 // the relay connection up (Resume).
 func Start(dataDir string, log *slog.Logger) (*Core, error) {
-	o, err := owner.Open(owner.Config{DataDir: filepath.Join(dataDir, "owner"), Logger: log, NoLocalMachine: true})
+	c, err := open(dataDir, log, false)
 	if err != nil {
 		return nil, err
 	}
@@ -52,16 +67,16 @@ func Start(dataDir string, log *slog.Logger) (*Core, error) {
 	rand.Read(b)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		c.o.Close()
 		return nil, err
 	}
-	localHandler := o.LocalHandler()
-	c := &Core{o: o, handler: localHandler, port: ln.Addr().(*net.TCPAddr).Port, token: hex.EncodeToString(b), log: log, streams: map[int64]*ffiStream{}}
+	c.port, c.token = ln.Addr().(*net.TCPAddr).Port, hex.EncodeToString(b)
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
 	protocols.SetUnencryptedHTTP2(true)
 	mux := http.NewServeMux()
-	mux.Handle("/", localHandler)
-	mux.Handle("/screen/", o.ScreenHandler()) // Computer Control's picture and input (owner.ScreenHandler)
+	mux.Handle("/", c.handler)
+	mux.Handle("/screen/", c.o.ScreenHandler()) // Computer Control's picture and input (owner.ScreenHandler)
 	c.srv = &http.Server{Handler: c.authorize(mux), Protocols: &protocols}
 	c.mu.Lock()
 	c.serveLocked(ln)
@@ -70,12 +85,46 @@ func Start(dataDir string, log *slog.Logger) (*Core, error) {
 	return c, nil
 }
 
-// Port is the loopback port LocalService is served on.
+// StartInProcess opens the owner core without a TCP listener. The app uses
+// the InvokeUnary and OpenStream bridges and keeps all LocalService traffic
+// private to its own process.
+func StartInProcess(dataDir string, log *slog.Logger) (*Core, error) {
+	c, err := open(dataDir, log, true)
+	if err != nil {
+		return nil, err
+	}
+	c.Resume()
+	return c, nil
+}
+
+func open(dataDir string, log *slog.Logger, inProcess bool) (*Core, error) {
+	cfg := owner.Config{DataDir: filepath.Join(dataDir, "owner"), Logger: log, NoLocalMachine: true}
+	if inProcess {
+		cfg.OnWorkspaceErase = func(ownerID string) {
+			if err := noteWorkspaceErase(dataDir, ownerID); err != nil {
+				log.Warn("could not record app workspace cleanup", "err", err)
+			}
+		}
+	}
+	o, err := owner.Open(cfg)
+	if err != nil {
+		return nil, err
+	}
+	stage := filepath.Join(dataDir, "her-staged")
+	cleanHerDeliveryStages(stage)
+	c := &Core{o: o, handler: o.LocalHandler(), log: log, streams: map[int64]*ffiStream{}, herDeliveryDir: stage}
+	if inProcess && filepath.IsAbs(dataDir) {
+		c.privateDataDir = dataDir
+	}
+	return c, nil
+}
+
+// Port is the loopback port LocalService is served on (zero in process mode).
 func (c *Core) Port() int { return c.port }
 
 // listenLocked serves LocalService on its port again, unless it is.
 func (c *Core) listenLocked() {
-	if c.ln != nil {
+	if c.srv == nil || c.ln != nil {
 		return
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", c.port))
@@ -104,8 +153,10 @@ func (c *Core) Resume() {
 	started := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.srv.SetKeepAlivesEnabled(true)
-	c.listenLocked()
+	if c.srv != nil {
+		c.srv.SetKeepAlivesEnabled(true)
+		c.listenLocked()
+	}
 	if c.cancel != nil {
 		return
 	}
@@ -129,11 +180,22 @@ func (c *Core) Pause() {
 	c.mu.Lock()
 	cancel, done := c.cancel, c.done
 	c.cancel, c.done = nil, nil
+	c.closeScreenLocked()
+	c.closeConnectorAuthLocked()
+	c.closeMobileHerHistoryStreams()
+	c.resetForegroundLeaseLocked()
+	// Android's file picker can cover the app; only an already verified
+	// stage may survive that pause.
+	if c.herDelivery != nil && c.herDelivery.path == "" {
+		c.closeHerDeliveryLocked()
+	}
 	if c.ln != nil {
 		c.ln.Close()
 		c.ln = nil
 	}
-	c.srv.SetKeepAlivesEnabled(false) // nor on a connection kept open for the next call
+	if c.srv != nil {
+		c.srv.SetKeepAlivesEnabled(false) // nor on a connection kept open for the next call
+	}
 	c.mu.Unlock()
 	c.o.Pause()
 	if cancel != nil {
@@ -141,6 +203,29 @@ func (c *Core) Pause() {
 		<-done
 	}
 	c.log.Info("mobile: core pause", "after_ms", time.Since(started).Milliseconds())
+}
+
+// Guards scoped mobile actions and proofs against pause and profile changes.
+func (c *Core) mobileForegroundLease() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancel == nil || c.screenTransition != 0 {
+		return nil
+	}
+	if c.foregroundLease == nil {
+		c.foregroundLease, c.cancelForegroundLease = context.WithCancel(context.Background())
+	}
+	return c.foregroundLease
+}
+
+func (c *Core) resetForegroundLeaseLocked() {
+	if c.cancelForegroundLease != nil {
+		c.cancelForegroundLease()
+	}
+	c.foregroundLease, c.cancelForegroundLease = nil, nil
+	c.herSkillArchiveReview = nil
+	c.herWebSearchKey = nil
+	c.herModelKey = nil
 }
 
 // SetCellularOnly records whether the phone currently uses cellular only (no

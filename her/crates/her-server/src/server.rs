@@ -124,6 +124,8 @@ pub(crate) struct Inner {
     pub(crate) browser_live: Mutex<HashMap<crate::conn::ConnId, crate::browser_live::ActiveLiveView>>,
     /// Model lists and the catalog (crate::models).
     pub(crate) model_upkeep: crate::models::Upkeep,
+    pub(crate) model_key_offers: crate::model_key::KeyOffers,
+    pub(crate) web_search_key_offers: crate::web_search::KeyOffers,
     pub(crate) home: HerHome,
     pub(crate) overrides: Vec<String>,
     mcp_servers: Vec<McpServerConfig>,
@@ -133,7 +135,7 @@ pub(crate) struct Inner {
     store: Arc<JsonlStore>,
     sessions: Mutex<HashMap<String, HubHandle>>,
     /// Serializes loading so a session is opened once even when resumed concurrently.
-    loading: tokio::sync::Mutex<()>,
+    pub(crate) loading: tokio::sync::Mutex<()>,
     next_conn: AtomicU64,
     shutdown: CancellationToken,
     closing: AtomicBool,
@@ -214,6 +216,8 @@ impl Server {
             browser_install: Mutex::new(None),
             browser_live: Mutex::new(HashMap::new()),
             model_upkeep: crate::models::Upkeep::new(workspace.config.models_network),
+            model_key_offers: Default::default(),
+            web_search_key_offers: Default::default(),
             feed: Arc::new(ListFeed::default()),
             bots,
             routines,
@@ -771,6 +775,34 @@ impl Server {
                 respond,
             })
             .await
+    }
+
+    pub(crate) async fn checked_permission_mode(
+        &self,
+        id: &str,
+        conn: ConnHandle,
+        expected: Option<PermissionMode>,
+    ) -> Result<PermissionMode, RpcError> {
+        if expected == Some(PermissionMode::Manual) {
+            return Err(RpcError::invalid_params("this request can only switch a session to manual"));
+        }
+        let (reply, result) = oneshot::channel();
+        self.loaded(id)?.send(HubCmd::PermissionMode { conn, expected, reply }).await?;
+        result.await.map_err(|_| errors::session_closed(id))?
+    }
+
+    pub(crate) async fn stop_exact_agent_task(
+        &self, id: &str, conn: ConnHandle, agent: String, task: String,
+    ) -> Result<(), RpcError> {
+        let valid_agent = uuid::Uuid::parse_str(&agent).is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == agent);
+        let valid_task = task.strip_prefix('t').and_then(|digits| digits.parse::<u32>().ok())
+            .is_some_and(|n| n > 0 && format!("t{n}") == task);
+        if !valid_agent || !valid_task {
+            return Err(RpcError::invalid_params("invalid exact sub-agent task"));
+        }
+        let (reply, result) = oneshot::channel();
+        self.loaded(id)?.send(HubCmd::AgentStopExact { conn, agent, task, reply }).await?;
+        result.await.map_err(|_| errors::session_closed(id))?
     }
 
     pub async fn history(

@@ -459,7 +459,7 @@ func TestHerConversationIncrementalOpen(t *testing.T) {
 	dir := t.TempDir()
 	h := &herScript{results: map[string]string{
 		"bots/subscribe": `{"bots":[` + herBotJSON + `]}`,
-		"bots/open":      herOpened("conv-her", 4, herUserMsg("u1", "hello")),
+		"bots/open":      `{"resume_epoch":"ep1",` + herOpened("conv-her", 4, herUserMsg("u1", "hello"))[1:],
 	}}
 	d, o := scriptedOwner(t, dir, h)
 	herFollow(t, o, herSubscribe)
@@ -573,4 +573,47 @@ func TestHerWaitingSettledByOpenEventsAndDelta(t *testing.T) {
 	if got := waitingIDs(); got != "hw_still_waiting" {
 		t.Fatalf("after applyHerDelta: got %q, want hw_still_waiting", got)
 	}
+}
+
+func TestHerWaitingConfirmationRequiresItsExactConversation(t *testing.T) {
+	h := &herScript{results: map[string]string{}}
+	d, o := scriptedOwner(t, t.TempDir(), h)
+	defer d.Close()
+	for _, w := range []*localv1.HerWaiting{
+		{Id: "hw_exact", Conversation: "old-main", BotId: "her"},
+		{Id: "hw_legacy", BotId: "her"},
+		{Id: "hw_other_bot", Conversation: "old-main", BotId: "other"},
+		{Id: "hw_explicit_hold", Conversation: "old-main", BotId: "her", Error: heldHerConversation},
+	} {
+		w.MachineId = "m_1"
+		if err := o.st.addHerWaiting(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := func(want string) {
+		t.Helper()
+		list, err := o.st.herWaiting("m_1", "")
+		var ids []string
+		for _, w := range list {
+			ids = append(ids, w.GetId())
+		}
+		if err != nil || strings.Join(ids, " ") != want {
+			t.Fatalf("remaining waiting rows: %v (%v), wanted %s", ids, err, want)
+		}
+	}
+	open := func(requested, session string) {
+		t.Helper()
+		h.results["bots/open"] = fmt.Sprintf(`{"session_id":%q,"snapshot":{"queued":[
+			{"id":"hw_exact"},{"id":"hw_legacy"},{"id":"hw_other_bot"},{"id":"hw_explicit_hold"}]}}`, session)
+		herFollow(t, o, &herv1.Request{Method: "bots/open", Params: []byte(fmt.Sprintf(
+			`{"bot_id":"her","conversation":%q}`, requested))})
+	}
+	open("old-main", "different")
+	before("hw_exact hw_legacy hw_other_bot hw_explicit_hold")
+	open("different", "different")
+	before("hw_exact hw_legacy hw_other_bot hw_explicit_hold")
+	open("old-main", "old-main")
+	before("hw_legacy hw_other_bot hw_explicit_hold")
+	open("", "current-main")
+	before("hw_other_bot hw_explicit_hold")
 }

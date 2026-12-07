@@ -13,6 +13,7 @@ pub mod connection;
 pub mod directory;
 pub mod discovery;
 pub mod error;
+pub mod guarded_model_key;
 pub mod model;
 pub mod names;
 pub mod probe;

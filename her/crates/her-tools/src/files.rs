@@ -142,6 +142,91 @@ pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Moves a directory on one volume and never replaces an existing destination.
+/// An unsupported platform or filesystem must not degrade to ordinary rename.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: The path buffers are NUL-terminated and remain live for the call.
+    #[cfg(target_os = "linux")]
+    let result = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    // SAFETY: The path buffers are NUL-terminated and remain live for the call.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+pub fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        path.push(0);
+        Ok(path)
+    }
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: Both wide buffers are NUL-terminated and remain live for the call.
+    // Zero flags allow neither replacement nor a cross-volume copy.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn rename_noreplace(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Opens only a regular final path component, refusing links and reparse points.
+pub fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // NONBLOCK also prevents a racing swap to a FIFO hanging this read.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "expected a regular, unlinked file"));
+    }
+    Ok(file)
+}
+
+pub fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum StaleReason {
     NotRead,

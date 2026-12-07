@@ -552,12 +552,20 @@ func runMockCodex() {
 		case "thread/backgroundTerminals/terminate":
 			var p struct {
 				ProcessID string `json:"processId"`
+				ThreadID  string `json:"threadId"`
 			}
 			_ = json.Unmarshal(m.Params, &p)
 			if rec := os.Getenv("MOCK_CODEX_TERM_REC"); rec != "" {
 				_ = os.WriteFile(rec, []byte(p.ProcessID), 0o644)
 			}
-			write(map[string]any{"id": *m.ID, "result": map[string]any{}})
+			result := map[string]any{}
+			switch os.Getenv("MOCK_CODEX_TERM_ACK") {
+			case "confirmed":
+				result["terminated"] = p.ThreadID == "cx_th_99" && p.ProcessID == "pty_real_77"
+			case "rejected":
+				result["terminated"] = false
+			}
+			write(map[string]any{"id": *m.ID, "result": result})
 		case "thread/fork":
 			write(map[string]any{"id": *m.ID, "result": map[string]any{"thread": map[string]any{"id": "cx_th_forked"}}})
 		case "thread/unarchive":

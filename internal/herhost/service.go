@@ -43,6 +43,7 @@ func (h *Host) Open(ctx context.Context, req *herv1.OpenRequest, send func(*herv
 	if err := callSetup(ctx, c, req.GetSetup(), setup, opened); err != nil {
 		return h.lost(ctx, err)
 	}
+	c.bindMemoryPageScope(req.GetSetup(), opened.GetResponses())
 	if err := send(&herv1.OpenEvent{Kind: &herv1.OpenEvent_Opened{Opened: opened}}); err != nil {
 		return err
 	}
@@ -105,6 +106,30 @@ func callSetup(ctx context.Context, c *conn, reqs []*herv1.Request, setup []json
 // Call sends one request: on the connection req names, or on one of its own.
 func (h *Host) Call(ctx context.Context, req *herv1.CallRequest) (*herv1.CallResponse, error) {
 	r := req.GetRequest()
+	if r.GetMethod() == MemoryPageReadMethod {
+		return h.readMemoryPageCall(ctx, req.GetConnectionId(), r.GetParams())
+	}
+	if r.GetMethod() == MemoryClearPrepareMethod || r.GetMethod() == MemoryClearCommitMethod {
+		return h.clearMemoryCall(ctx, req.GetConnectionId(), r.GetMethod(), r.GetParams())
+	}
+	if r.GetMethod() == RoutineRemovePrepareMethod || r.GetMethod() == RoutineRemoveCommitMethod {
+		return h.removeRoutineCall(ctx, req.GetConnectionId(), r.GetMethod(), r.GetParams())
+	}
+	if r.GetMethod() == MainClearPrepareMethod || r.GetMethod() == MainClearCommitMethod {
+		return h.clearMainCall(ctx, req.GetConnectionId(), r.GetMethod(), r.GetParams())
+	}
+	if r.GetMethod() == HerPermissionModeReadMethod || r.GetMethod() == HerPermissionModeAskMethod {
+		return h.permissionModeCall(ctx, req.GetConnectionId(), r.GetMethod(), r.GetParams())
+	}
+	if r.GetMethod() == HerAgentStopMethod {
+		return h.agentStopCall(ctx, req.GetConnectionId(), r.GetParams())
+	}
+	if r.GetMethod() == HerManualCardReviewMethod || r.GetMethod() == HerManualCardDeclineMethod {
+		return h.mobileManualCardCall(ctx, req.GetConnectionId(), r.GetMethod(), r.GetParams())
+	}
+	if isReviewedHerModelKeyMethod(r.GetMethod()) {
+		return h.modelKeyCall(ctx, req.GetConnectionId(), r.GetMethod(), r.GetParams())
+	}
 	params, err := check(r.GetMethod(), r.GetParams())
 	if err != nil {
 		return nil, err
@@ -123,6 +148,9 @@ func (h *Host) Call(ctx context.Context, req *herv1.CallRequest) (*herv1.CallRes
 	res, err := c.call(ctx, r.GetMethod(), params)
 	if err != nil {
 		return nil, h.lost(ctx, err)
+	}
+	if r.GetMethod() == "session/detach" && res.GetError() == nil {
+		c.forgetMemoryPageScope(params)
 	}
 	return &herv1.CallResponse{Response: res}, nil
 }

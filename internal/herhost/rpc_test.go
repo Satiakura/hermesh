@@ -21,6 +21,11 @@ import (
 // fakeHer listens on a socket like her: each connection answers initialize,
 // then hands every other request to handle with the connection to write to.
 func fakeHer(t *testing.T, handle func(req map[string]any, c net.Conn)) string {
+	return fakeHerWithMethods(t, nil, handle)
+}
+
+func fakeHerWithMethods(t *testing.T, methods []string, handle func(req map[string]any, c net.Conn)) string {
+	methodsJSON, _ := json.Marshal(methods)
 	dir, err := os.MkdirTemp("", "hh")
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +54,7 @@ func fakeHer(t *testing.T, handle func(req map[string]any, c net.Conn)) string {
 						return
 					}
 					if req["method"] == "initialize" {
-						fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%v,"result":{"protocol_version":2,"server_info":{"name":"her","version":"9.9"},"capabilities":{}}}`+"\n", req["id"])
+						fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%v,"result":{"protocol_version":2,"server_info":{"name":"her","version":"9.9"},"capabilities":{},"methods":%s}}`+"\n", req["id"], methodsJSON)
 						continue
 					}
 					handle(req, c)

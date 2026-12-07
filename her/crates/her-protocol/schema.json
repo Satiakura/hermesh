@@ -11,7 +11,19 @@
       "$ref": "#/definitions/AiActionResult"
     },
     {
+      "$ref": "#/definitions/AuthAddKeyParams"
+    },
+    {
+      "$ref": "#/definitions/AuthAddKeyResult"
+    },
+    {
       "$ref": "#/definitions/AuthDeleteParams"
+    },
+    {
+      "$ref": "#/definitions/AuthKeyOfferParams"
+    },
+    {
+      "$ref": "#/definitions/AuthKeyOfferResult"
     },
     {
       "$ref": "#/definitions/AuthSetParams"
@@ -20,7 +32,25 @@
       "$ref": "#/definitions/AuthSetResult"
     },
     {
+      "$ref": "#/definitions/AuthUpdateKeyParams"
+    },
+    {
+      "$ref": "#/definitions/AuthUpdateKeyResult"
+    },
+    {
       "$ref": "#/definitions/BotAvatarResult"
+    },
+    {
+      "$ref": "#/definitions/BotClearCommitParams"
+    },
+    {
+      "$ref": "#/definitions/BotClearPrepareParams"
+    },
+    {
+      "$ref": "#/definitions/BotClearReceipt"
+    },
+    {
+      "$ref": "#/definitions/BotClearReview"
     },
     {
       "$ref": "#/definitions/BotConversationNewParams"
@@ -41,6 +71,15 @@
       "$ref": "#/definitions/BotIdParams"
     },
     {
+      "$ref": "#/definitions/BotMemoryClearCommitParams"
+    },
+    {
+      "$ref": "#/definitions/BotMemoryClearReceipt"
+    },
+    {
+      "$ref": "#/definitions/BotMemoryClearReview"
+    },
+    {
       "$ref": "#/definitions/BotMemoryResult"
     },
     {
@@ -48,6 +87,15 @@
     },
     {
       "$ref": "#/definitions/BotResult"
+    },
+    {
+      "$ref": "#/definitions/BotRoutineDeleteCommitParams"
+    },
+    {
+      "$ref": "#/definitions/BotRoutineDeleteReceipt"
+    },
+    {
+      "$ref": "#/definitions/BotRoutineDeleteReview"
     },
     {
       "$ref": "#/definitions/BotRoutineParams"
@@ -104,6 +152,12 @@
       "$ref": "#/definitions/BrowserLiveInputParams"
     },
     {
+      "$ref": "#/definitions/BrowserLiveStartApprovedParams"
+    },
+    {
+      "$ref": "#/definitions/BrowserLiveStartApprovedResult"
+    },
+    {
       "$ref": "#/definitions/BrowserLiveStartParams"
     },
     {
@@ -149,10 +203,28 @@
       "$ref": "#/definitions/CardsAnswerResult"
     },
     {
+      "$ref": "#/definitions/CardsMobileManualDeclineParams"
+    },
+    {
+      "$ref": "#/definitions/CardsMobileManualDeclined"
+    },
+    {
+      "$ref": "#/definitions/CardsMobileManualReview"
+    },
+    {
+      "$ref": "#/definitions/CardsMobileManualReviewParams"
+    },
+    {
       "$ref": "#/definitions/ChatGptCancelParams"
     },
     {
       "$ref": "#/definitions/ChatGptCompleteParams"
+    },
+    {
+      "$ref": "#/definitions/ChatGptDisconnectParams"
+    },
+    {
+      "$ref": "#/definitions/ChatGptDisconnectResult"
     },
     {
       "$ref": "#/definitions/ChatGptLoginParams"
@@ -617,6 +689,12 @@
       "$ref": "#/definitions/ResourceReadResult"
     },
     {
+      "$ref": "#/definitions/SessionAgentStopParams"
+    },
+    {
+      "$ref": "#/definitions/SessionAgentStopResult"
+    },
+    {
       "$ref": "#/definitions/SessionAttachParams"
     },
     {
@@ -647,6 +725,18 @@
       "$ref": "#/definitions/SessionOpParams"
     },
     {
+      "$ref": "#/definitions/SessionPermissionModeAskParams"
+    },
+    {
+      "$ref": "#/definitions/SessionPermissionModeAskResult"
+    },
+    {
+      "$ref": "#/definitions/SessionPermissionModeParams"
+    },
+    {
+      "$ref": "#/definitions/SessionPermissionModeResult"
+    },
+    {
       "$ref": "#/definitions/SessionRenameParams"
     },
     {
@@ -657,6 +747,12 @@
     },
     {
       "$ref": "#/definitions/SkillsChangedParams"
+    },
+    {
+      "$ref": "#/definitions/SkillsCommitInstallArchiveParams"
+    },
+    {
+      "$ref": "#/definitions/SkillsCommitInstallArchiveResult"
     },
     {
       "$ref": "#/definitions/SkillsFilesParams"
@@ -675,6 +771,12 @@
     },
     {
       "$ref": "#/definitions/SkillsListResult"
+    },
+    {
+      "$ref": "#/definitions/SkillsPrepareInstallArchiveParams"
+    },
+    {
+      "$ref": "#/definitions/SkillsPrepareInstallArchiveResult"
     },
     {
       "$ref": "#/definitions/SkillsReadParams"
@@ -710,6 +812,12 @@
       "$ref": "#/definitions/TranscriptPage"
     },
     {
+      "$ref": "#/definitions/WebSearchKeyOfferParams"
+    },
+    {
+      "$ref": "#/definitions/WebSearchKeyOfferResult"
+    },
+    {
       "$ref": "#/definitions/WebSearchSetKeyParams"
     },
     {
@@ -723,6 +831,12 @@
     },
     {
       "$ref": "#/definitions/WebSearchTestResult"
+    },
+    {
+      "$ref": "#/definitions/WebSearchUpdateKeyParams"
+    },
+    {
+      "$ref": "#/definitions/WebSearchUpdateKeyResult"
     }
   ],
   "definitions": {
@@ -1483,6 +1597,52 @@
         }
       ]
     },
+    "AuthAddKeyParams": {
+      "additionalProperties": false,
+      "description": "Verify a key with the reviewed provider and save it only if none has been added.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "provider",
+        "token"
+      ],
+      "type": "object"
+    },
+    "AuthAddKeyResult": {
+      "properties": {
+        "models": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "saved": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "models",
+        "provider",
+        "saved",
+        "verified"
+      ],
+      "type": "object"
+    },
     "AuthDeleteParams": {
       "description": "Parameters of `auth/delete`.",
       "properties": {
@@ -1492,6 +1652,55 @@
       },
       "required": [
         "provider"
+      ],
+      "type": "object"
+    },
+    "AuthKeyOfferParams": {
+      "additionalProperties": false,
+      "description": "Review a change to an API key for a supported provider at its built-in endpoint.",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelKeyAction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent in the original request for adding a first key."
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "AuthKeyOfferResult": {
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelKeyAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "token"
       ],
       "type": "object"
     },
@@ -1554,6 +1763,66 @@
           "type": "boolean"
         }
       },
+      "type": "object"
+    },
+    "AuthUpdateKeyParams": {
+      "additionalProperties": false,
+      "description": "Submit a reviewed change to a stored key. Only replacement includes a new key.",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ModelKeyAction"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "provider",
+        "token"
+      ],
+      "type": "object"
+    },
+    "AuthUpdateKeyResult": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ModelKeyAction"
+        },
+        "models": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "action",
+        "provider",
+        "updated"
+      ],
       "type": "object"
     },
     "Avatar": {
@@ -1757,6 +2026,91 @@
       ],
       "type": "object"
     },
+    "BotClearCommitParams": {
+      "additionalProperties": false,
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BotClearPrepareParams": {
+      "additionalProperties": false,
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BotClearReceipt": {
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "cleared": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "cleared",
+        "digest",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BotClearReview": {
+      "description": "A review of the exact idle main conversation, without any of its contents.",
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "message_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest",
+        "message_count",
+        "session_id"
+      ],
+      "type": "object"
+    },
     "BotConversationNewParams": {
       "description": "Parameters of `bots/conversation_new`: the bot, and the model and thinking this conversation runs with; none: those of the bot's main conversation.",
       "properties": {
@@ -1874,6 +2228,75 @@
       ],
       "type": "object"
     },
+    "BotMemoryClearCommitParams": {
+      "additionalProperties": false,
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "BotMemoryClearReceipt": {
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "cleared": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "file_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "cleared",
+        "digest",
+        "file_count"
+      ],
+      "type": "object"
+    },
+    "BotMemoryClearReview": {
+      "description": "A review of the exact memory folder, with no content or host paths.",
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "file_count": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest",
+        "file_count",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
     "BotMemoryPage": {
       "description": "A file of a bot's memory besides `MEMORY.md`.",
       "properties": {
@@ -1986,6 +2409,81 @@
       },
       "required": [
         "bot"
+      ],
+      "type": "object"
+    },
+    "BotRoutineDeleteCommitParams": {
+      "additionalProperties": false,
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "routine_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest",
+        "routine_id"
+      ],
+      "type": "object"
+    },
+    "BotRoutineDeleteReceipt": {
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "boolean"
+        },
+        "routine_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest",
+        "removed",
+        "routine_id"
+      ],
+      "type": "object"
+    },
+    "BotRoutineDeleteReview": {
+      "description": "The selected idle scheduled task as reviewed before removing its definition.",
+      "properties": {
+        "bot_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "routine_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/RoutineState"
+        },
+        "when": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "digest",
+        "name",
+        "routine_id",
+        "state",
+        "when"
       ],
       "type": "object"
     },
@@ -2914,6 +3412,81 @@
       ],
       "type": "object"
     },
+    "BrowserLiveStartApprovedParams": {
+      "description": "Starts a Live View for the exact managed browser handoff on this attachment.",
+      "properties": {
+        "approval_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approval_call_id": {
+          "type": "string"
+        },
+        "max_height": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_width": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quality": {
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "tab": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approval_call_id",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "BrowserLiveStartApprovedResult": {
+      "properties": {
+        "approval_call_id": {
+          "type": "string"
+        },
+        "tab": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_call_id",
+        "tab",
+        "title",
+        "url"
+      ],
+      "type": "object"
+    },
     "BrowserLiveStartParams": {
       "description": "Parameters of `browser/live_start`.",
       "properties": {
@@ -3712,6 +4285,117 @@
       ],
       "type": "object"
     },
+    "CardsMobileManualDeclineParams": {
+      "additionalProperties": false,
+      "description": "Declines the exact reviewed web fill card; other answers are not accepted.",
+      "properties": {
+        "card_id": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "card_id",
+        "digest",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "CardsMobileManualDeclined": {
+      "description": "Receipt of the transition from open to declined on the attached conversation.",
+      "properties": {
+        "card_id": {
+          "type": "string"
+        },
+        "declined": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "card_id",
+        "declined",
+        "digest",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "CardsMobileManualReview": {
+      "description": "Nonsecret details of a live card. No form fields, page address, or browser commands.",
+      "properties": {
+        "asked_by": {
+          "$ref": "#/definitions/AskedBy"
+        },
+        "card_id": {
+          "type": "string"
+        },
+        "digest": {
+          "description": "Opaque proof of the reviewed card on this attachment.",
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/definitions/SiteLoginMode"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/CardState"
+        },
+        "verify_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "asked_by",
+        "card_id",
+        "digest",
+        "expires_at",
+        "host",
+        "mode",
+        "origin",
+        "session_id",
+        "state",
+        "verify_only"
+      ],
+      "type": "object"
+    },
+    "CardsMobileManualReviewParams": {
+      "additionalProperties": false,
+      "description": "Reviews one open web fill card on the caller's already attached Her conversation.",
+      "properties": {
+        "card_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "card_id",
+        "session_id"
+      ],
+      "type": "object"
+    },
     "CatalogInfo": {
       "description": "The skill catalog in the system prompt.",
       "properties": {
@@ -4422,6 +5106,33 @@
       ],
       "type": "object"
     },
+    "ChatGptDisconnectParams": {
+      "additionalProperties": false,
+      "properties": {
+        "disconnect_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "disconnect_ref"
+      ],
+      "type": "object"
+    },
+    "ChatGptDisconnectResult": {
+      "properties": {
+        "disconnected": {
+          "type": "boolean"
+        },
+        "revocation_confirmed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "disconnected",
+        "revocation_confirmed"
+      ],
+      "type": "object"
+    },
     "ChatGptLoginParams": {
       "description": "`chatgpt/login`: starts signing in. Without `redirect_uri`, her catches the browser's redirect on its own machine; with it, the browser goes back to the client's device, and `chatgpt/complete` brings what the redirect carried.",
       "properties": {
@@ -4468,6 +5179,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "disconnect_ref": {
+          "description": "Identifies this ready connection's authorization without exposing account or token data.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "login_id": {
@@ -15777,6 +16495,13 @@
       ],
       "type": "object"
     },
+    "ModelKeyAction": {
+      "enum": [
+        "replace",
+        "remove"
+      ],
+      "type": "string"
+    },
     "ModelPrice": {
       "description": "Prices per million tokens.",
       "properties": {
@@ -16042,6 +16767,11 @@
         "catalog": {
           "default": false,
           "description": "Refresh the public model catalog too.",
+          "type": "boolean"
+        },
+        "exact": {
+          "default": false,
+          "description": "Require one provider's own configured list; never follow a shared list.",
           "type": "boolean"
         },
         "provider": {
@@ -17558,6 +18288,10 @@
     "ProviderListing": {
       "description": "A provider's model list as the kernel last saw it.",
       "properties": {
+        "can_refresh": {
+          "description": "The provider itself owns a configured list that supports an exact refresh.",
+          "type": "boolean"
+        },
         "error": {
           "anyOf": [
             {
@@ -17650,6 +18384,17 @@
             }
           ],
           "description": "Where its models came from; absent while it has no credentials."
+        },
+        "mobile_key_actions": {
+          "description": "Supported changes to this provider's currently stored key.",
+          "items": {
+            "$ref": "#/definitions/ModelKeyAction"
+          },
+          "type": "array"
+        },
+        "mobile_key_add": {
+          "description": "This host can verify and save the first API key using its built-in endpoint.",
+          "type": "boolean"
         },
         "name": {
           "type": "string"
@@ -18576,6 +19321,49 @@
       ],
       "type": "object"
     },
+    "SessionAgentStopParams": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "session_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "SessionAgentStopResult": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "stop_requested": {
+          "type": "boolean"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "session_id",
+        "stop_requested",
+        "task_id"
+      ],
+      "type": "object"
+    },
     "SessionAttachParams": {
       "properties": {
         "events": {
@@ -18877,6 +19665,70 @@
       },
       "required": [
         "op",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionPermissionModeAskParams": {
+      "additionalProperties": false,
+      "description": "Require approval before acting, only if the attached conversation still has the reviewed mode.",
+      "properties": {
+        "expected_mode": {
+          "$ref": "#/definitions/PermissionMode"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expected_mode",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionPermissionModeAskResult": {
+      "properties": {
+        "mode": {
+          "$ref": "#/definitions/PermissionMode"
+        },
+        "previous_mode": {
+          "$ref": "#/definitions/PermissionMode"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "previous_mode",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionPermissionModeParams": {
+      "additionalProperties": false,
+      "description": "Read the current setting of an attached Her conversation.",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionPermissionModeResult": {
+      "properties": {
+        "mode": {
+          "$ref": "#/definitions/PermissionMode"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
         "session_id"
       ],
       "type": "object"
@@ -19912,6 +20764,13 @@
       ],
       "type": "object"
     },
+    "SkillInstallDecision": {
+      "enum": [
+        "add",
+        "replace"
+      ],
+      "type": "string"
+    },
     "SkillInstallScope": {
       "oneOf": [
         {
@@ -20063,6 +20922,49 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "SkillsCommitInstallArchiveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_sha256": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/definitions/SkillInstallDecision"
+        },
+        "from": {
+          "type": "string"
+        },
+        "review_token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "archive_sha256",
+        "decision",
+        "from",
+        "review_token"
+      ],
+      "type": "object"
+    },
+    "SkillsCommitInstallArchiveResult": {
+      "properties": {
+        "replaced": {
+          "type": "boolean"
+        },
+        "skill": {
+          "$ref": "#/definitions/SkillEntry"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "replaced",
+        "skill",
+        "target"
+      ],
       "type": "object"
     },
     "SkillsFilesParams": {
@@ -20237,6 +21139,48 @@
         "enabled",
         "skills",
         "warnings"
+      ],
+      "type": "object"
+    },
+    "SkillsPrepareInstallArchiveParams": {
+      "additionalProperties": false,
+      "properties": {
+        "archive_sha256": {
+          "type": "string"
+        },
+        "from": {
+          "description": "An archive staged in this Her console's uploads directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "archive_sha256",
+        "from"
+      ],
+      "type": "object"
+    },
+    "SkillsPrepareInstallArchiveResult": {
+      "properties": {
+        "conflict": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_token": {
+          "type": "string"
+        },
+        "skill": {
+          "$ref": "#/definitions/SkillEntry"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "review_token",
+        "skill",
+        "target"
       ],
       "type": "object"
     },
@@ -22372,6 +23316,50 @@
       ],
       "type": "object"
     },
+    "WebSearchKeyAction": {
+      "enum": [
+        "add",
+        "replace",
+        "remove"
+      ],
+      "type": "string"
+    },
+    "WebSearchKeyOfferParams": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/WebSearchKeyAction"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "source"
+      ],
+      "type": "object"
+    },
+    "WebSearchKeyOfferResult": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/WebSearchKeyAction"
+        },
+        "source": {
+          "type": "string"
+        },
+        "token": {
+          "description": "Opaque, short-lived, single-use proof of the saved key's state.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "source",
+        "token"
+      ],
+      "type": "object"
+    },
     "WebSearchKeySource": {
       "description": "Where a service's key comes from.",
       "oneOf": [
@@ -22489,6 +23477,13 @@
             }
           ]
         },
+        "key_editable": {
+          "description": "This built-in service accepts the dedicated guarded key operations.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "key_env": {
           "description": "The variable the key comes from.",
           "type": [
@@ -22591,6 +23586,61 @@
       ],
       "type": "object"
     },
+    "WebSearchUpdateKeyParams": {
+      "additionalProperties": false,
+      "description": "Do not print these parameters or the credential in an error.",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/WebSearchKeyAction"
+        },
+        "key": {
+          "description": "Required on add and replace; absent on remove.",
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "source",
+        "token"
+      ],
+      "type": "object"
+    },
+    "WebSearchUpdateKeyResult": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/WebSearchKeyAction"
+        },
+        "source": {
+          "type": "string"
+        },
+        "test": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WebSearchTestResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The fixed provider probe's sanitized outcome, only for add and replace."
+        },
+        "updated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action",
+        "source",
+        "updated"
+      ],
+      "type": "object"
+    },
     "YoursTab": {
       "description": "A session's tab in the user's own browser, as the extension reports it: the extension keeps which tab is whose, across reconnects and restarts of the service (browser-design §8.4.7).",
       "properties": {
@@ -22685,13 +23735,25 @@
       "params": "AiActionParams",
       "result": "AiActionResult"
     },
+    "auth/addKey": {
+      "params": "AuthAddKeyParams",
+      "result": "AuthAddKeyResult"
+    },
     "auth/delete": {
       "params": "AuthDeleteParams",
       "result": "Empty"
     },
+    "auth/keyOffer": {
+      "params": "AuthKeyOfferParams",
+      "result": "AuthKeyOfferResult"
+    },
     "auth/set": {
       "params": "AuthSetParams",
       "result": "AuthSetResult"
+    },
+    "auth/updateKey": {
+      "params": "AuthUpdateKeyParams",
+      "result": "AuthUpdateKeyResult"
     },
     "bots/avatar": {
       "params": "BotIdParams",
@@ -22700,6 +23762,14 @@
     "bots/clear": {
       "params": "BotIdParams",
       "result": "Empty"
+    },
+    "bots/clear_commit": {
+      "params": "BotClearCommitParams",
+      "result": "BotClearReceipt"
+    },
+    "bots/clear_prepare": {
+      "params": "BotClearPrepareParams",
+      "result": "BotClearReview"
     },
     "bots/conversation_delete": {
       "params": "BotConversationParams",
@@ -22729,6 +23799,14 @@
       "params": "BotIdParams",
       "result": "Empty"
     },
+    "bots/memory_clear_commit": {
+      "params": "BotMemoryClearCommitParams",
+      "result": "BotMemoryClearReceipt"
+    },
+    "bots/memory_clear_prepare": {
+      "params": "BotIdParams",
+      "result": "BotMemoryClearReview"
+    },
     "bots/open": {
       "params": "BotOpenParams",
       "result": "SessionNewResult"
@@ -22744,6 +23822,14 @@
     "bots/routine_delete": {
       "params": "BotRoutineParams",
       "result": "Empty"
+    },
+    "bots/routine_delete_commit": {
+      "params": "BotRoutineDeleteCommitParams",
+      "result": "BotRoutineDeleteReceipt"
+    },
+    "bots/routine_delete_prepare": {
+      "params": "BotRoutineParams",
+      "result": "BotRoutineDeleteReview"
     },
     "bots/routine_run": {
       "params": "BotRoutineRunParams",
@@ -22810,6 +23896,10 @@
       "params": "BrowserLiveStartParams",
       "result": "BrowserLiveStartResult"
     },
+    "browser/live_start_approved": {
+      "params": "BrowserLiveStartApprovedParams",
+      "result": "BrowserLiveStartApprovedResult"
+    },
     "browser/live_stop": {
       "params": "BrowserLiveStopParams",
       "result": "Empty"
@@ -22837,6 +23927,14 @@
       "params": "CardsAnswerParams",
       "result": "CardsAnswerResult"
     },
+    "cards/mobile_manual_decline": {
+      "params": "CardsMobileManualDeclineParams",
+      "result": "CardsMobileManualDeclined"
+    },
+    "cards/mobile_manual_review": {
+      "params": "CardsMobileManualReviewParams",
+      "result": "CardsMobileManualReview"
+    },
     "chatgpt/cancel": {
       "params": "ChatGptCancelParams",
       "result": "ChatGptStatus"
@@ -22844,6 +23942,10 @@
     "chatgpt/complete": {
       "params": "ChatGptCompleteParams",
       "result": "ChatGptStatus"
+    },
+    "chatgpt/disconnect_exact": {
+      "params": "ChatGptDisconnectParams",
+      "result": "ChatGptDisconnectResult"
     },
     "chatgpt/login": {
       "params": "ChatGptLoginParams",
@@ -23213,6 +24315,10 @@
     "server/shutdown": {
       "result": "Empty"
     },
+    "session/agent_stop_exact": {
+      "params": "SessionAgentStopParams",
+      "result": "SessionAgentStopResult"
+    },
     "session/archive": {
       "params": "SessionIdParams",
       "result": "Empty"
@@ -23253,6 +24359,14 @@
       "params": "SessionOpParams",
       "result": "Empty"
     },
+    "session/permission_mode": {
+      "params": "SessionPermissionModeParams",
+      "result": "SessionPermissionModeResult"
+    },
+    "session/permission_mode_ask": {
+      "params": "SessionPermissionModeAskParams",
+      "result": "SessionPermissionModeAskResult"
+    },
     "session/rename": {
       "params": "SessionRenameParams",
       "result": "Empty"
@@ -23272,6 +24386,10 @@
     "sessions/unsubscribe": {
       "result": "Empty"
     },
+    "skills/commit_install_archive": {
+      "params": "SkillsCommitInstallArchiveParams",
+      "result": "SkillsCommitInstallArchiveResult"
+    },
     "skills/files": {
       "params": "SkillsFilesParams",
       "result": "SkillsFilesResult"
@@ -23283,6 +24401,10 @@
     "skills/list": {
       "params": "SkillsListParams",
       "result": "SkillsListResult"
+    },
+    "skills/prepare_install_archive": {
+      "params": "SkillsPrepareInstallArchiveParams",
+      "result": "SkillsPrepareInstallArchiveResult"
     },
     "skills/read": {
       "params": "SkillsReadParams",
@@ -23303,6 +24425,10 @@
       "params": "ToolsListParams",
       "result": "ToolsListResult"
     },
+    "web_search/key_offer": {
+      "params": "WebSearchKeyOfferParams",
+      "result": "WebSearchKeyOfferResult"
+    },
     "web_search/set_key": {
       "params": "WebSearchSetKeyParams",
       "result": "WebSearchSetKeyResult"
@@ -23313,6 +24439,10 @@
     "web_search/test": {
       "params": "WebSearchTestParams",
       "result": "WebSearchTestResult"
+    },
+    "web_search/update_key": {
+      "params": "WebSearchUpdateKeyParams",
+      "result": "WebSearchUpdateKeyResult"
     }
   },
   "x-protocol-version": 2,
@@ -23358,10 +24488,15 @@
   "x-stability": {
     "methods": {
       "ai/action": "stable",
+      "auth/addKey": "experimental",
       "auth/delete": "stable",
+      "auth/keyOffer": "experimental",
       "auth/set": "stable",
+      "auth/updateKey": "experimental",
       "bots/avatar": "experimental",
       "bots/clear": "experimental",
+      "bots/clear_commit": "experimental",
+      "bots/clear_prepare": "experimental",
       "bots/conversation_delete": "experimental",
       "bots/conversation_new": "experimental",
       "bots/conversations": "experimental",
@@ -23369,10 +24504,14 @@
       "bots/delete": "experimental",
       "bots/memory": "experimental",
       "bots/memory_clear": "experimental",
+      "bots/memory_clear_commit": "experimental",
+      "bots/memory_clear_prepare": "experimental",
       "bots/open": "experimental",
       "bots/read": "experimental",
       "bots/routine": "experimental",
       "bots/routine_delete": "experimental",
+      "bots/routine_delete_commit": "experimental",
+      "bots/routine_delete_prepare": "experimental",
       "bots/routine_run": "experimental",
       "bots/routine_run_now": "experimental",
       "bots/routine_runs": "experimental",
@@ -23390,6 +24529,7 @@
       "browser/install": "experimental",
       "browser/live_input": "experimental",
       "browser/live_start": "experimental",
+      "browser/live_start_approved": "experimental",
       "browser/live_stop": "experimental",
       "browser/open_setup": "experimental",
       "browser/reveal": "experimental",
@@ -23397,8 +24537,11 @@
       "browser/status": "experimental",
       "browser/use_extension": "experimental",
       "cards/answer": "experimental",
+      "cards/mobile_manual_decline": "experimental",
+      "cards/mobile_manual_review": "experimental",
       "chatgpt/cancel": "stable",
       "chatgpt/complete": "stable",
+      "chatgpt/disconnect_exact": "stable",
       "chatgpt/login": "stable",
       "chatgpt/logout": "stable",
       "chatgpt/status": "stable",
@@ -23493,6 +24636,7 @@
       "providers/update": "experimental",
       "resource/read": "stable",
       "server/shutdown": "stable",
+      "session/agent_stop_exact": "stable",
       "session/archive": "stable",
       "session/attach": "stable",
       "session/close": "stable",
@@ -23503,22 +24647,28 @@
       "session/list": "stable",
       "session/new": "stable",
       "session/op": "stable",
+      "session/permission_mode": "stable",
+      "session/permission_mode_ask": "stable",
       "session/rename": "stable",
       "session/resume": "stable",
       "session/unarchive": "stable",
       "sessions/subscribe": "stable",
       "sessions/unsubscribe": "stable",
+      "skills/commit_install_archive": "stable",
       "skills/files": "stable",
       "skills/install": "stable",
       "skills/list": "stable",
+      "skills/prepare_install_archive": "stable",
       "skills/read": "stable",
       "skills/remove": "stable",
       "skills/set_enabled": "stable",
       "storage/usage": "stable",
       "tools/list": "stable",
+      "web_search/key_offer": "stable",
       "web_search/set_key": "stable",
       "web_search/status": "stable",
-      "web_search/test": "stable"
+      "web_search/test": "stable",
+      "web_search/update_key": "stable"
     },
     "notifications": {
       "$/cancel_request": "stable",

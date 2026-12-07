@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
+pub mod guarded;
+
 /// The folder's name in a bot's directory.
 pub const DIR: &str = "memory";
 /// The file that is in the system prompt.

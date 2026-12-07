@@ -8,7 +8,7 @@ pub mod approval;
 pub mod bot;
 pub mod bot_memory;
 mod browser;
-pub use browser::live_builtin_browser;
+pub use browser::{approved_browser_live_wait, live_builtin_browser};
 pub mod browser_install;
 mod browser_repl;
 mod budget;

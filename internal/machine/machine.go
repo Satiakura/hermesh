@@ -843,6 +843,11 @@ func (n *Machine) Status() *machinev1.MachineStatus {
 	// What a hermeshd from before Her (TestBeforeHer) can't do, it doesn't say: quotes came after.
 	if !n.cfg.TestBeforeHer {
 		st.Abilities = []string{"session_quotes", "network_proxy"}
+		if n.sessions != nil {
+			st.Abilities = append(st.Abilities, kernel.AndroidCodingRetryAbility, kernel.AndroidCodingRecoveryAbility,
+				kernel.QuickCodingAnswerAbility, kernel.GuidedCodingAnswerAbility, kernel.GuidedCodingResumeAbility,
+				kernel.ParkedPlanApprovalAbility, kernel.SessionArchiveReviewAbility)
+		}
 	}
 	n.providerStatus(st)
 	return st

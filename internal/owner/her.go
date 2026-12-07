@@ -265,8 +265,15 @@ func errNoRootKey(what string) error {
 // machine is deleted, and the messages waiting here for her
 // (docs/her-server.md §5.6).
 func (o *Owner) SetHer(ctx context.Context, machineID string, enabled, erase bool) error {
+	return o.setHer(ctx, machineID, enabled, erase, false)
+}
+
+func (o *Owner) setHer(ctx context.Context, machineID string, enabled, erase, powerOnly bool) error {
 	if _, ok, _ := o.onlyMachine(); ok {
 		return errNoRootKey("turn Her on or off")
+	}
+	if powerOnly && erase {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("this client cannot erase Her data"))
 	}
 	if enabled && erase {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("her data is erased only with Her turned off"))
@@ -304,7 +311,7 @@ func (o *Owner) SetHer(ctx context.Context, machineID string, enabled, erase boo
 		Command:   &identityv1.AdminCommand_SetHer{SetHer: &identityv1.SetHer{Enabled: enabled, Erase: erase}}}
 	msgs := []proto.Message{cmd}
 	var grant *identityv1.Grant
-	if enabled {
+	if enabled || powerOnly {
 		// Asked before Face ID, which would be for nothing on a machine
 		// that can't be reached, or is from before Her.
 		st, err := o.herMachineStatus(ctx, machineID)
@@ -314,7 +321,11 @@ func (o *Owner) SetHer(ctx context.Context, machineID string, enabled, erase boo
 		if st.GetHer() == nil {
 			return errBeforeHer
 		}
-		if grant = herGrant(o.ownerID, machineID, st); grant != nil {
+		if powerOnly {
+			if why := st.GetHer().GetUnsupported(); enabled && why != "" {
+				return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("Her is unsupported on this machine: %s", why))
+			}
+		} else if grant = herGrant(o.ownerID, machineID, st); grant != nil {
 			msgs = append(msgs, grant)
 		}
 	}
@@ -373,6 +384,7 @@ func (o *Owner) SetHer(ctx context.Context, machineID string, enabled, erase boo
 // grants are revoked, and with erase, what waits here for her goes once her
 // data is erased there, or the error says why it stays.
 func (o *Owner) herTurnedOff(ctx context.Context, machineID string, erase bool, msg string) error {
+	o.forgetMobileHerAttachment(machineID, "", "")
 	o.revokeHer(ctx, machineID)
 	if !erase {
 		return nil
@@ -523,7 +535,7 @@ func (o *Owner) SetHerAssistantMode(ctx context.Context, machineID, botID, mode 
 	if err != nil {
 		return err
 	}
-	return onBot(ctx, h, botID, "", func(conn, session string) error {
+	return onBot(ctx, ctx, h, botID, "", func(conn, session string) error {
 		return herOp(ctx, h, conn, session, "", map[string]any{"type": "set_permission_mode", "mode": mode})
 	})
 }
@@ -548,6 +560,10 @@ func (o *Owner) HerOpen(ctx context.Context, machineID string, req *herv1.OpenRe
 		}
 		f := &herFollower{o: o, machine: machineID, setup: req.Setup}
 		loggedOpen := false
+		trackHistory, _ := ctx.Value(mobileHerHistoryKey{}).(bool)
+		routineLease, _ := ctx.Value(mobileHerRoutineLeaseKey{}).(context.Context)
+		var history *mobileHerHistoryScope
+		var routines *mobileHerRoutineScope
 		err = h.HerOpen(ctx, req, func(e *herv1.OpenEvent) error {
 			if !loggedOpen && e.GetOpened() != nil {
 				loggedOpen = true
@@ -555,12 +571,32 @@ func (o *Owner) HerOpen(ctx context.Context, machineID string, req *herv1.OpenRe
 					o.log.Info("owner: her open", "machine", machineID, "setup", len(req.Setup), "opened_ms", time.Since(started).Milliseconds())
 				}
 			}
+			if trackHistory && history == nil && e.GetOpened() != nil {
+				history = o.trackMobileHerHistory(ctx, h, machineID, req.GetSetup(), e.GetOpened())
+			}
+			if history != nil && history.detached(e.GetNotification()) {
+				o.closeMobileHerHistory(history)
+				o.forgetClosedMobileHerAttachment(history, e.GetNotification().GetParams())
+			}
+			if routineLease != nil && routines == nil && e.GetOpened() != nil {
+				routines = o.trackMobileHerRoutines(ctx, routineLease, h, machineID, req.GetSetup(), e.GetOpened())
+			}
+			if routines != nil && e.GetNotification().GetMethod() == "bots/changed" {
+				routines.observe(e.GetNotification().GetParams(), false)
+			}
 			if err := send(e); err != nil {
 				return err
 			}
 			f.see(e)
 			return nil
 		})
+		if history != nil {
+			o.closeMobileHerHistory(history)
+		}
+		if routines != nil {
+			routines.cancel()
+			o.herRoutines.CompareAndDelete(routines.key, routines)
+		}
 		if ctx.Err() == nil {
 			if hr, ok := h.(herRemote); ok && hr.replaced != nil && hr.replaced() {
 				if !loggedOpen {
@@ -590,14 +626,32 @@ func (o *Owner) HerCall(ctx context.Context, machineID string, req *herv1.CallRe
 	}
 	res, err := h.HerCall(ctx, req)
 	if err == nil {
+		if req.GetRequest().GetMethod() == "session/detach" && res.GetResponse() != nil && res.GetResponse().GetError() == nil {
+			o.closeDetachedMobileHerHistory(machineID, req.GetConnectionId(), req.GetRequest().GetParams())
+		}
+		if req.GetRequest().GetMethod() == "bots/conversation_delete" && res.GetResponse() != nil && res.GetResponse().GetError() == nil {
+			var deleted struct {
+				Bot     string `json:"bot_id"`
+				Session string `json:"session_id"`
+			}
+			if json.Unmarshal(req.GetRequest().GetParams(), &deleted) == nil && deleted.Bot != "" && deleted.Session != "" {
+				o.forgetMobileHerAttachment(machineID, deleted.Bot, deleted.Session)
+			}
+		}
 		o.keepDeliveries(machineID, req.GetRequest(), res.GetResponse())
 	}
 	return res, err
 }
 
 var errHerConsent = errors.New("her: AI sharing is blocked. Review the current recipient in Her’s settings.")
+var errHerConversationMissing = errors.New("Her no longer has this conversation")
 
 const heldHerConsent = "AI sharing was blocked. Discard this waiting message before sending its content again."
+const heldHerConversation = "Her no longer has this conversation. Discard this waiting message to remove it from the outbox."
+
+func heldHerWaiting(reason string) bool {
+	return reason == heldHerConversation || reason == heldHerConsent || reason == "failed_precondition: "+errHerConsent.Error()
+}
 
 // herResult is what a her request returned, or her's error.
 func herResult(r *herv1.Response) ([]byte, error) {
@@ -621,6 +675,14 @@ func herResult(r *herv1.Response) ([]byte, error) {
 // herOp sends op on the conversation session, which the connection conn
 // opened.
 func herOp(ctx context.Context, h herMachine, conn, session, locale string, op any) error {
+	return herOpReviewed(ctx, h, conn, session, locale, op, false)
+}
+
+type herPromptRefusal struct{ error }
+
+func (e herPromptRefusal) Unwrap() error { return e.error }
+
+func herOpReviewed(ctx context.Context, h herMachine, conn, session, locale string, op any, reviewed bool) error {
 	params, err := json.Marshal(map[string]any{"session_id": session, "op": op})
 	if err != nil {
 		return err
@@ -629,15 +691,22 @@ func herOp(ctx context.Context, h herMachine, conn, session, locale string, op a
 	if err != nil {
 		return err
 	}
-	_, err = herResult(res.GetResponse())
+	response := res.GetResponse()
+	if reviewed && (response == nil || response.GetError() == nil && strings.TrimSpace(string(response.GetResult())) != "{}") {
+		return connect.NewError(connect.CodeDataLoss, errors.New("Her returned no send acknowledgement"))
+	}
+	_, err = herResult(response)
+	if reviewed && err != nil && response.GetError() != nil {
+		return herPromptRefusal{err}
+	}
 	return err
 }
 
 // onBot opens a her connection on h with the assistant botID's
 // conversation (bots/open, without its history or the events of herQuiet)
-// and runs fn with the connection and the conversation; the connection
-// closes after.
-func onBot(ctx context.Context, h herMachine, botID, conversation string, fn func(conn, session string) error) error {
+// and runs fn with the connection and the conversation. opening bounds the
+// initial response; the connection stays open until fn returns or ctx ends.
+func onBot(ctx, opening context.Context, h herMachine, botID, conversation string, fn func(conn, session string) error) error {
 	open := map[string]any{"bot_id": botID, "events": map[string]any{"exclude": herQuiet}, "history_limit": 0}
 	if conversation != "" {
 		open["conversation"] = conversation
@@ -663,6 +732,8 @@ func onBot(ctx context.Context, h herMachine, botID, conversation string, fn fun
 	var op *herv1.Opened
 	select {
 	case op = <-opened:
+	case <-opening.Done():
+		return opening.Err()
 	case err := <-ended:
 		select {
 		case op = <-opened:
@@ -676,6 +747,9 @@ func onBot(ctx context.Context, h herMachine, botID, conversation string, fn fun
 	if len(op.Responses) != 1 {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("bots/open came back with %d answers", len(op.Responses)))
 	}
+	if conversation != "" && op.Responses[0].GetError().GetCode() == -32002 { // session_not_found
+		return connect.NewError(connect.CodeNotFound, errHerConversationMissing)
+	}
 	result, err := herResult(op.Responses[0])
 	if err != nil {
 		return err
@@ -685,6 +759,9 @@ func onBot(ctx context.Context, h herMachine, botID, conversation string, fn fun
 	}
 	if json.Unmarshal(result, &conv) != nil || conv.SessionID == "" {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("bots/open came back without a conversation: %s", result))
+	}
+	if conversation != "" && conv.SessionID != conversation {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("Her opened a different conversation"))
 	}
 	return fn(op.ConnectionId, conv.SessionID)
 }
@@ -708,16 +785,26 @@ func onTheWay(ctx context.Context, err error) error {
 
 // HerSend sends an assistant a message (docs/her-sending.md §4): it is kept
 // here first, under the id the app gave it, then delivered with the
-// assistant's earlier waiting messages, in order. It answers delivered, or
+// assistant's earlier waiting messages, in order within each conversation. It answers delivered, or
 // waiting with why; an error means the message is not kept and was not
 // taken (a wrong request, or her refused it).
 func (o *Owner) HerSend(ctx context.Context, req *localv1.HerSendRequest) (*localv1.HerSendResponse, error) {
+	return o.herSend(ctx, req, nil, nil)
+}
+
+// ErrMobileHerTextRefused is emitted only after an explicit Her refusal and confirmed removal of the new outbox copy.
+var ErrMobileHerTextRefused = errors.New("Her did not accept this message")
+
+type mobileHerAdmission func(func() error) error
+
+func (o *Owner) herSend(ctx context.Context, req *localv1.HerSendRequest, attachments *mobileHerAttachments, plain mobileHerAdmission) (*localv1.HerSendResponse, error) {
 	switch {
 	case req.MachineId == "" || req.BotId == "":
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a message goes to a machine's assistant"))
 	case len(req.Quotes) > herQuotesMax:
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("a message quotes at most %d places", herQuotesMax))
-	case req.Text == "" && len(req.LocalPaths) == 0 && len(req.Pictures) == 0 && !herHasMark(herQuotes(req.Quotes, req.Reply)):
+	case req.Text == "" && attachments == nil && len(req.LocalPaths) == 0 && len(req.Pictures) == 0 &&
+		!herHasMark(herQuotes(req.Quotes, req.Reply)):
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("an empty message"))
 	case req.Id != "" && !herInputID(req.Id):
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("%q can't be a message's id: 1 to 64 of A-Z a-z 0-9 _ -", req.Id))
@@ -736,11 +823,30 @@ func (o *Owner) HerSend(ctx context.Context, req *localv1.HerSendRequest) (*loca
 	bot := o.herBotLock(req.MachineId, req.BotId)
 	bot.Lock()
 	defer bot.Unlock()
+	if attachments != nil {
+		if err := attachments.admit(func() error { return nil }); err != nil {
+			return nil, err
+		}
+	}
+	if plain != nil {
+		if err := plain(func() error { return nil }); err != nil {
+			return nil, err
+		}
+	}
 	w, err := o.herKeptOne(req.MachineId, req.BotId, id)
 	if err != nil {
 		return nil, err
 	}
+	if w != nil && w.Conversation != req.Conversation {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("this waiting message belongs to a different conversation"))
+	}
 	fresh := w == nil
+	if !fresh && attachments != nil && !attachments.matches(o, w, req) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the waiting message has different contents"))
+	}
+	if !fresh && plain != nil && (w.Text != req.Text || len(w.LocalPaths) != 0 || len(w.Quotes) != 0 || w.Reply != nil) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the waiting message has different contents"))
+	}
 	if fresh { // else a send tried again: the one kept goes
 		w = &localv1.HerWaiting{Id: id, MachineId: req.MachineId, BotId: req.BotId, Text: req.Text,
 			LocalPaths: slices.Clone(req.LocalPaths), CreatedAt: timestamppb.Now(), Reply: req.Reply, Locale: req.Locale, Conversation: req.Conversation,
@@ -748,12 +854,32 @@ func (o *Owner) HerSend(ctx context.Context, req *localv1.HerSendRequest) (*loca
 		if err := o.keepPictures(w, req.Pictures); err != nil {
 			return nil, err
 		}
-		if err := o.st.addHerWaiting(w); err != nil {
+		add := func() error { return o.st.addHerWaiting(w) }
+		if attachments != nil {
+			if attachments.enqueueOnly {
+				w.Error = "offline"
+			}
+			if err := attachments.keep(ctx, o, w); err != nil {
+				return nil, err
+			}
+			err = attachments.admit(add)
+		} else if plain != nil {
+			err = plain(add)
+		} else {
+			err = add()
+		}
+		if err != nil {
+			if attachments != nil {
+				o.dropMobileHerWaitingFiles(w)
+			}
 			o.dropPictures(w.Id)
 			return nil, err
 		}
 	}
-	on := herConv{conn: req.ConnectionId, session: req.SessionId}
+	if attachments != nil && attachments.enqueueOnly {
+		return &localv1.HerSendResponse{Waiting: w}, nil
+	}
+	on := herConv{conn: req.ConnectionId, session: req.SessionId, conversation: req.Conversation, reviewed: plain != nil}
 	if refused, _ := o.flushBot(ctx, req.MachineId, req.BotId, w.Id, fresh, on); refused != nil {
 		return nil, refused
 	}
@@ -790,18 +916,21 @@ func (o *Owner) herKeptOne(machineID, botID, id string) (*localv1.HerWaiting, er
 
 // herBotLock is an assistant's delivery lock: HerSend and flushWaiting
 // deliver its messages one at a time, so that none goes twice at once and
-// they arrive in the order they were written.
+// each conversation receives them in the order they were written.
 func (o *Owner) herBotLock(machineID, botID string) *sync.Mutex {
 	mu, _ := o.herBots.LoadOrStore(machineID+"/"+botID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
 }
 
 // herConv is a conversation an app has open on the machine, to deliver on.
-type herConv struct{ conn, session string }
+type herConv struct {
+	conn, session, conversation string
+	reviewed                    bool
+}
 
 // flushBot delivers an assistant's waiting messages, oldest first, with its
-// lock held, and stops at the first that does not go: kept with why, it
-// holds back the later ones. down says the machine did not answer. The
+// lock held. A refusal holds back only later messages in that conversation;
+// a transport failure stops this machine. The
 // message mine (HerSend's) is marked offline when nothing was tried; when
 // it is fresh (kept by this send), her's refusal drops it and is returned.
 func (o *Owner) flushBot(ctx context.Context, machineID, botID, mine string, fresh bool, on herConv) (refused error, down bool) {
@@ -819,26 +948,52 @@ func (o *Owner) flushBot(ctx context.Context, machineID, botID, mine string, fre
 		}
 		return nil, true
 	}
+	blocked := make(map[string]bool)
 	for _, w := range list {
-		if w.Error == heldHerConsent || w.Error == "failed_precondition: "+errHerConsent.Error() {
-			// An earlier refusal must never be replayed under a later approval.
-			return nil, false
+		if blocked[w.Conversation] || heldHerWaiting(w.Error) {
+			// Missing conversations and explicit consent refusals require local recovery.
+			blocked[w.Conversation] = true
+			continue
 		}
-		err := o.herDeliver(ctx, w, on)
+		var app herConv
+		if fresh && w.Id == mine {
+			app = on
+		}
+		err := o.herDeliver(ctx, w, app)
 		if ctx.Err() != nil && !errors.Is(err, errHerConsent) {
 			return nil, false // asked again later, by its id
 		}
 		if err == nil {
 			if _, err := o.st.deleteHerWaiting(machineID, w.Id); err != nil {
 				o.log.Warn("a message delivered to Her still kept", "id", w.Id, "err", err)
+			} else {
+				o.dropMobileHerWaitingFiles(w)
 			}
 			o.dropPictures(w.Id)
 			continue
 		}
 		lost := errors.As(err, new(unreachable))
+		if w.Conversation != "" && errors.Is(err, errHerConversationMissing) {
+			o.forgetMobileHerAttachment(machineID, w.BotId, w.Conversation)
+		}
+		if w.Id == mine && fresh && app.reviewed {
+			if !errors.As(err, new(herPromptRefusal)) {
+				// A missing receipt is not a refusal. Keep the exact message for the usual outbox reconciliation.
+				w.Error = "Delivery has not been confirmed"
+				o.keepWaiting(w)
+				return nil, true
+			}
+			removed, removeErr := o.st.deleteHerWaiting(machineID, w.Id)
+			if removeErr != nil || !removed {
+				return connect.NewError(connect.CodeUnavailable, errors.New("the refused message could not be reconciled")), false
+			}
+			return ErrMobileHerTextRefused, false
+		}
 		if w.Id == mine && fresh && !lost {
 			if _, err := o.st.deleteHerWaiting(machineID, w.Id); err != nil {
 				o.log.Warn("a message her refused still kept", "id", w.Id, "err", err)
+			} else {
+				o.dropMobileHerWaitingFiles(w)
 			}
 			o.dropPictures(w.Id)
 			return err, false
@@ -846,9 +1001,14 @@ func (o *Owner) flushBot(ctx context.Context, machineID, botID, mine string, fre
 		w.Error = err.Error()
 		if errors.Is(err, errHerConsent) {
 			w.Error = heldHerConsent
+		} else if errors.Is(err, errHerConversationMissing) {
+			w.Error = heldHerConversation
 		}
 		o.keepWaiting(w)
-		return nil, lost
+		if lost {
+			return nil, true
+		}
+		blocked[w.Conversation] = true
 	}
 	return nil, false
 }
@@ -888,6 +1048,46 @@ func (o *Owner) herDeliver(ctx context.Context, w *localv1.HerWaiting, on herCon
 		}
 		return err
 	}
+	budget := herAnswerBudget(h)
+	var op map[string]any
+	send := func(conn, session string) error {
+		if op == nil {
+			var err error
+			op, err = o.herPrompt(ctx, h, w)
+			if err != nil {
+				return onTheWay(ctx, err)
+			}
+		}
+		callCtx, callCancel := context.WithTimeout(ctx, budget)
+		defer callCancel()
+		return o.herLate(ctx, callCtx, h, budget, herOpReviewed(callCtx, h, conn, session, w.Locale, op, on.reviewed))
+	}
+	if on.conn != "" && on.session != "" && on.conversation == w.Conversation &&
+		(w.Conversation == "" || on.session == w.Conversation) {
+		err := send(on.conn, on.session)
+		if on.reviewed || err == nil || op == nil || errors.Is(err, errHerConsent) || ctx.Err() != nil ||
+			errors.As(err, new(unreachable)) {
+			return err
+		}
+		// The app's connection is gone; confirm the conversation on one of our own.
+	}
+	// Verify the destination before uploading files for an earlier waiting message.
+	// Stop the opening timeout once attached, independently of the live connection.
+	openCtx, openCancel := context.WithTimeout(ctx, budget)
+	defer openCancel()
+	attached := false
+	err = onBot(ctx, openCtx, h, w.BotId, w.Conversation, func(conn, session string) error {
+		attached = true
+		openCancel()
+		return send(conn, session)
+	})
+	if attached {
+		return err
+	}
+	return o.herLate(ctx, openCtx, h, budget, err)
+}
+
+func (o *Owner) herPrompt(ctx context.Context, h herMachine, w *localv1.HerWaiting) (map[string]any, error) {
 	input := []any{}
 	if text := strings.TrimSpace(w.Text); text != "" {
 		input = append(input, map[string]any{"type": "text", "text": text})
@@ -899,54 +1099,28 @@ func (o *Owner) herDeliver(ctx context.Context, w *localv1.HerWaiting, on herCon
 	}
 	var paths []string
 	for _, p := range w.LocalPaths {
+		if o.isMobileHerPhoto(w, p) {
+			picture, err := readMobileHerPhoto(p)
+			if err != nil {
+				return nil, err
+			}
+			input = append(input, picture)
+			continue
+		}
 		if picture := o.herPicture(p); picture != nil {
 			input = append(input, picture)
 			continue
 		}
 		path, err := herUpload(ctx, h, w.BotId, p)
 		if err != nil {
-			return onTheWay(ctx, err)
+			return nil, err
 		}
 		paths = append(paths, path)
 	}
 	if len(paths) > 0 {
 		input = append(input, map[string]any{"type": "text", "text": attachedBlock(paths)})
 	}
-	op := map[string]any{"type": "prompt", "id": w.Id, "input": input}
-	budget := herAnswerBudget(h)
-	if on.conn != "" && on.session != "" {
-		octx, cancel := context.WithTimeout(ctx, budget)
-		err := herOp(octx, h, on.conn, on.session, w.Locale, op)
-		if err == nil || errors.Is(err, errHerConsent) || ctx.Err() != nil || octx.Err() != nil || tunnelError(err) {
-			lateErr := o.herLate(ctx, octx, h, budget, err)
-			cancel()
-			return lateErr
-		}
-		cancel()
-		// Not on the way: that connection is gone, or no longer on the
-		// conversation. One of its own says.
-	}
-	// Separate budgets for opening the bot session vs sending the prompt so a
-	// slow disk/relay bots/open never starves session/op right as her accepts it.
-	openCtx, openCancel := context.WithTimeout(ctx, budget)
-	defer openCancel()
-	var opTimedOut bool
-	err = onBot(openCtx, h, w.BotId, w.Conversation, func(conn, session string) error {
-		callCtx, callCancel := context.WithTimeout(ctx, budget)
-		defer callCancel()
-		cerr := herOp(callCtx, h, conn, session, w.Locale, op)
-		if callCtx.Err() != nil && ctx.Err() == nil {
-			opTimedOut = true
-		}
-		return cerr
-	})
-	if opTimedOut {
-		if r, ok := h.(herRemote); ok {
-			r.timeout()
-		}
-		return unreachable{connect.NewError(connect.CodeDeadlineExceeded, fmt.Errorf("the machine did not answer within %s", budget))}
-	}
-	return o.herLate(ctx, openCtx, h, budget, err)
+	return map[string]any{"type": "prompt", "id": w.Id, "input": input}, nil
 }
 
 // herLate is a delivery's error as HerSend keeps it: out of time, here or at
@@ -1181,6 +1355,10 @@ func (o *Owner) DeleteHerWaiting(machineID, id string) error {
 	if machineID == "" || id == "" {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("a waiting message is named by its machine and its id"))
 	}
+	staged, err := o.herKeptOne(machineID, "", id)
+	if err != nil {
+		return err
+	}
 	gone, err := o.st.deleteHerWaiting(machineID, id)
 	if err != nil {
 		return err
@@ -1189,6 +1367,11 @@ func (o *Owner) DeleteHerWaiting(machineID, id string) error {
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("no message %s waits for %s", id, machineID))
 	}
 	o.dropPictures(id)
+	// This legacy entry point disregards the assistant in its request. Use
+	// the persisted row's exact scope to remove its private file copies.
+	if staged != nil {
+		o.dropMobileHerWaitingFiles(staged)
+	}
 	o.wakeHer()
 	return nil
 }
@@ -1284,6 +1467,13 @@ func (o *Owner) HerUpload(ctx context.Context, machineID, botID, localPath strin
 	return herUpload(ctx, h, botID, localPath)
 }
 
+type herDownloadLimitKey struct{}
+
+// WithHerDownloadLimit limits streamed HerDownload bytes before creating a destination file.
+func WithHerDownloadLimit(ctx context.Context, bytes uint64) context.Context {
+	return context.WithValue(ctx, herDownloadLimitKey{}, bytes)
+}
+
 // HerDownload saves a file from an assistant's folder into localDir, under
 // its name or, when that is taken, with a number added.
 func (o *Owner) HerDownload(ctx context.Context, req *localv1.HerDownloadRequest) (string, error) {
@@ -1302,6 +1492,12 @@ func (o *Owner) HerDownload(ctx context.Context, req *localv1.HerDownloadRequest
 			if f != nil {
 				return errors.New("the machine started the file twice")
 			}
+			if p.Start == nil {
+				return errors.New("the machine sent no file metadata")
+			}
+			if limit, limited := ctx.Value(herDownloadLimitKey{}).(uint64); limited && p.Start.Size > limit {
+				return connect.NewError(connect.CodeResourceExhausted, errors.New("Her's file exceeds the download limit"))
+			}
 			var err error
 			f, err = createFree(req.LocalDir, p.Start.Name)
 			want = p.Start.Size
@@ -1309,6 +1505,9 @@ func (o *Owner) HerDownload(ctx context.Context, req *localv1.HerDownloadRequest
 		case *herv1.DownloadResponse_Data:
 			if f == nil {
 				return errors.New("the machine sent the file before its name")
+			}
+			if uint64(len(p.Data)) > want-got {
+				return errors.New("the machine sent more bytes than it declared")
 			}
 			got += uint64(len(p.Data))
 			_, err := f.Write(p.Data)
@@ -1492,6 +1691,7 @@ func (o *Owner) dropHerWaiting(machineID string) {
 			break
 		}
 		o.dropPictures(w.Id)
+		o.dropMobileHerWaitingFiles(w)
 	}
 	if err != nil {
 		o.log.Warn("dropping the messages waiting for an erased Her", "machine", machineID, "err", err)

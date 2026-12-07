@@ -262,10 +262,10 @@ public nonisolated struct Hermesh_Local_V1_RegisterPushRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The APNs device token, hex; empty stops notifications.
+  /// An APNs or FCM registration token; empty stops notifications.
   public var token: String = String()
 
-  /// "production" or "development".
+  /// For APNs: "production" or "development". Empty for FCM.
   public var environment: String = String()
 
   /// X25519 public key (32 bytes) to seal notices to.
@@ -273,6 +273,9 @@ public nonisolated struct Hermesh_Local_V1_RegisterPushRequest: Sendable {
 
   /// "question", "failure", "turn_done" (requests to connect always come).
   public var kinds: [String] = []
+
+  /// Unspecified retains the existing APNs behavior.
+  public var platform: Hermesh_Identity_V1_PushPlatform = .unspecified
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -4028,7 +4031,7 @@ nonisolated extension Hermesh_Local_V1_ProjectRef: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Hermesh_Local_V1_RegisterPushRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RegisterPushRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}token\0\u{1}environment\0\u{3}notice_public_key\0\u{1}kinds\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}token\0\u{1}environment\0\u{3}notice_public_key\0\u{1}kinds\0\u{1}platform\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4040,6 +4043,7 @@ nonisolated extension Hermesh_Local_V1_RegisterPushRequest: SwiftProtobuf.Messag
       case 2: try { try decoder.decodeSingularStringField(value: &self.environment) }()
       case 3: try { try decoder.decodeSingularBytesField(value: &self.noticePublicKey) }()
       case 4: try { try decoder.decodeRepeatedStringField(value: &self.kinds) }()
+      case 5: try { try decoder.decodeSingularEnumField(value: &self.platform) }()
       default: break
       }
     }
@@ -4058,6 +4062,9 @@ nonisolated extension Hermesh_Local_V1_RegisterPushRequest: SwiftProtobuf.Messag
     if !self.kinds.isEmpty {
       try visitor.visitRepeatedStringField(value: self.kinds, fieldNumber: 4)
     }
+    if self.platform != .unspecified {
+      try visitor.visitSingularEnumField(value: self.platform, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4066,6 +4073,7 @@ nonisolated extension Hermesh_Local_V1_RegisterPushRequest: SwiftProtobuf.Messag
     if lhs.environment != rhs.environment {return false}
     if lhs.noticePublicKey != rhs.noticePublicKey {return false}
     if lhs.kinds != rhs.kinds {return false}
+    if lhs.platform != rhs.platform {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -695,6 +695,8 @@ type codexCmdState struct {
 	command   string
 	output    string
 	lastEmit  time.Time
+	boundItem bool // Observed through item/started, not terminal listing alone.
+	exactStop bool
 }
 
 type codexSubagentState struct {
@@ -1797,7 +1799,7 @@ func (s *session) handleNotification(method string, params json.RawMessage) {
 				}
 				st := s.runningCmds[p.Item.ID]
 				if st == nil {
-					st = &codexCmdState{itemID: p.Item.ID}
+					st = &codexCmdState{itemID: p.Item.ID, boundItem: true}
 					s.runningCmds[p.Item.ID] = st
 				}
 				if p.Item.Command != "" {

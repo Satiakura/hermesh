@@ -42,22 +42,38 @@ try {
   assert.equal(done.state, "connected", done.message);
   assert.equal(done.account, "tester@example.invalid");
   assert.equal(done.connection.state, "ready");
+  const firstDisconnect = done.disconnect_ref;
+  assert.match(firstDisconnect, /^[0-9a-f]{64}$/);
+  assert.equal((await k.call("chatgpt/status")).disconnect_ref, firstDisconnect);
   assert.equal(profile().client_id, "fixture-issued-client");
   const provider = done.connection.provider_id;
   assert.ok((await k.call("models/list")).models.some(m => m.id === `${provider}/gpt-test` && m.available));
   await assert.rejects(k.call("chatgpt/complete", { login_id: "another", code: caught.code, state: caught.state }), e => e.data?.kind === "not_found");
 
   console.log("Signed out and in again: the kept client is used, so the redirect's client_id may be left out");
-  await k.call("chatgpt/logout");
+  await assert.rejects(k.call("chatgpt/disconnect_exact", { disconnect_ref: firstDisconnect, connection_id: "other" }),
+    e => e.code === -32602);
+  assert.deepEqual(await k.call("chatgpt/disconnect_exact", { disconnect_ref: firstDisconnect }),
+    { disconnected: true, revocation_confirmed: true });
+  assert.equal((await k.call("chatgpt/status")).connection, null);
+  assert.equal(f.state.revocations, 1);
   started = await k.call("chatgpt/login", { redirect_uri: redirect });
   assert.equal(new URL(started.authorize_url).searchParams.get("client_id"), "fixture-issued-client");
   caught = await browse(started.authorize_url);
   done = await k.call("chatgpt/complete", { login_id: started.login_id, code: caught.code, state: caught.state });
   assert.equal(done.state, "connected", done.message);
   assert.equal(done.connection.provider_id, provider, "the same account keeps its provider");
+  assert.notEqual(done.disconnect_ref, firstDisconnect, "a new authorization has its own exact disconnect reference");
+  await assert.rejects(k.call("chatgpt/disconnect_exact", { disconnect_ref: firstDisconnect }), e => e.data?.kind === "conflict");
+  assert.equal((await k.call("chatgpt/status")).disconnect_ref, done.disconnect_ref);
+  assert.equal(f.state.revocations, 1, "reviewing the prior authorization must not revoke the new one");
 
   console.log("Cancelled, a remote sign-in ends as one on this machine does");
-  await k.call("chatgpt/logout");
+  f.state.mode = "revoke-fail";
+  assert.deepEqual(await k.call("chatgpt/disconnect_exact", { disconnect_ref: done.disconnect_ref }),
+    { disconnected: true, revocation_confirmed: false });
+  assert.equal((await k.call("chatgpt/status")).connection, null);
+  f.state.mode = "ok";
   started = await k.call("chatgpt/login", { redirect_uri: redirect });
   await k.call("chatgpt/cancel", { login_id: started.login_id });
   await until(async () => (await k.call("chatgpt/status")).state === "cancelled", "remote cancellation");

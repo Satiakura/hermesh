@@ -20,9 +20,11 @@ use her_protocol::api::method;
 use her_protocol::bot::Avatar;
 use her_protocol::bot::AvatarInput;
 use her_protocol::bot::BotAvatarResult;
+use her_protocol::bot::{BotClearCommitParams, BotClearPrepareParams, BotClearReceipt, BotClearReview};
 use her_protocol::bot::BotConversationNewResult;
 use her_protocol::bot::BotConversationsResult;
 use her_protocol::bot::BotCreateParams;
+use her_protocol::bot::{BotMemoryClearCommitParams, BotMemoryClearReceipt, BotMemoryClearReview};
 use her_protocol::bot::BotMemoryPage;
 use her_protocol::bot::BotMemoryResult;
 use her_protocol::bot::BotResult;
@@ -635,6 +637,7 @@ impl Server {
     /// It is loaded and nobody is attached.
     pub async fn bots_conversation_new(&self, id: &str, model: Option<String>, thinking: Option<ThinkingLevel>) -> Result<BotConversationNewResult, RpcError> {
         let registry = self.bots().clone();
+        let _opening = registry.opening.lock().await;
         let (main, name, defaults) = {
             let (registry, id) = (registry.clone(), id.to_string());
             tokio::task::spawn_blocking(move || registry.with_bot(&id, |b| (b.file.session_id.clone(), b.file.name.clone(), (b.file.model.clone(), b.file.thinking, b.file.permission_mode))))
@@ -673,6 +676,7 @@ impl Server {
     /// `bots/conversation_delete`: one of the bot's other conversations goes to the trash.
     pub async fn bots_conversation_delete(&self, id: &str, session: &str) -> Result<(), RpcError> {
         let registry = self.bots().clone();
+        let _opening = registry.opening.lock().await;
         let found = registry.with_bot(id, |bot| {
             let before = bot.file.conversations.len();
             bot.file.conversations.retain(|c| c != session);
@@ -794,6 +798,7 @@ impl Server {
     /// the settings this one has, which the bot's settings show as the bot's.
     pub async fn bots_clear(&self, id: &str) -> Result<(), RpcError> {
         let registry = self.bots().clone();
+        let _opening = registry.opening.lock().await;
         let current = registry.with_bot(id, |bot| bot.file.session_id.clone())?;
         let settings = match &current {
             Some(session) => self.conversation_settings(session).await,
@@ -817,6 +822,53 @@ impl Server {
         saved
     }
 
+    pub async fn bots_clear_prepare(&self, p: BotClearPrepareParams) -> Result<BotClearReview, RpcError> {
+        let _opening = self.bots().opening.lock().await;
+        let hub = self.clearable_main(&p.bot_id, &p.session_id)?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        hub.send(HubCmd::ReviewClear { bot: p.bot_id, reply }).await?;
+        answer.await.map_err(|_| errors::session_closed(&p.session_id))?
+    }
+
+    pub async fn bots_clear_commit(&self, p: BotClearCommitParams) -> Result<BotClearReceipt, RpcError> {
+        let registry = self.bots().clone();
+        let _opening = registry.opening.lock().await;
+        // Prevent opening this session from disk through an ordinary resume while it is archived.
+        let _loading = self.0.loading.lock().await;
+        let hub = self.clearable_main(&p.bot_id, &p.session_id)?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        hub.send(HubCmd::CommitClear { bot: p.bot_id.clone(), digest: p.digest.clone(), reply }).await?;
+        let info = answer.await.map_err(|_| errors::session_closed(&p.session_id))??;
+        hub.shared.wait_closed().await;
+        self.docs_forget(&p.session_id).await;
+        let (server, old) = (self.clone(), p.session_id.clone());
+        tokio::task::spawn_blocking(move || server.trash_log(&old)).await
+            .map_err(|_| RpcError::internal("cannot move the selected conversation to the trash"))??;
+        registry.with_bot(&p.bot_id, |bot| {
+            bot.file.model = Some(info.model);
+            bot.file.thinking = Some(info.thinking);
+            bot.file.permission_mode = Some(info.permission_mode);
+            bot.file.summary = Kept::default();
+            bot.file.session_id = None;
+        })?;
+        let (save, owner) = (registry.clone(), p.bot_id.clone());
+        tokio::task::spawn_blocking(move || save.save(&owner)).await
+            .map_err(|_| RpcError::internal("cannot record the cleared conversation"))??;
+        registry.announce(&[&p.bot_id], Vec::new());
+        Ok(BotClearReceipt { bot_id: p.bot_id, session_id: p.session_id, digest: p.digest, cleared: true })
+    }
+
+    /// Read the canonical main ID too, so a missing reviewed ID can be confirmed without loading a new conversation.
+    fn clearable_main(&self, id: &str, session: &str) -> Result<HubHandle, RpcError> {
+        if !self.bots().with_bot(id, |bot| bot.file.session_id.as_deref() == Some(session))? {
+            return Err(errors::session_not_found(session));
+        }
+        if self.0.routines.bot_running(id) {
+            return Err(errors::session_busy("wait for this bot's scheduled task to finish before clearing its main conversation"));
+        }
+        self.loaded(session)
+    }
+
     /// `bots/memory`: the bot's `MEMORY.md` as written and the other files of its memory folder
     /// (docs/her-memory.md §7). Nothing kept yet is an empty memory, not an error.
     pub async fn bots_memory(&self, id: &str) -> Result<BotMemoryResult, RpcError> {
@@ -832,6 +884,7 @@ impl Server {
     /// prompt drops it now rather than at the next free moment: the owner asked to be forgotten.
     /// The conversation itself stays.
     pub async fn bots_memory_clear(&self, id: &str) -> Result<(), RpcError> {
+        let opening = self.bots().opening.lock().await;
         self.bot_exists(id)?;
         let (home, bot) = (self.0.home.clone(), id.to_string());
         tokio::task::spawn_blocking(move || {
@@ -846,6 +899,7 @@ impl Server {
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?
         .map_err(|e| RpcError::internal(format!("cannot move the memory to the trash: {e}")))?;
+        drop(opening);
         let (main, others) = self.bots().with_bot(id, |bot| (bot.file.session_id.is_some(), bot.file.conversations.clone()))?;
         if main {
             let hub = self.load_bot_session(id).await?;
@@ -860,9 +914,57 @@ impl Server {
         Ok(())
     }
 
+    pub async fn bots_memory_clear_prepare(&self, id: &str) -> Result<BotMemoryClearReview, RpcError> {
+        self.bot_exists(id)?;
+        let (home, bot) = (self.0.home.clone(), id.to_string());
+        tokio::task::spawn_blocking(move || her_core::bot_memory::guarded::review(&home, &bot))
+            .await
+            .map_err(|_| RpcError::internal("cannot review the selected memory"))?
+            .map_err(|err| {
+                tracing::debug!(%err, "guarded memory review refused");
+                errors::bot_invalid("the selected memory cannot be safely reviewed")
+            })
+    }
+
+    pub async fn bots_memory_clear_commit(&self, params: BotMemoryClearCommitParams) -> Result<BotMemoryClearReceipt, RpcError> {
+        // Keep the registered conversation set fixed, including an ordinary resume from disk.
+        let _opening = self.bots().opening.lock().await;
+        let _loading = self.0.loading.lock().await;
+        self.bot_exists(&params.bot_id)?;
+        let busy = || errors::session_busy("wait for this bot's conversations and routines to finish before clearing its memory");
+        if self.0.routines.bot_running(&params.bot_id) {
+            return Err(busy());
+        }
+        let mut holds = Vec::new();
+        for hub in self.bot_hubs(&params.bot_id) {
+            let (release, released) = tokio::sync::oneshot::channel();
+            let (ready, wait) = tokio::sync::oneshot::channel();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                hub.send(HubCmd::HoldMemory { active: Arc::new(()), ready, released }),
+            ).await.map_err(|_| busy())?.map_err(|_| busy())?;
+            if tokio::time::timeout(std::time::Duration::from_secs(2), wait).await.ok().and_then(Result::ok) != Some(true) {
+                return Err(busy());
+            }
+            holds.push(release);
+        }
+        let home = self.0.home.clone();
+        let result = tokio::task::spawn_blocking(move || her_core::bot_memory::guarded::commit(&home, &params))
+            .await
+            .map_err(|_| RpcError::internal("cannot move the selected memory to the trash"))?
+            .map_err(|err| {
+                tracing::debug!(%err, "guarded memory clear refused");
+                errors::bot_invalid("the selected memory could not be safely cleared; review it again")
+            });
+        // An idle conversation refreshes its prompt on release, before accepting any later input.
+        drop(holds);
+        result
+    }
+
     /// `bots/delete`: the bot's folder goes to `trash/bots/`, its conversation to the trash.
     pub async fn bots_delete(&self, id: &str) -> Result<(), RpcError> {
         let registry = self.bots().clone();
+        let _opening = registry.opening.lock().await;
         if registry.with_bot(id, |bot| bot.file.default)? {
             return Err(errors::bot_default("the default bot cannot be deleted"));
         }

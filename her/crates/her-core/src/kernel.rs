@@ -173,6 +173,19 @@ pub enum KernelError {
 #[error("the session is closed")]
 pub struct KernelClosed;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewedClose {
+    Accepted,
+    Busy,
+    Changed,
+}
+
+pub enum PermissionModeCheckError {
+    Closed,
+    Busy,
+    Changed,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskEnd {
     Completed { last_message: Option<String> },
@@ -1124,6 +1137,34 @@ impl Kernel {
         }
     }
 
+    /// Hold an idle bot conversation at its input boundary while the server moves its memory.
+    /// The next input cannot overtake the memory refresh when the hold is released.
+    pub fn hold_idle_memory(&self, active: Arc<()>, ready: oneshot::Sender<bool>, released: oneshot::Receiver<()>) {
+        let _ = self.internal.send(Box::new(Internal::HoldMemory { active, ready, released }));
+    }
+
+    /// The current event revision of an idle conversation, rather than the hub's possibly lagging projection.
+    pub fn reviewed_idle_seq(&self) -> Option<u64> {
+        let session = self.session.upgrade()?;
+        let agents_idle = session.agents.as_ref().is_none_or(|tree| tree.settled());
+        let state = session.state.lock();
+        (agents_idle && state.idle_for_maintenance()).then(|| session.emitter.last_seq())
+    }
+
+    /// The submission loop itself closes only if the reviewed conversation is still idle and unchanged.
+    pub async fn close_reviewed(&self, expected_seq: u64) -> ReviewedClose {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.internal.send(Box::new(Internal::CloseReviewed { expected_seq, reply }));
+        answer.await.unwrap_or(ReviewedClose::Changed)
+    }
+
+    /// Read the authoritative mode, optionally reducing it to Manual if it still matches.
+    pub async fn checked_permission_mode(&self, expected: Option<PermissionMode>) -> Result<PermissionMode, PermissionModeCheckError> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.internal.send(Box::new(Internal::PermissionMode { expected, reply }));
+        answer.await.unwrap_or(Err(PermissionModeCheckError::Closed))
+    }
+
     /// Starts a routine's run in the background (routine-design §2.1): the receiver gets how it
     /// went. It needs sub-agents to be on, as it is built like one.
     pub fn start_run(&self, run: RoutineRun) -> Result<oneshot::Receiver<RunOutcome>, String> {
@@ -1222,6 +1263,17 @@ impl Kernel {
     /// Stops a routine's run. False when none of that id is under way.
     pub fn stop_run(&self, run_id: &str) -> bool {
         self.session.upgrade().is_some_and(|session| session.agents.as_ref().is_some_and(|tree| tree.stop_run(run_id)))
+    }
+
+    pub(crate) fn session_ref(&self) -> Weak<Session> {
+        self.session.clone()
+    }
+
+    /// Stops one reviewed task of a live direct child, without issuing an interrupt op to the
+    /// parent's session or to any future task of that child.
+    pub fn stop_exact_agent_task(&self, agent: &str, task: &str) -> bool {
+        self.session.upgrade().and_then(|s| s.agents.clone())
+            .is_some_and(|tree| tree.stop_exact_task(agent, task))
     }
 
     pub fn session_id(&self) -> &str {
@@ -1398,6 +1450,59 @@ async fn submission_loop(
                 Internal::Mail(mail) => task::on_mail(&session, mail),
                 Internal::Card(card) => task::on_card(&session, card),
                 Internal::Permissions { mode, rules, grants } => session.apply_permissions(mode, rules, grants),
+                Internal::PermissionMode { expected, reply } => {
+                    if !reply.is_closed() {
+                        // Do not overtake an older operation submitted through the ordinary queue.
+                        let outcome = if !ops.is_empty() {
+                            Err(PermissionModeCheckError::Busy)
+                        } else if expected.is_some_and(|mode| !session.require_approval(mode)) {
+                            Err(PermissionModeCheckError::Changed)
+                        } else {
+                            Ok(session.state.lock().permission_mode)
+                        };
+                        let _ = reply.send(outcome);
+                    }
+                }
+                Internal::HoldMemory { active, ready, released } => {
+                    let agents_idle = session.agents.as_ref().is_none_or(|tree| tree.settled());
+                    let held = {
+                        let mut state = session.state.lock();
+                        let idle = agents_idle && session.memory_dir.is_some() && state.idle_for_maintenance();
+                        if idle {
+                            state.maintenance_held = true;
+                            if let Some(timer) = state.idle_compact.take() {
+                                timer.cancel();
+                            }
+                        }
+                        idle
+                    };
+                    if ready.send(held).is_ok() && held {
+                        let _ = released.await;
+                        session.refresh_memory();
+                    }
+                    if held {
+                        session.state.lock().maintenance_held = false;
+                    }
+                    drop(active);
+                }
+                Internal::CloseReviewed { expected_seq, reply } => {
+                    let agents_idle = session.agents.as_ref().is_none_or(|tree| tree.settled());
+                    let mut state = session.state.lock();
+                    let decision = if !agents_idle || !state.idle_for_maintenance() || !ops.is_empty() {
+                        ReviewedClose::Busy
+                    } else if session.emitter.last_seq() != expected_seq {
+                        ReviewedClose::Changed
+                    } else {
+                        ReviewedClose::Accepted
+                    };
+                    if reply.send(decision).is_ok() && decision == ReviewedClose::Accepted {
+                        state.maintenance_held = true;
+                        if let Some(timer) = state.idle_compact.take() {
+                            timer.cancel();
+                        }
+                        break;
+                    }
+                }
             },
         }
     }

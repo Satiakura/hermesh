@@ -536,7 +536,7 @@ fn schedule_idle_compaction(session: &Arc<Session>) {
     let cancel = CancellationToken::new();
     {
         let mut state = session.state.lock();
-        if !state.idle || state.hold || state.active_task.is_some() {
+        if !state.idle || state.hold || state.active_task.is_some() || state.maintenance_held {
             return;
         }
         if let Some(prev) = state.idle_compact.replace(cancel.clone()) {
@@ -559,6 +559,7 @@ fn schedule_idle_compaction(session: &Arc<Session>) {
             if cancel.is_cancelled()
                 || !state.idle
                 || state.hold
+                || state.maintenance_held
                 || state.active_task.is_some()
                 || !state.steer.is_empty()
                 || !state.follow_up.is_empty()

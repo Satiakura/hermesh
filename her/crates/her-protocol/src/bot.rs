@@ -203,6 +203,62 @@ pub struct BotIdParams {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotClearPrepareParams {
+    pub bot_id: String,
+    pub session_id: String,
+}
+
+/// A review of the exact idle main conversation, without any of its contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotClearReview {
+    pub bot_id: String,
+    pub session_id: String,
+    pub digest: String,
+    pub message_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotClearCommitParams {
+    pub bot_id: String,
+    pub session_id: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotClearReceipt {
+    pub bot_id: String,
+    pub session_id: String,
+    pub digest: String,
+    pub cleared: bool,
+}
+
+/// A review of the exact memory folder, with no content or host paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryClearReview {
+    pub bot_id: String,
+    pub digest: String,
+    pub file_count: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotMemoryClearCommitParams {
+    pub bot_id: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotMemoryClearReceipt {
+    pub bot_id: String,
+    pub digest: String,
+    pub file_count: u32,
+    pub cleared: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotAvatarResult {
     /// `data:image/png;base64,…`
     pub data: String,
@@ -607,6 +663,33 @@ pub struct RoutineRunInfo {
 pub struct BotRoutineParams {
     pub bot_id: String,
     pub routine_id: String,
+}
+
+/// The selected idle scheduled task as reviewed before removing its definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotRoutineDeleteReview {
+    pub bot_id: String,
+    pub routine_id: String,
+    pub digest: String,
+    pub name: String,
+    pub when: String,
+    pub state: RoutineState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotRoutineDeleteCommitParams {
+    pub bot_id: String,
+    pub routine_id: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotRoutineDeleteReceipt {
+    pub bot_id: String,
+    pub routine_id: String,
+    pub digest: String,
+    pub removed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

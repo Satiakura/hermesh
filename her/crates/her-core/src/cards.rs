@@ -10,8 +10,13 @@ use her_protocol::card::AskedBy;
 use her_protocol::card::Card;
 use her_protocol::card::CardKind;
 use her_protocol::card::CardState;
+use her_protocol::card::CardsMobileManualReview;
+use her_protocol::card::SiteLoginFieldKind;
+use her_protocol::card::SiteLoginMode;
 use parking_lot::Mutex;
+use ring::hmac;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -128,6 +133,7 @@ pub struct Cards {
     asked_by: Mutex<AskedBy>,
     emitter: Arc<Emitter>,
     internal: mpsc::UnboundedSender<Box<Internal>>,
+    manual_key: OnceLock<hmac::Key>,
 }
 
 struct Kept {
@@ -156,7 +162,7 @@ fn target_key(card: &Card) -> Option<String> {
 
 impl Cards {
     pub(crate) fn new(emitter: Arc<Emitter>, internal: mpsc::UnboundedSender<Box<Internal>>) -> Self {
-        Self { kept: Mutex::new(Vec::new()), asked_by: Mutex::new(AskedBy::Owner), emitter, internal }
+        Self { kept: Mutex::new(Vec::new()), asked_by: Mutex::new(AskedBy::Owner), emitter, internal, manual_key: OnceLock::new() }
     }
 
     pub(crate) fn asked_by(&self) -> AskedBy {
@@ -348,6 +354,71 @@ impl Cards {
         self.kept.lock().iter().find(|kept| kept.card.id == id && kept.state.is_some()).and_then(|kept| kept.binding.clone())
     }
 
+    /// Redacted view of a shown, still-open web fill card on this exact native attachment.
+    pub fn mobile_manual_review(&self, session: &str, attachment: u64, id: &str) -> Option<CardsMobileManualReview> {
+        let kept = self.kept.lock();
+        self.manual_review(kept.iter().find(|item| item.card.id == id)?, session, attachment)
+    }
+
+    /// Decline performs the same terminal transition as the standard answer. Check the proof and
+    /// expiry under the state lock, so an invalidated, replaced or expired card cannot be answered.
+    pub fn mobile_manual_decline(&self, session: &str, attachment: u64, id: &str, digest: &str) -> Option<CardsMobileManualReview> {
+        let mut confirmed = None;
+        self.set_with_note(id, &[CardState::Open], CardState::Declined, |item| {
+            let review = self.manual_review(item, session, attachment).ok_or(())?;
+            if review.digest != digest {
+                return Err(());
+            }
+            let Some(SiteLoginBinding::Fill(binding)) = &item.binding else {
+                return Err(());
+            };
+            confirmed = Some(review);
+            Ok(Some(site_login_manual_note(binding.agent_name.as_deref())))
+        }).ok()?;
+        confirmed
+    }
+
+    fn manual_review(&self, item: &Kept, session: &str, attachment: u64) -> Option<CardsMobileManualReview> {
+        let card = &item.card;
+        let body = card.site_login_body()?;
+        let Some(SiteLoginBinding::Fill(binding)) = &item.binding else {
+            return None;
+        };
+        if item.state != Some(CardState::Open) || body.mode != SiteLoginMode::Fill || !card.ops.is_empty()
+            || !matches!(body.fields.len(), 1..=3) || body.fields.len() != binding.fields.len()
+            || body.origin.len() > 512 || body.host.len() > 256 || card.expires_at.len() > 64
+            || time_left(card).is_zero() || body.origin != binding.origin
+            || !her_browser::session::is_allowed_login_url(&body.origin)
+            || her_browser::session::url_origin(&body.origin) != body.origin
+            || her_browser::session::url_origin(&binding.url) != body.origin
+        {
+            return None;
+        }
+        let parsed = url::Url::parse(&body.origin).ok()?;
+        let host = parsed.host_str()?;
+        let host = parsed.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"));
+        if body.host != host {
+            return None;
+        }
+        let verify_only = body.fields.iter().all(|field| field.kind == SiteLoginFieldKind::OneTimeCode);
+        let proof = serde_json::to_vec(&(attachment, session, &card.id, body.mode, CardState::Open, &body.origin,
+            &host, &card.expires_at, verify_only, card.asked_by)).ok()?;
+        let key = self.manual_key.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()));
+        let digest = hmac::sign(key, &proof).as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        Some(CardsMobileManualReview {
+            session_id: session.to_string(),
+            card_id: card.id.clone(),
+            mode: body.mode,
+            state: CardState::Open,
+            origin: body.origin.clone(),
+            host,
+            expires_at: card.expires_at.clone(),
+            verify_only,
+            asked_by: card.asked_by,
+            digest,
+        })
+    }
+
     /// Active (`open` or `sign_in`) local Chrome takeover cards for real-time invalidation.
     pub fn active_chrome_takeovers(&self) -> Vec<(String, CardState, ChromeTakeoverBinding)> {
         self.kept
@@ -449,6 +520,12 @@ impl Cards {
     /// left. `Err` holds where it stands when that is none of `from`, or `None` for no such card.
     /// An end is told to the model, the note with it.
     pub fn set(&self, id: &str, from: &[CardState], to: CardState, note: Option<String>) -> Result<CardState, Option<CardState>> {
+        self.set_with_note(id, from, to, |_| Ok(note))
+    }
+
+    fn set_with_note(
+        &self, id: &str, from: &[CardState], to: CardState, note: impl FnOnce(&Kept) -> Result<Option<String>, ()>,
+    ) -> Result<CardState, Option<CardState>> {
         let (left, hook) = {
             let mut kept = self.kept.lock();
             let Some(card) = kept.iter_mut().find(|kept| kept.card.id == id) else {
@@ -458,6 +535,7 @@ impl Cards {
             if !from.contains(&left) {
                 return Err(Some(left));
             }
+            let note = note(card).map_err(|()| Some(left))?;
             card.state = Some(to);
             // Under the lock: the events go out in the order of the changes.
             self.emitter.emit(EventMsg::CardChanged { card_id: id.to_string(), state: to, note: note.clone() });
@@ -518,6 +596,12 @@ impl Cards {
     }
 }
 
+/// Same note as declining a web fill card from the regular Her UI.
+pub fn site_login_manual_note(agent_name: Option<&str>) -> String {
+    let suffix = agent_name.map(|name| format!(" Notify sub-agent \"{name}\" with send_message to continue.")).unwrap_or_default();
+    format!("The owner skipped the secure input card. If they want to complete it directly in the browser, call browser_wait with user.{suffix}")
+}
+
 impl Drop for Cards {
     fn drop(&mut self) {
         for item in self.kept.get_mut().drain(..) {
@@ -554,13 +638,13 @@ pub(crate) fn unresolved(history: &History, id: &str) -> Option<Card> {
     found
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
     use super::*;
     use her_protocol::card::{AskedBy, CardBody, SiteLoginBody, SiteLoginField, SiteLoginFieldKind, SiteLoginMode};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    fn sample_site_login(id: &str, expires_at: &str) -> Card {
+    pub(super) fn sample_site_login(id: &str, expires_at: &str) -> Card {
         Card {
             id: id.into(),
             kind: CardKind::SiteLogin,
@@ -583,6 +667,74 @@ mod tests {
                 }],
             }),
         }
+    }
+
+    /// Seeds a synthetic site login binding without a Chromium dependency in wire tests.
+    pub(super) fn prepare_mobile_manual_login(cards: &Cards, id: &str) {
+        let expiry = (chrono::Utc::now() + chrono::TimeDelta::minutes(2)).to_rfc3339();
+        cards.prepare_with_binding(sample_site_login(id, &expiry), Some(SiteLoginBinding::Fill(SiteLoginFillBinding {
+            own_browser: false,
+            target_id: "unpublished-target".into(),
+            tab: "t1".into(),
+            frame: "f1".into(),
+            loader: "loader".into(),
+            origin: "https://example.test".into(),
+            url: "https://example.test/path?private=not-in-receipt".into(),
+            browser_label: None,
+            agent_name: None,
+            fields: vec![SiteLoginFieldBinding {
+                id: "f1".into(), backend: 1, tag: "input".into(), input_type: "password".into(), secret: true,
+            }],
+        })), None, None, None, false);
+    }
+
+    pub fn show_mobile_manual_login(cards: &Arc<Cards>, id: &str) -> Result<(), String> {
+        prepare_mobile_manual_login(cards, id);
+        cards.show(id).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::test_support::{prepare_mobile_manual_login, sample_site_login};
+    use her_protocol::card::{AskedBy, CardBody};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn guarded_manual_login_is_exactly_attached_open_fill() {
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let (tx, mut resolutions) = mpsc::unbounded_channel();
+        let cards = Arc::new(Cards::new(Arc::new(Emitter::new(ev_tx)), tx));
+        let id = "c_0123456789";
+        prepare_mobile_manual_login(&cards, id);
+        assert!(cards.mobile_manual_review("session", 7, id).is_none());
+        cards.show(id).unwrap();
+        let offer = cards.mobile_manual_review("session", 7, id).unwrap();
+        assert_eq!(offer.origin, "https://example.test");
+        assert!(!offer.verify_only);
+        assert_eq!(offer.digest.len(), 64);
+        let serialized = serde_json::to_string(&offer).unwrap();
+        assert!(!serialized.contains("private") && !serialized.contains("Password") && !serialized.contains("unpublished-target"));
+        assert!(cards.mobile_manual_decline("session", 8, id, &offer.digest).is_none());
+        assert!(cards.mobile_manual_decline("other", 7, id, &offer.digest).is_none());
+        assert!(resolutions.try_recv().is_err());
+        assert_eq!(cards.mobile_manual_decline("session", 7, id, &offer.digest), Some(offer.clone()));
+        assert!(cards.mobile_manual_decline("session", 7, id, &offer.digest).is_none());
+        assert_eq!(cards.get(id).unwrap().1, CardState::Declined);
+        assert!(matches!(*resolutions.try_recv().unwrap(), Internal::Card(entry)
+            if entry.card_id == id && entry.outcome == "declined" && entry.note == site_login_manual_note(None)));
+        assert!(resolutions.try_recv().is_err());
+
+        let expired = "c_9876543210";
+        prepare_mobile_manual_login(&cards, expired);
+        cards.show(expired).unwrap();
+        let offer = cards.mobile_manual_review("session", 7, expired).unwrap();
+        cards.kept.lock().iter_mut().find(|item| item.card.id == expired).unwrap().card.expires_at =
+            "2000-01-01T00:00:00Z".into();
+        assert!(cards.mobile_manual_review("session", 7, expired).is_none());
+        assert!(cards.mobile_manual_decline("session", 7, expired, &offer.digest).is_none());
+        assert!(resolutions.try_recv().is_err());
     }
 
     #[test]

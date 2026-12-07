@@ -79,9 +79,10 @@ type Config struct {
 	// with its connection address (default 20): the address is not secret,
 	// so a stranger could otherwise flood the owner's signer.
 	MaxOwnerPendingPairings int
-	// Pusher sends notifications to the owners' iPhones (push.go); nil
-	// sends none.
+	// Pusher sends APNs notifications to the owners' iPhones (push.go).
 	Pusher Pusher
+	// FCMPusher sends FCM notifications to Android. Nil does not send FCM.
+	FCMPusher Pusher
 	// Cluster joins this relay to the other nodes of a relay on several
 	// (cluster.go); nil: one process.
 	Cluster Cluster
@@ -1333,11 +1334,20 @@ func (s *Server) OwnerReachable(ownerID string) bool {
 	if s.OwnerOnline(ownerID) {
 		return true
 	}
-	if s.cfg.Pusher == nil {
+	if !s.hasPush() {
 		return false
 	}
 	t, err := s.loadTenant(ownerID)
-	return err == nil && t != nil && len(s.pushTargets(t)) > 0
+	if err != nil || t == nil {
+		return false
+	}
+	for _, pt := range s.pushTargets(t) {
+		var reg identityv1.PushRegistration
+		if identity.Unverified(pt.Registration, &reg) == nil && s.pusher(reg.Platform) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // OwnerOnline reports whether one of the owner's devices is connected.

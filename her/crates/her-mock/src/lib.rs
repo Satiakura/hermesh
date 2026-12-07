@@ -1284,8 +1284,9 @@ fn plan(shared: &Shared, messages: &[Value], name: &str, arg: &str, prompt: &str
                 _ => Plan::Step(Step::text(format!("browsers done: {}", last_tool_result(messages)))),
             }
         }
-        // Her prepares a `site_login` input card in the user's own Chrome without switching browser.default.
-        "chrome_site_login" => {
+        // Her prepares a `site_login` input card without switching browser.default.
+        "chrome_site_login" | "builtin_site_login" => {
+            let browser = if name == "chrome_site_login" { "yours" } else { "builtin" };
             if last_user_text(messages).starts_with("<card ") {
                 let (outcome, note) = card_end(messages).unwrap_or_default();
                 return last_words(bot, format!("卡片结果：{outcome}|{note}"));
@@ -1293,7 +1294,7 @@ fn plan(shared: &Shared, messages: &[Value], name: &str, arg: &str, prompt: &str
             match step {
                 0 => Plan::Step(Step::calls(vec![(
                     "call_tool",
-                    json!({ "name": "browser_navigate", "arguments": { "url": arg.trim(), "browser": "yours" } }),
+                    json!({ "name": "browser_navigate", "arguments": { "url": arg.trim(), "browser": browser } }),
                 )])),
                 1 => {
                     let snap = last_tool_result(messages);
@@ -1311,7 +1312,7 @@ fn plan(shared: &Shared, messages: &[Value], name: &str, arg: &str, prompt: &str
                         }
                     }
                     if refs.is_empty() {
-                        refs.push("ye1".to_string());
+                        refs.push(if browser == "yours" { "ye1" } else { "e1" }.to_string());
                     }
                     Plan::Step(Step::calls(vec![(
                         "call_tool",

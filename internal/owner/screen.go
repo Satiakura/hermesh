@@ -259,6 +259,8 @@ func (o *Owner) warmScreenServers(pc *peer.Client) {
 }
 
 type screenTicket struct {
+	owner     *Owner
+	ownerID   string
 	machineID string
 	expires   time.Time
 }
@@ -269,29 +271,15 @@ const screenTicketTTL = 30 * time.Second
 // ID / Windows Hello / polkit) and issues a single-use short-lived loopback
 // ticket for opening machineID's screen from the desktop app.
 func (d *Device) openScreenTicket(ctx context.Context, machineID string) (uint32, string, error) {
-	if machineID == "" || strings.Contains(machineID, "/") {
-		return 0, "", connect.NewError(connect.CodeInvalidArgument, errors.New("invalid machine id"))
-	}
 	o := d.owner()
-	if l := o.local(); l != nil && l.MachineID() == machineID {
-		return 0, "", connect.NewError(connect.CodeInvalidArgument, errors.New("cannot open Remote Desktop to this computer itself"))
-	}
 	o.mu.Lock()
 	ownerID := o.ownerID
-	hasRoot := o.rootPub != nil
 	o.mu.Unlock()
-	if !hasRoot || ownerID == "" {
-		return 0, "", connect.NewError(connect.CodeFailedPrecondition, errors.New("this computer is not set up as a trusted device"))
-	}
-	cmd := &identityv1.AdminCommand{
-		OwnerId:         ownerID,
-		CommandId:       identity.RandomCode(16),
-		TargetMachineId: machineID,
-		ExpiresAt:       timestamppb.New(time.Now().Add(time.Minute)),
-		Command:         &identityv1.AdminCommand_OpenScreen{OpenScreen: &identityv1.OpenScreen{}},
-	}
-	if _, err := o.signRoot(ctx, cmd); err != nil {
+	if err := o.authorizeScreen(ctx, ownerID, machineID); err != nil {
 		return 0, "", err
+	}
+	if !d.screenOwnerActive(o, ownerID) {
+		return 0, "", connect.NewError(connect.CodeFailedPrecondition, errors.New("the workspace changed"))
 	}
 
 	d.screenMu.Lock()
@@ -314,8 +302,40 @@ func (d *Device) openScreenTicket(ctx context.Context, machineID string) (uint32
 		}
 	}
 	token := randomHex(32)
-	d.screenTickets[token] = screenTicket{machineID: machineID, expires: now.Add(screenTicketTTL)}
+	d.screenTickets[token] = screenTicket{owner: o, ownerID: ownerID, machineID: machineID, expires: now.Add(screenTicketTTL)}
 	return d.screenPort, token, nil
+}
+
+// authorizeScreen uses the same signed physical-presence request for desktop
+// tickets and an Android viewer. It grants no machine or policy mutation.
+func (o *Owner) authorizeScreen(ctx context.Context, expectedOwner, machineID string) error {
+	if machineID == "" || strings.Contains(machineID, "/") {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid machine id"))
+	}
+	if l := o.local(); l != nil && l.MachineID() == machineID {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("cannot open Remote Desktop to this computer itself"))
+	}
+	o.mu.Lock()
+	ownerID := o.ownerID
+	trusted := o.rootPub != nil && ownerID != "" && !o.signedOut && !o.removed && o.leavingPhase == ""
+	o.mu.Unlock()
+	if !trusted || ownerID != expectedOwner {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("this device is not signed in to the selected trusted workspace"))
+	}
+	expires := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithDeadline(ctx, expires)
+	defer cancel()
+	_, err := o.signRoot(ctx, &identityv1.AdminCommand{
+		OwnerId:         ownerID,
+		CommandId:       identity.RandomCode(16),
+		TargetMachineId: machineID,
+		ExpiresAt:       timestamppb.New(expires),
+		Command:         &identityv1.AdminCommand_OpenScreen{OpenScreen: &identityv1.OpenScreen{}},
+	})
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (d *Device) serveTicketedScreen(w http.ResponseWriter, r *http.Request) {
@@ -334,11 +354,11 @@ func (d *Device) serveTicketedScreen(w http.ResponseWriter, r *http.Request) {
 		delete(d.screenTickets, token)
 	}
 	d.screenMu.Unlock()
-	if !exists || t.machineID != machineID || time.Now().After(t.expires) {
+	if !exists || t.machineID != machineID || time.Now().After(t.expires) || !d.screenOwnerActive(t.owner, t.ownerID) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	d.serveScreen(w, r)
+	d.serveOwnedScreen(t.owner, w, r)
 }
 
 func (d *Device) closeScreenServer() {
@@ -370,13 +390,16 @@ func (o *Owner) fetchScreenServers(c relayv1connect.OwnerControlServiceClient) f
 func (d *Device) ScreenHandler() http.Handler { return http.HandlerFunc(d.serveScreen) }
 
 func (d *Device) serveScreen(w http.ResponseWriter, r *http.Request) {
+	d.serveOwnedScreen(d.owner(), w, r)
+}
+
+func (d *Device) serveOwnedScreen(o *Owner, w http.ResponseWriter, r *http.Request) {
 	machineID := strings.TrimPrefix(r.URL.Path, "/screen/")
 	hj, ok := w.(http.Hijacker)
 	if machineID == "" || strings.Contains(machineID, "/") || r.Header.Get("Upgrade") != "hermesh-screen" || !ok {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	o := d.owner()
 	conn, rw, err := hj.Hijack()
 	if err != nil {
 		return
@@ -395,10 +418,6 @@ func (d *Device) serveScreen(w http.ResponseWriter, r *http.Request) {
 		if screen.WriteMessage(conn, k, b) != nil {
 			conn.Close()
 		}
-	}
-	status := func(st screenStatus) {
-		b, _ := json.Marshal(st)
-		send(screen.KindStatus, b)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -429,12 +448,33 @@ func (d *Device) serveScreen(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	q := r.URL.Query()
+	d.runScreen(ctx, o, machineID, q.Get("name"), q.Get("pointer") != "0", nil, nil, send, input, nil)
+}
+
+func (d *Device) runScreen(ctx context.Context, o *Owner, machineID, name string, pointer bool,
+	mobileActive func() bool, controls *ScreenControls, send func(screen.Kind, []byte),
+	input <-chan func(*screen.Viewer), keyframes <-chan struct{}) {
+	mobile := mobileActive != nil
+	status := func(st screenStatus) {
+		if mobile {
+			st.Local, st.Remote = "", ""
+		}
+		b, _ := json.Marshal(st)
+		send(screen.KindStatus, b)
+	}
 	lost := make(chan struct{}, 1)
 	moved, _ := d.nextNetworkMove()
+	var fromAndroid <-chan struct{}
+	if controls != nil {
+		fromAndroid = controls.ready
+	}
 	var smu sync.Mutex
 	var said string // the status last logged
 	var restarting atomic.Bool
 	reportStatus := func(st screen.Status) {
+		if controls != nil {
+			controls.connection(st.Phase == "connected")
+		}
 		smu.Lock()
 		now := st.Phase + " " + st.Path + " " + st.Local
 		changed := now != said
@@ -453,10 +493,22 @@ func (d *Device) serveScreen(w http.ResponseWriter, r *http.Request) {
 			candidates = screenCall(o, machineID, screenv1connect.ScreenServiceClient.Candidates)
 		}
 	})
+	connectScreen := screenCall(o, machineID, screenv1connect.ScreenServiceClient.Connect)
+	if mobile {
+		connectExisting := connectScreen
+		connectScreen = func(ctx context.Context, req *screenv1.ConnectRequest) (*screenv1.ConnectResponse, error) {
+			// A restart authenticated by the existing session ID may keep the
+			// viewer. Never knowingly replace one to open a new Android view.
+			if err := o.screenViewTarget(machineID, req.GetSessionId() == "", controls != nil); err != nil {
+				return nil, err
+			}
+			return connectExisting(ctx, req)
+		}
+	}
 	v, err := screen.Dial(ctx, screen.ViewerConfig{
 		Log:     o.log,
-		Connect: screenCall(o, machineID, screenv1connect.ScreenServiceClient.Connect), Candidates: candidates,
-		Name: q.Get("name"), Pointer: q.Get("pointer") != "0", Servers: o.screenServers(ctx), Fresh: o.screenServers, NoRelay: o.iceServers.Doubt,
+		Connect: connectScreen, Candidates: candidates,
+		Name: name, Pointer: pointer, Servers: o.screenServers(ctx), Fresh: o.screenServers, NoRelay: o.iceServers.Doubt,
 		Frame: func(key bool, data []byte, t *screen.Trace) {
 			b := make([]byte, screen.VideoHeader, screen.VideoHeader+len(data))
 			if key {
@@ -471,6 +523,34 @@ func (d *Device) serveScreen(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		Event: func(ev *screenv1.ScreenEvent) {
+			if mobile {
+				switch {
+				case ev.GetFormat() != nil:
+					b, _ := json.Marshal(ev.GetFormat())
+					send(screen.KindFormat, b)
+				case ev.GetState() != nil:
+					st := ev.GetState()
+					if controls != nil {
+						controls.permission(st.GetCanControl() && st.GetError() == "")
+					}
+					b, _ := json.Marshal(struct {
+						Error      string `json:"error"`
+						Detail     string `json:"detail,omitempty"`
+						CanControl bool   `json:"canControl"`
+					}{st.GetError(), st.GetDetail(), st.GetCanControl()})
+					send(screen.KindState, b)
+				case ev.GetClipboard() != nil:
+					text := ev.GetClipboard().GetText()
+					if controls != nil && controls.Allowed() && o.screenViewTarget(machineID, false, true) == nil &&
+						len(text) > 0 && len(text) <= screen.ClipboardMax {
+						b, _ := json.Marshal(struct {
+							Text string `json:"text"`
+						}{text})
+						send(screen.KindClipboard, b)
+					}
+				}
+				return
+			}
 			if b, err := proto.Marshal(ev); err == nil {
 				send(screen.KindState, b)
 			}
@@ -587,6 +667,18 @@ func (d *Device) serveScreen(w http.ResponseWriter, r *http.Request) {
 			return
 		case f := <-input:
 			f(v)
+		case <-fromAndroid:
+			if !mobileActive() || !v.Connected() || o.screenViewTarget(machineID, false, true) != nil {
+				controls.connection(false)
+			}
+			if err := controls.dispatch(func(input ScreenInput) error {
+				return v.SendInteractive(input.Move, input.Data)
+			}); err != nil {
+				status(screenStatus{Status: screen.Status{Phase: "failed"}, Error: "remote input stopped"})
+				return
+			}
+		case <-keyframes:
+			v.RequestKeyframe()
 		case <-lost:
 			select {
 			case again <- false:

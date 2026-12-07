@@ -7,7 +7,7 @@ use her_llm::connection::{Authorization, ConnectionRequest};
 use her_llm::credentials::CredentialStore;
 use her_llm::{AuthConfig, Credentials, ModelRegistry, ProviderConfig};
 use her_protocol::api::{
-    ChatGptLoginState, ChatGptStatus, ConnectionModel, ConnectionState, ConnectionView,
+    ChatGptDisconnectResult, ChatGptLoginState, ChatGptStatus, ConnectionModel, ConnectionState, ConnectionView,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,8 @@ struct Profile {
     client_id: Option<String>,
     subject: Option<String>,
     email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization_generation: Option<String>,
     enabled: bool,
     #[serde(default)]
     needs_login: bool,
@@ -259,6 +261,16 @@ impl ChatGpt {
             models_fetched_at: p.fetched_at.clone(),
         })
     }
+    fn disconnect_ref(p: &Profile) -> Option<String> {
+        if !p.enabled || p.needs_login || p.models.is_empty() || p.installation.is_empty() {
+            return None;
+        }
+        let authorization = serde_json::to_vec(&[
+            "chatgpt-disconnect", &p.installation, p.client_id.as_deref()?,
+            p.subject.as_deref()?, p.authorization_generation.as_deref().unwrap_or("legacy"),
+        ]).ok()?;
+        Some(crate::platform::digest(&authorization))
+    }
     /// Reload public configuration, including changes made by another her process.
     pub fn sync(&self) -> Result<Option<ConnectionView>> {
         let p = self.read()?;
@@ -314,9 +326,15 @@ impl ChatGpt {
         Ok(Self::view(&p))
     }
     pub fn status(&self) -> Result<ChatGptStatus> {
-        let connection = self.sync()?;
+        self.sync()?;
         let p = self.read()?;
+        let connection = Self::view(&p);
         let login = self.login.lock();
+        let disconnect_ref = if login.as_ref().is_some_and(|l| matches!(l.state, ChatGptLoginState::Pending)) {
+            None
+        } else {
+            Self::disconnect_ref(&p)
+        };
         Ok(ChatGptStatus {
             state: login.as_ref().map(|l| l.state.clone()).unwrap_or(
                 if p.enabled && !p.needs_login {
@@ -336,6 +354,7 @@ impl ChatGpt {
                     .then(|| "Authorize ChatGPT plan usage to connect ChatGPT API".into())
             }),
             connection,
+            disconnect_ref,
         })
     }
     fn http(&self) -> Result<reqwest::Client> {
@@ -897,6 +916,7 @@ impl ChatGpt {
         self.save_tokens(&tokens)?;
         p.subject = Some(subject);
         p.email = claims["email"].as_str().map(String::from);
+        p.authorization_generation = Some(random());
         p.enabled = true;
         p.needs_login = false;
         p.plan_permission_required = false;
@@ -1087,6 +1107,15 @@ impl ChatGpt {
         Ok(())
     }
     pub async fn logout(&self) -> Result<ChatGptStatus> {
+        self.logout_bound(None).await.map(|(status, _)| status)
+    }
+
+    pub async fn disconnect_exact(&self, expected: &str) -> Result<ChatGptDisconnectResult> {
+        let (_, revocation_confirmed) = self.logout_bound(Some(expected)).await?;
+        Ok(ChatGptDisconnectResult { disconnected: true, revocation_confirmed })
+    }
+
+    async fn logout_bound(&self, expected: Option<&str>) -> Result<(ChatGptStatus, bool)> {
         // Do not race an exchange already in progress; it owns login.lock until credentials save.
         let login_lock = self.lock_file("login.lock")?;
         login_lock.try_lock().map_err(|_| {
@@ -1097,13 +1126,20 @@ impl ChatGpt {
         })?;
         let _lock = self.lock().await?;
         let mut p = self.read()?;
+        if let Some(reference) = expected
+            && Self::disconnect_ref(&p).as_deref() != Some(reference)
+        {
+            return Err(failure("conflict", "The selected ChatGPT connection changed"));
+        }
         p.enabled = false;
         self.save(&p)?;
         self.cancellation.read().cancel();
         self.sync()?;
         let mut revoke_failed = false;
+        let mut revocation_confirmed = false;
         if let Ok(tokens) = self.tokens() {
-            revoke_failed = self.revoke(&tokens, &p).await.is_err();
+            revocation_confirmed = self.revoke(&tokens, &p).await.is_ok();
+            revoke_failed = !revocation_confirmed;
         }
         self.store()?
             .delete(&self.credential_key)
@@ -1122,7 +1158,7 @@ impl ChatGpt {
                     .into(),
             );
         }
-        Ok(status)
+        Ok((status, revocation_confirmed))
     }
     /// Explicit removal forgets a registration; ordinary sign-out retains it.
     pub async fn forget(&self) -> Result<()> {
@@ -1148,6 +1184,7 @@ impl ChatGpt {
         p.client_id = None;
         p.subject = None;
         p.email = None;
+        p.authorization_generation = None;
         p.needs_login = false;
         p.models.clear();
         p.fetched_at = None;

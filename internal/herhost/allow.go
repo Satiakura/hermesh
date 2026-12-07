@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"connectrpc.com/connect"
 )
@@ -14,29 +15,38 @@ import (
 // hermeshd tells it from a refusal (docs/version-skew.md §6.3).
 var allowed = map[string]bool{}
 
+const HerLiveBrowserApprovedMethod = "browser/live_start_approved"
+
 func init() {
 	for _, m := range []string{
 		// The Her entry: assistants, their conversations, memory, routines and files.
 		"bots/subscribe", "bots/unsubscribe", "bots/open", "bots/read", "bots/unread", "bots/create", "bots/update",
 		"bots/avatar", "bots/clear", "bots/delete", "bots/memory", "bots/memory_clear", "bots/routine", "bots/routine_delete", "bots/routine_run",
+		MemoryClearPrepareMethod, MemoryClearCommitMethod,
+		RoutineRemovePrepareMethod, RoutineRemoveCommitMethod,
+		MainClearPrepareMethod, MainClearCommitMethod,
 		"bots/routine_run_now", "bots/routine_runs", "bots/routine_set_enabled", "bots/routine_stop",
 		// An assistant's other conversations, beside her main one.
 		"bots/conversation_new", "bots/conversations", "bots/conversation_delete",
 		"session/op", "session/history", "session/detach", "models/list", "files/list", "files/read",
+		HerPermissionModeReadMethod, HerPermissionModeAskMethod, HerAgentStopMethod,
 		// The files an assistant sent, in a list of their own (docs/her-deliverables.md §4.3).
 		"deliveries/list", "deliveries/seen", "deliveries/sources",
 		// The owner's answer to a secure card (docs/her-secure-cards.md §3.3).
 		"cards/answer",
+		HerManualCardReviewMethod, HerManualCardDeclineMethod,
 		// Whether computer use can work there, with macOS's permissions as her finds them.
 		"desktop/status",
 		// The console: models, connectors, skills, web search, the browser.
 		"config/read", "config/write", "connections/list", "connections/discover", "connections/connect",
 		"connections/disconnect", "connections/remove", "connections/retry", "connections/models",
 		"credentials/set", "credentials/delete", "auth/set", "auth/delete", "chatgpt/status", "chatgpt/login",
-		"chatgpt/complete", "chatgpt/logout", "chatgpt/cancel", "mcp/list", "mcp/check", "mcp/login",
+		HerModelKeyOfferMethod, HerModelKeyAddMethod, HerModelKeyUpdateMethod,
+		"chatgpt/complete", "chatgpt/logout", "chatgpt/disconnect_exact", "chatgpt/cancel", "mcp/list", "mcp/check", "mcp/login",
 		"mcp/login_complete", "mcp/login_cancel", "mcp/logout", "mcp/probe", "mcp/probe_cancel", "mcp/tools",
 		"skills/list", "skills/read", "skills/files", "skills/install", "skills/remove", "skills/set_enabled",
-		"web_search/status", "web_search/set_key", "web_search/test", "browser/allow", "browser/status",
+		"skills/prepare_install_archive", "skills/commit_install_archive",
+		"web_search/status", "web_search/set_key", "web_search/test", "web_search/key_offer", "web_search/update_key", "browser/allow", "browser/status",
 		// A conversation waiting for the owner's Chrome: the owner goes on without it.
 		"browser/cancel_wait",
 		"browser/use_extension", "models/refresh", "models/show",
@@ -49,7 +59,7 @@ func init() {
 		// One-click installation of Her's own Chrome for Testing into ~/.her/browser/chromium.
 		"browser/install",
 		// On-demand remote interactive Live View for headless built-in browser tabs.
-		"browser/live_start", "browser/live_stop", "browser/live_input",
+		"browser/live_start", HerLiveBrowserApprovedMethod, "browser/live_stop", "browser/live_input",
 		// The console's Storage page: where her data is, and how much of it.
 		"storage/usage",
 	} {
@@ -61,7 +71,18 @@ func init() {
 // answers that are allowed. nil (her listed none) stays nil: unknown.
 func openTo(methods []string) []string {
 	var open []string
+	modelKeyOffer := slices.Contains(methods, HerModelKeyOfferMethod)
 	for _, m := range methods {
+		switch m {
+		case HerModelKeyOfferMethod:
+			if !slices.Contains(methods, HerModelKeyAddMethod) && !slices.Contains(methods, HerModelKeyUpdateMethod) {
+				continue
+			}
+		case HerModelKeyAddMethod, HerModelKeyUpdateMethod:
+			if !modelKeyOffer {
+				continue
+			}
+		}
 		if allowed[m] {
 			open = append(open, m)
 		}
@@ -98,6 +119,27 @@ type node map[string]node
 // the params to send: for a request whose params are looked into, what was
 // looked at (decoded once and encoded again, so her reads what was checked).
 func check(method string, params []byte) (json.RawMessage, error) {
+	if method == MemoryClearPrepareMethod || method == MemoryClearCommitMethod {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a reviewed memory change needs a live Her conversation"))
+	}
+	if method == RoutineRemovePrepareMethod || method == RoutineRemoveCommitMethod {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a reviewed task removal needs a live Her conversation"))
+	}
+	if method == MainClearPrepareMethod || method == MainClearCommitMethod {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a reviewed conversation clear needs a live Her main conversation"))
+	}
+	if method == HerPermissionModeReadMethod || method == HerPermissionModeAskMethod {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a reviewed permission mode needs a live Her conversation"))
+	}
+	if method == HerAgentStopMethod {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("stopping a sub-agent needs a live Her conversation"))
+	}
+	if method == HerManualCardReviewMethod || method == HerManualCardDeclineMethod {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a reviewed sign-in decline needs a live Her conversation"))
+	}
+	if isReviewedHerModelKeyMethod(method) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a reviewed model key requires a dedicated Her call"))
+	}
 	if !allowed[method] {
 		return nil, connect.NewError(connect.CodeUnimplemented, fmt.Errorf("her's %q is not open to the owner's devices", method))
 	}
@@ -106,6 +148,13 @@ func check(method string, params []byte) (json.RawMessage, error) {
 	}
 	if !json.Valid(params) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("the params of %s are not JSON", method))
+	}
+	if method == "browser/install" {
+		var empty map[string]json.RawMessage
+		if json.Unmarshal(params, &empty) != nil || empty == nil || len(empty) != 0 {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("browser installation takes no settings"))
+		}
+		return json.RawMessage("{}"), nil
 	}
 	switch method {
 	case "session/op", "config/write", "mcp/probe", "mcp/login", "cards/answer":

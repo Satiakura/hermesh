@@ -13,6 +13,7 @@ Protocol version 2. Generated from `her protocol schema` by `tools/gen-protocol-
 | `auth/set` | `AuthSetParams` | `AuthSetResult` | Parameters of `auth/set`. |
 | `chatgpt/cancel` | `ChatGptCancelParams` | `ChatGptStatus` |  |
 | `chatgpt/complete` | `ChatGptCompleteParams` | `ChatGptStatus` | `chatgpt/complete`: finishes a sign-in started with a `redirect_uri`, with what its redirect carried. It answers once the sign-in has ended. |
+| `chatgpt/disconnect_exact` | `ChatGptDisconnectParams` | `ChatGptDisconnectResult` |  |
 | `chatgpt/login` | `ChatGptLoginParams` | `ChatGptStatus` | `chatgpt/login`: starts signing in. Without `redirect_uri`, her catches the browser's redirect on its own machine; with it, the browser goes back to the client's device, and `chatgpt/complete` brings what the redirect carried. |
 | `chatgpt/logout` | — | `ChatGptStatus` |  |
 | `chatgpt/status` | — | `ChatGptStatus` |  |
@@ -64,6 +65,7 @@ Protocol version 2. Generated from `her protocol schema` by `tools/gen-protocol-
 | `models/title` | `ModelsTitleParams` | `ModelsTitleResult` | `models/title`: stateless, tool-free completion on the smallest available chat model. |
 | `resource/read` | `ResourceReadParams` | `ResourceReadResult` |  |
 | `server/shutdown` | — | `Empty` | The result of methods that return nothing: `{}`. |
+| `session/agent_stop_exact` | `SessionAgentStopParams` | `SessionAgentStopResult` |  |
 | `session/archive` | `SessionIdParams` | `Empty` | Parameters of `session/detach`, `session/close` and `session/delete`. |
 | `session/attach` | `SessionAttachParams` | `SnapshotResult` |  |
 | `session/close` | `SessionIdParams` | `Empty` | Parameters of `session/detach`, `session/close` and `session/delete`. |
@@ -74,29 +76,40 @@ Protocol version 2. Generated from `her protocol schema` by `tools/gen-protocol-
 | `session/list` | `SessionListParams` | `SessionListResult` |  |
 | `session/new` | `SessionNewParams` | `SessionNewResult` |  |
 | `session/op` | `SessionOpParams` | `Empty` |  |
+| `session/permission_mode` | `SessionPermissionModeParams` | `SessionPermissionModeResult` | Read the current setting of an attached Her conversation. |
+| `session/permission_mode_ask` | `SessionPermissionModeAskParams` | `SessionPermissionModeAskResult` | Require approval before acting, only if the attached conversation still has the reviewed mode. |
 | `session/rename` | `SessionRenameParams` | `Empty` | Parameters of `session/rename`. |
 | `session/resume` | `SessionResumeParams` | `SnapshotResult` |  |
 | `session/unarchive` | `SessionIdParams` | `Empty` | Parameters of `session/detach`, `session/close` and `session/delete`. |
 | `sessions/subscribe` | `SessionListParams` | `SessionListResult` |  |
 | `sessions/unsubscribe` | — | `Empty` | The result of methods that return nothing: `{}`. |
+| `skills/commit_install_archive` | `SkillsCommitInstallArchiveParams` | `SkillsCommitInstallArchiveResult` |  |
 | `skills/files` | `SkillsFilesParams` | `SkillsFilesResult` |  |
 | `skills/install` | `SkillsInstallParams` | `SkillsInstallResult` |  |
 | `skills/list` | `SkillsListParams` | `SkillsListResult` | Parameters of `skills/list`: `session_id` or `cwd`, or neither for what a session without a project would find. |
+| `skills/prepare_install_archive` | `SkillsPrepareInstallArchiveParams` | `SkillsPrepareInstallArchiveResult` |  |
 | `skills/read` | `SkillsReadParams` | `SkillsReadResult` |  |
 | `skills/remove` | `SkillsRemoveParams` | `Empty` |  |
 | `skills/set_enabled` | `SkillsSetEnabledParams` | `SkillsSetEnabledResult` |  |
 | `storage/usage` | — | `StorageUsage` | The result of `storage/usage`: her's data directory, the only copy of what it holds, and its size by kind. |
 | `tools/list` | `ToolsListParams` | `ToolsListResult` | Parameters of `tools/list`. |
+| `web_search/key_offer` | `WebSearchKeyOfferParams` | `WebSearchKeyOfferResult` |  |
 | `web_search/set_key` | `WebSearchSetKeyParams` | `WebSearchSetKeyResult` |  |
 | `web_search/status` | — | `WebSearchStatus` | The result of `web_search/status`. |
 | `web_search/test` | `WebSearchTestParams` | `WebSearchTestResult` |  |
+| `web_search/update_key` | `WebSearchUpdateKeyParams` | `WebSearchUpdateKeyResult` | Do not print these parameters or the credential in an error. |
 
 ## Experimental methods
 
 | Method | Parameters | Result | What it does |
 |---|---|---|---|
+| `auth/addKey` | `AuthAddKeyParams` | `AuthAddKeyResult` | Verify a key with the reviewed provider and save it only if none has been added. |
+| `auth/keyOffer` | `AuthKeyOfferParams` | `AuthKeyOfferResult` | Review a change to an API key for a supported provider at its built-in endpoint. |
+| `auth/updateKey` | `AuthUpdateKeyParams` | `AuthUpdateKeyResult` | Submit a reviewed change to a stored key. Only replacement includes a new key. |
 | `bots/avatar` | `BotIdParams` | `BotAvatarResult` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
 | `bots/clear` | `BotIdParams` | `Empty` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
+| `bots/clear_commit` | `BotClearCommitParams` | `BotClearReceipt` |  |
+| `bots/clear_prepare` | `BotClearPrepareParams` | `BotClearReview` |  |
 | `bots/conversation_delete` | `BotConversationParams` | `Empty` | One of a bot's conversations besides its main one. |
 | `bots/conversation_new` | `BotConversationNewParams` | `BotConversationNewResult` | Parameters of `bots/conversation_new`: the bot, and the model and thinking this conversation runs with; none: those of the bot's main conversation. |
 | `bots/conversations` | `BotIdParams` | `BotConversationsResult` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
@@ -104,10 +117,14 @@ Protocol version 2. Generated from `her protocol schema` by `tools/gen-protocol-
 | `bots/delete` | `BotIdParams` | `Empty` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
 | `bots/memory` | `BotIdParams` | `BotMemoryResult` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
 | `bots/memory_clear` | `BotIdParams` | `Empty` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
+| `bots/memory_clear_commit` | `BotMemoryClearCommitParams` | `BotMemoryClearReceipt` |  |
+| `bots/memory_clear_prepare` | `BotIdParams` | `BotMemoryClearReview` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
 | `bots/open` | `BotOpenParams` | `SessionNewResult` | Parameters of `bots/open`, which answers as `session/new` does (or with an incremental event list when `session_id`, `resume_epoch`, and `after_seq` match the loaded session hub). |
 | `bots/read` | `BotIdParams` | `Empty` | Parameters of `bots/avatar`, `bots/read`, `bots/unread`, `bots/clear`, `bots/delete`, `bots/memory` and `bots/memory_clear`. |
 | `bots/routine` | `BotRoutineParams` | `BotRoutineResult` | Parameters of `bots/routine`, `bots/routine_run_now`, `bots/routine_stop` and `bots/routine_delete`. |
 | `bots/routine_delete` | `BotRoutineParams` | `Empty` | Parameters of `bots/routine`, `bots/routine_run_now`, `bots/routine_stop` and `bots/routine_delete`. |
+| `bots/routine_delete_commit` | `BotRoutineDeleteCommitParams` | `BotRoutineDeleteReceipt` |  |
+| `bots/routine_delete_prepare` | `BotRoutineParams` | `BotRoutineDeleteReview` | Parameters of `bots/routine`, `bots/routine_run_now`, `bots/routine_stop` and `bots/routine_delete`. |
 | `bots/routine_run` | `BotRoutineRunParams` | `BotRoutineRunResult` |  |
 | `bots/routine_run_now` | `BotRoutineParams` | `Empty` | Parameters of `bots/routine`, `bots/routine_run_now`, `bots/routine_stop` and `bots/routine_delete`. |
 | `bots/routine_runs` | `BotRoutineRunsParams` | `BotRoutineRunsResult` |  |
@@ -124,6 +141,7 @@ Protocol version 2. Generated from `her protocol schema` by `tools/gen-protocol-
 | `browser/install` | — | `Empty` | The result of methods that return nothing: `{}`. |
 | `browser/live_input` | `BrowserLiveInputParams` | `Empty` | Parameters of `browser/live_input`. |
 | `browser/live_start` | `BrowserLiveStartParams` | `BrowserLiveStartResult` | Parameters of `browser/live_start`. |
+| `browser/live_start_approved` | `BrowserLiveStartApprovedParams` | `BrowserLiveStartApprovedResult` | Starts a Live View for the exact managed browser handoff on this attachment. |
 | `browser/live_stop` | `BrowserLiveStopParams` | `Empty` | Parameters of `browser/live_stop`. |
 | `browser/open_setup` | `BrowserOpenSetupParams` | `Empty` | Parameters of `browser/open_setup`. |
 | `browser/reveal` | `BrowserRevealParams` | `Empty` | Parameters of `browser/reveal`. |
@@ -131,6 +149,8 @@ Protocol version 2. Generated from `her protocol schema` by `tools/gen-protocol-
 | `browser/status` | — | `BrowserStatus` | The result of `browser/status`, and the parameters of `browser/changed`. |
 | `browser/use_extension` | `BrowserUseExtensionParams` | `Empty` | Parameters of `browser/use_extension`. |
 | `cards/answer` | `CardsAnswerParams` | `CardsAnswerResult` | Parameters of `cards/answer`, which only the owner's devices may call. |
+| `cards/mobile_manual_decline` | `CardsMobileManualDeclineParams` | `CardsMobileManualDeclined` | Declines the exact reviewed web fill card; other answers are not accepted. |
+| `cards/mobile_manual_review` | `CardsMobileManualReviewParams` | `CardsMobileManualReview` | Reviews one open web fill card on the caller's already attached Her conversation. |
 | `connections/connect` | `ConnectionConnectParams` | `ConnectionsSnapshot` |  |
 | `connections/disconnect` | `ConnectionIdParams` | `ConnectionsSnapshot` |  |
 | `connections/discover` | — | `ConnectionsDiscoveryResult` |  |

@@ -405,6 +405,10 @@ func (o *Owner) WaitJoin(ctx context.Context, code string) (*localv1.WaitJoinRes
 	if !hasKey(trust.Root(), j.rootPub) {
 		return nil, errors.New("the approval does not list this device")
 	}
+	admitted := deviceAdmission(trust.RootChain(), j.rootPub)
+	if admitted == nil {
+		return nil, errors.New("the approval does not show when this device joined")
+	}
 	if j.deviceCert == nil {
 		// Joined without an owner: its device cert names the owner now known.
 		signed, err := o.hub.signBatch(ctx, mustParse(j.rootPub), []proto.Message{deviceCert(j.ownerID, j.device, j.label)})
@@ -428,11 +432,10 @@ func (o *Owner) WaitJoin(ctx context.Context, code string) (*localv1.WaitJoinRes
 	snap := *j
 	o.mu.Unlock()
 	o.persistJoin(snap)
-	last := chain.Certs[len(chain.Certs)-1]
 	res := &localv1.WaitJoinResponse{Done: true, MatchRequired: !j.pinned}
 	for _, rk := range trust.Root().RootKeys {
 		pub, _ := identity.ParsePublicKey(rk.PublicKey)
-		if identity.KeyID(pub) == last.SignerKeyId {
+		if identity.KeyID(pub) == admitted.SignerKeyId {
 			res.ApprovedBy = rk.Label
 		}
 		res.Devices = append(res.Devices, &localv1.Device{KeyId: identity.KeyID(pub), Label: rk.Label, Platform: rk.Platform, ThisDevice: bytes.Equal(rk.PublicKey, j.rootPub)})
@@ -459,11 +462,18 @@ func (o *Owner) ConfirmJoin(ctx context.Context, code string, accept bool, match
 	if j.chain == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("not approved yet"))
 	}
-	admitted := j.chain.Certs[len(j.chain.Certs)-1] // the cert that admits it
-	if j.machineOnly {
-		admitted = j.machineCert
+	var admitted *identityv1.Signed
+	if (j.match || !j.machineOnly) && !j.pinned {
+		if j.machineOnly {
+			admitted = j.machineCert
+		} else {
+			admitted = deviceAdmission(j.chain, j.rootPub)
+		}
+		if admitted == nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the approval does not list this device"))
+		}
 	}
-	if (j.match || !j.machineOnly) && !j.pinned && match != identity.JoinMatchCode(admitted.GetBody()) {
+	if admitted != nil && match != identity.JoinMatchCode(admitted.GetBody()) {
 		o.mu.Lock()
 		j.wrong++
 		cleared := j.wrong >= 3
@@ -517,6 +527,24 @@ func (o *Owner) ConfirmJoin(ctx context.Context, code string, accept bool, match
 
 func hasKey(rc *identityv1.RootCert, spki []byte) bool {
 	return slices.ContainsFunc(rc.GetRootKeys(), func(rk *identityv1.RootKey) bool { return bytes.Equal(rk.PublicKey, spki) })
+}
+
+// deviceAdmission finds the start of the device's current membership in an
+// already verified chain. Later certs can admit other devices or rename keys.
+func deviceAdmission(chain *identityv1.RootChain, spki []byte) *identityv1.Signed {
+	var admission *identityv1.Signed
+	certs := chain.GetCerts()
+	for i := len(certs) - 1; i >= 0; i-- {
+		var root identityv1.RootCert
+		if err := identity.Unverified(certs[i], &root); err != nil {
+			return nil
+		}
+		if !hasKey(&root, spki) {
+			break
+		}
+		admission = certs[i]
+	}
+	return admission
 }
 
 // adoptChain keeps a longer root chain the relay handed over.
@@ -664,11 +692,7 @@ func (o *Owner) ApproveDevicePairing(ctx context.Context, code string) (string, 
 		return "", "", err
 	}
 	cur := o.trust.Root()
-	var last *identityv1.Signed
-	if hasKey(cur, pr.SubjectPublicKey) {
-		chain := o.trust.RootChain().Certs // approved before; answer again
-		last = chain[len(chain)-1]
-	} else {
+	if !hasKey(cur, pr.SubjectPublicKey) {
 		keys := append(slices.Clone(cur.RootKeys), &identityv1.RootKey{PublicKey: pr.SubjectPublicKey, Label: pr.Label, Platform: pr.Platform})
 		o.mu.Lock()
 		typed := o.byCode[identity.NormalizePairingCode(code)]
@@ -682,17 +706,23 @@ func (o *Owner) ApproveDevicePairing(ctx context.Context, code string) (string, 
 		if scanned(pr) {
 			ctx = withInvited(ctx)
 		}
-		signed, err := o.extendChain(ctx, ctl, keys)
-		if err != nil {
+		if _, err := o.extendChain(ctx, ctl, keys); err != nil {
 			return "", "", err
 		}
-		last = signed[0]
 	}
+	chain := o.trust.RootChain()
+	admitted := deviceAdmission(chain, pr.SubjectPublicKey)
+	if admitted == nil {
+		return "", "", connect.NewError(connect.CodeFailedPrecondition, errors.New("the approval does not list this device"))
+	}
+	// The relay still expects the latest cert; the digits identify the
+	// particular cert that admitted this device.
+	last := chain.Certs[len(chain.Certs)-1]
 	if _, err := ctl.CompletePairing(ctx, &relayv1.CompletePairingRequest{Code: identity.NormalizePairingCode(code), Credential: last}); err != nil {
 		return "", "", err
 	}
 	o.invites.spend(pr.SubjectPublicKey, pr.InviteProof)
-	return identity.KeyID(pub), identity.JoinMatchCode(last.GetBody()), nil
+	return identity.KeyID(pub), identity.JoinMatchCode(admitted.GetBody()), nil
 }
 
 // RemoveDevice removes another trusted device in one Touch ID: the next

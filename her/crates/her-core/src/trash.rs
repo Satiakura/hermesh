@@ -68,6 +68,59 @@ impl Trash {
         }
         Ok(target)
     }
+
+    /// Trashes an already quarantined POSIX directory without replacing any
+    /// existing item. A failed move leaves the quarantined tree where it was.
+    #[cfg(unix)]
+    pub(crate) fn put_reviewed(&self, backup: &Path, original: &Path) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        std::fs::create_dir_all(&self.files)?;
+        if let Some(info) = &self.info {
+            std::fs::create_dir_all(info)?;
+        }
+        let original_name = original.file_name().and_then(|s| s.to_str()).ok_or_else(|| io::Error::other("no original name"))?;
+        let mut encoded = String::new();
+        for &byte in original.as_os_str().as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+                encoded.push(byte as char);
+            } else {
+                use std::fmt::Write as _;
+                write!(encoded, "%{byte:02X}").expect("writing to String");
+            }
+        }
+        let date = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+        for index in 1..=10_000 {
+            let name = if index == 1 { original_name.to_owned() } else { format!("{original_name} {index}") };
+            let target = self.files.join(&name);
+            let info = self.info.as_ref().map(|info| info.join(format!("{name}.trashinfo")));
+            if let Some(path) = &info {
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                    Ok(mut file) => {
+                        if let Err(err) = writeln!(file, "[Trash Info]\nPath={encoded}\nDeletionDate={date}") {
+                            let _ = std::fs::remove_file(path);
+                            return Err(err);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            match her_tools::files::rename_noreplace(backup, &target) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(path) = &info {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Err(io::Error::other("no free name in the Trash"))
+    }
 }
 
 /// Sends `path` to the Recycle Bin, as Explorer's Delete does, asking and showing nothing.
@@ -114,6 +167,26 @@ mod tests {
         }
         assert!(dir.path().join("trash/files/lint/SKILL.md").exists());
         assert!(dir.path().join("trash/files/lint 2/SKILL.md").exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reviewed_trash_stores_the_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("user skills/lint");
+        let backup = dir.path().join(".skill-recovery-fixture/lint");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("SKILL.md"), "reviewed previous version").unwrap();
+        let mut trash = Trash::at(&dir.path().join("trash"));
+        trash.info = Some(dir.path().join("trash/info"));
+        std::fs::create_dir_all(trash.files.join("lint")).unwrap();
+
+        trash.put_reviewed(&backup, &original).unwrap();
+        assert!(!backup.exists());
+        assert!(trash.files.join("lint").is_dir());
+        assert_eq!(std::fs::read_to_string(trash.files.join("lint 2/SKILL.md")).unwrap(), "reviewed previous version");
+        let info = std::fs::read_to_string(trash.info.unwrap().join("lint 2.trashinfo")).unwrap();
+        assert!(info.lines().any(|line| line.ends_with("/user%20skills/lint") && line.starts_with("Path=")));
     }
 }
 

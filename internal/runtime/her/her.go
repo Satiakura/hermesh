@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	identityv1 "github.com/hermeshai/hermesh/gen/go/hermesh/identity/v1"
 	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
@@ -45,6 +47,12 @@ type Conversation interface {
 	Close() error
 }
 
+// attachmentConversation stages files inside the assistant that owns this
+// native conversation. Implementations must not use the current default bot.
+type attachmentConversation interface {
+	StageAttachment(context.Context, string, []byte) (string, error)
+}
+
 type Driver struct {
 	Bridge Bridge
 }
@@ -55,8 +63,10 @@ func (d *Driver) Kind() string { return "her" }
 
 func (d *Driver) Capabilities(_ string) *sessionv1.ProviderCapabilities {
 	return &sessionv1.ProviderCapabilities{
-		MidTurnSteer: true,
-		NativeResume: true,
+		MidTurnSteer:   true,
+		NativeResume:   true,
+		SupportsImages: true,
+		SupportsFiles:  true,
 		SupportedRuntimeModes: []identityv1.RuntimeMode{
 			identityv1.RuntimeMode_RUNTIME_MODE_AUTO,
 			identityv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS,
@@ -205,24 +215,67 @@ func asOwner(prompt string) string {
 	return strings.Join(said, "\n")
 }
 
-func buildHerInput(text string, attachments []runtime.TurnAttachment) []map[string]string {
+func buildHerInput(ctx context.Context, conv Conversation, text string, attachments []runtime.TurnAttachment) ([]map[string]string, error) {
 	input := []map[string]string{}
 	if strings.TrimSpace(text) != "" {
 		input = append(input, map[string]string{"type": "text", "text": text})
 	}
+	stager, _ := conv.(attachmentConversation)
 	for _, a := range attachments {
-		if strings.HasPrefix(a.MimeType, "image/") && len(a.Data) > 0 {
-			input = append(input, map[string]string{"type": "image", "mime_type": a.MimeType, "data": base64.StdEncoding.EncodeToString(a.Data)})
+		if len(a.Data) == 0 {
+			return nil, errors.New("a Her attachment is unavailable")
+		}
+		if !strings.HasPrefix(a.MimeType, "image/") && (stager == nil || !safeAttachmentName(a.Name)) {
+			return nil, errors.New("a file cannot be staged for this Her conversation")
 		}
 	}
-	return input
+	var paths []string
+	for _, a := range attachments {
+		if strings.HasPrefix(a.MimeType, "image/") {
+			input = append(input, map[string]string{"type": "image", "mime_type": a.MimeType, "data": base64.StdEncoding.EncodeToString(a.Data)})
+			continue
+		}
+		path, err := stager.StageAttachment(ctx, a.Name, a.Data)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	if len(paths) != 0 {
+		input = append(input, map[string]string{"type": "text", "text": attachedBlock(paths)})
+	}
+	return input, nil
+}
+
+// attachedBlock names files already staged for Her. It matches the ordinary
+// Her composer, including the preference for structured workbook tools.
+func attachedBlock(paths []string) string {
+	prefix := "Attached files:\n"
+	for _, path := range paths {
+		if lower := strings.ToLower(path); strings.HasSuffix(lower, ".xlsx") || strings.HasSuffix(lower, ".xlsm") {
+			prefix = "Attached files. For XLSX and XLSM workbooks, use the deferred doc tools (doc_open, then doc_read) instead of unpacking them or parsing them with shell/Python:\n"
+			break
+		}
+	}
+	return prefix + strings.Join(paths, "\n")
+}
+
+func safeAttachmentName(name string) bool {
+	return name != "" && len(name) <= 180 && utf8.ValidString(name) && name == strings.TrimSpace(name) &&
+		name != "." && name != ".." && !strings.HasSuffix(name, ".") && !strings.ContainsAny(name, `<>:"/\|?*`) &&
+		strings.IndexFunc(name, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+		}) < 0
 }
 
 func (s *session) StartTurn(ctx context.Context, in runtime.TurnInput) error {
 	if !s.Alive() {
 		return runtime.ErrSessionClosed
 	}
-	input := buildHerInput(asOwner(in.HandoffPrefix+in.Prompt), in.Attachments)
+	input, err := buildHerInput(ctx, s.conv, asOwner(in.HandoffPrefix+in.Prompt), in.Attachments)
+	if err != nil {
+		return err
+	}
 	// The run's id names the message, so that sending it again never doubles it.
 	s.mu.Lock()
 	s.turnPending = true
@@ -258,7 +311,10 @@ func (s *session) Steer(ctx context.Context, text string, attachments []runtime.
 	if !active {
 		return errors.New("no active turn to steer")
 	}
-	input := buildHerInput(text, attachments)
+	input, err := buildHerInput(ctx, s.conv, text, attachments)
+	if err != nil {
+		return err
+	}
 	if len(input) == 0 {
 		return nil
 	}

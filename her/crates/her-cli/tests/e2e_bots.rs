@@ -566,6 +566,124 @@ async fn a_new_bot_starts_on_the_model_it_was_made_with() {
     assert_eq!(opened["snapshot"]["session"]["model"], "mock/mock-1", "without a choice, the configured model");
 }
 
+#[tokio::test]
+async fn exact_sub_agent_stop_requires_the_attached_bot_and_live_task() {
+    let env = TestEnv::new("manual", "").await;
+    let (_child, client, incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    let mut wire = route(incoming);
+    let schema = SchemaCheck::new(&["SessionAgentStopResult"]);
+    let listed = client.request("bots/subscribe", Value::Null).await.unwrap();
+    let bot = listed["bots"][0]["id"].as_str().unwrap();
+    let session = open(&client, bot).await;
+    let non_bot = client.request("session/new", json!({})).await.unwrap();
+    let non_bot = non_bot["snapshot"]["session"]["session_id"].as_str().unwrap();
+
+    say(&client, &session, "[[mock:relay_run:touch made.txt]] delegated work").await;
+    let events = until_event(&mut wire, |e| e["type"] == "agent_event" && e["event"]["type"] == "approval_requested").await;
+    let agent = events.last().unwrap()["agent_id"].as_str().unwrap();
+    let task = events.iter().find_map(|e| {
+        (e["type"] == "agent_event" && e["agent_id"] == agent && e["event"]["type"] == "task_started")
+            .then(|| e["event"]["task_id"].as_str()).flatten()
+    }).unwrap();
+    let stop = async |session: &str, agent: &str, task: &str| {
+        client.request("session/agent_stop_exact", json!({"session_id": session, "agent_id": agent, "task_id": task})).await
+    };
+    assert_eq!(stop(non_bot, agent, task).await.unwrap_err().data.unwrap()["kind"], "not_attached");
+    assert_eq!(stop(&session, &session, task).await.unwrap_err().code, -32602);
+    assert_eq!(stop(&session, agent, "t99").await.unwrap_err().code, -32602);
+    let (a, b) = tokio::join!(stop(&session, agent, task), stop(&session, agent, task));
+    let (accepted, stale) = if a.is_ok() { (a, b) } else { (b, a) };
+    let receipt = accepted.unwrap();
+    schema.check("SessionAgentStopResult", &receipt);
+    assert_eq!(receipt, json!({"session_id": session, "agent_id": agent, "task_id": task, "stop_requested": true}));
+    assert_eq!(stale.unwrap_err().code, -32602);
+    until_event(&mut wire, |e| e["type"] == "agent_status" && e["agent_id"] == agent && e["status"] == "interrupted").await;
+    assert!(!env.home.path().join("bots").join(bot).join("files").join("made.txt").exists());
+}
+
+#[tokio::test]
+async fn permission_mode_ask_checks_the_attached_conversation_and_current_mode() {
+    let env = TestEnv::new("manual", "").await;
+    let (child, client, incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    let mut wire = route(incoming);
+    let created = client.request("bots/create", json!({
+        "name": "Review",
+        "avatar": {"kind": "mono", "hue": "teal"},
+    })).await.unwrap();
+    let bot = created["bot"]["id"].as_str().unwrap();
+    let main = open(&client, bot).await;
+    say(&client, &main, "[[mock:send:Ready.]]").await;
+    until_event(&mut wire, ended).await;
+    let side = client.request("bots/conversation_new", json!({"bot_id": bot})).await.unwrap();
+    let side = side["session_id"].as_str().unwrap();
+    client.request("bots/open", json!({"bot_id": bot, "conversation": side})).await.unwrap();
+    let non_bot = client.request("session/new", json!({})).await.unwrap();
+    let non_bot = non_bot["snapshot"]["session"]["session_id"].as_str().unwrap();
+
+    let read = async |session: &str| {
+        client.request("session/permission_mode", json!({"session_id": session})).await
+    };
+    let ask = async |session: &str, expected: &str| {
+        client.request("session/permission_mode_ask", json!({
+            "session_id": session, "expected_mode": expected,
+        })).await
+    };
+    let legacy_set = async |session: &str, mode: &str| {
+        client.request("session/op", json!({
+            "session_id": session, "op": {"type": "set_permission_mode", "mode": mode},
+        })).await.unwrap();
+    };
+
+    assert_eq!(read(&main).await.unwrap(), json!({"session_id": main, "mode": "manual"}));
+    assert_eq!(read(non_bot).await.unwrap_err().data.unwrap()["kind"], "not_attached");
+    assert_eq!(ask(non_bot, "auto").await.unwrap_err().data.unwrap()["kind"], "not_attached");
+    assert_eq!(ask(&main, "manual").await.unwrap_err().code, -32602);
+    let forged = client.request("session/permission_mode_ask", json!({
+        "session_id": main, "expected_mode": "manual", "mode": "bypass-permissions",
+    })).await.unwrap_err();
+    assert_eq!(forged.code, -32602);
+    legacy_set(side, "accept-edits").await;
+    until_event(&mut wire, |e| e["type"] == "settings_changed").await;
+    legacy_set(&main, "auto").await;
+    until_event(&mut wire, |e| e["type"] == "settings_changed").await;
+    assert_eq!(read(&main).await.unwrap()["mode"], "auto");
+    assert_eq!(ask(&main, "bypass-permissions").await.unwrap_err().code, -32602);
+    assert_eq!(read(&main).await.unwrap()["mode"], "auto");
+
+    let (first, second) = tokio::join!(ask(&main, "auto"), ask(&main, "auto"));
+    let (committed, stale) = if first.is_ok() { (first, second) } else { (second, first) };
+    assert_eq!(committed.unwrap(), json!({
+        "session_id": main, "previous_mode": "auto", "mode": "manual",
+    }));
+    assert_eq!(stale.unwrap_err().code, -32602);
+    assert_eq!(read(&main).await.unwrap()["mode"], "manual");
+    assert_eq!(read(side).await.unwrap()["mode"], "accept-edits");
+    let changed = until_event(&mut wire, |e| e["type"] == "settings_changed").await;
+    assert_eq!(changed.last().unwrap()["permission_mode"], "manual");
+
+    // Older clients still set and receive other modes. The checked method cannot act when detached.
+    legacy_set(&main, "bypass-permissions").await;
+    until_event(&mut wire, |e| e["type"] == "settings_changed").await;
+    assert_eq!(read(&main).await.unwrap()["mode"], "bypass-permissions");
+    client.request("session/detach", json!({"session_id": main})).await.unwrap();
+    assert_eq!(read(&main).await.unwrap_err().data.unwrap()["kind"], "not_attached");
+    assert_eq!(ask(&main, "bypass-permissions").await.unwrap_err().data.unwrap()["kind"], "not_attached");
+    assert_eq!(open(&client, bot).await, main);
+    assert_eq!(read(&main).await.unwrap()["mode"], "bypass-permissions");
+    assert_eq!(ask(&main, "bypass-permissions").await.unwrap()["mode"], "manual");
+    assert_eq!(read(&main).await.unwrap()["mode"], "manual");
+
+    client.request("session/close", json!({"session_id": main})).await.unwrap();
+    drop((child, client, wire));
+    let (_child, client, _incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    assert_eq!(open(&client, bot).await, main);
+    let mode = client.request("session/permission_mode", json!({"session_id": main})).await.unwrap();
+    assert_eq!(mode["mode"], "manual");
+}
+
 /// The panel shows them as the bot's: clearing leaves them, whether its conversation is loaded or
 /// not, and a log that will not load does not stop it.
 #[tokio::test]
@@ -646,6 +764,121 @@ async fn clearing_leaves_the_model_and_the_permission_mode() {
     client.request("bots/clear", json!({"bot_id": bot})).await.unwrap();
     let (fourth, ..) = settings(&client, &bot).await;
     assert_ne!(fourth, third);
+}
+
+#[tokio::test]
+async fn guarded_main_clear_rechecks_idle_and_exact_transcript_and_archives_only_the_main() {
+    let env = TestEnv::new("bypass-permissions", "").await;
+    let (_child, client, incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    let mut wire = route(incoming);
+    let schema = SchemaCheck::new(&["BotClearReview", "BotClearReceipt"]);
+    let listed = client.request("bots/subscribe", Value::Null).await.unwrap();
+    let bot = listed["bots"][0]["id"].as_str().unwrap();
+    let main = open(&client, bot).await;
+    const NOTE: &str = "- Keep the approved release note.";
+    say(&client, &main, &format!("[[mock:remember:{NOTE}]] Remember our release note.")).await;
+    assert_eq!(sent(&until_event(&mut wire, ended).await), ["记下了。"]);
+    until_event(&mut wire, |e| e["type"] == "idle").await;
+    say(&client, &main, "[[mock:routine:Review notes again|in 12h|say:NOTHING_TO_REPORT]]").await;
+    until_event(&mut wire, ended).await;
+    until_event(&mut wire, |e| e["type"] == "idle").await;
+    client.request("session/op", json!({"session_id": main, "op": {"type": "set_permission_mode", "mode": "accept-edits"}})).await.unwrap();
+    until_event(&mut wire, |e| e["type"] == "settings_changed").await;
+
+    let side = client.request("bots/conversation_new", json!({"bot_id": bot})).await.unwrap();
+    let side = side["session_id"].as_str().unwrap();
+    client.request("bots/open", json!({"bot_id": bot, "conversation": side})).await.unwrap();
+    say(&client, side, "[[mock:send:Named discussion remains.]]").await;
+    assert_eq!(sent(&until_event(&mut wire, ended).await), ["Named discussion remains."]);
+    until_event(&mut wire, |e| e["type"] == "idle").await;
+    let main_before = client.request("bots/open", json!({"bot_id": bot})).await.unwrap();
+    let info = &main_before["snapshot"]["session"];
+    let log = PathBuf::from(info["session_file"].as_str().unwrap());
+    let (data, _) = her_core::HerHome::session_data_dir(&log, &main);
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("shared.txt"), "session attachment").unwrap();
+    let bot_dir = env.home.path().join("bots").join(bot);
+    let work = bot_dir.join("files").join("working.txt");
+    std::fs::write(&work, "bot workspace file").unwrap();
+    let sent_dir = bot_dir.join("sent");
+    std::fs::create_dir_all(&sent_dir).unwrap();
+    let delivered = sent_dir.join("sent.txt");
+    std::fs::write(&delivered, "bot-wide retained share").unwrap();
+
+    let wrong = client.request("bots/clear_prepare", json!({"bot_id": bot, "session_id": side})).await.unwrap_err();
+    assert_eq!(wrong.kind(), Some("session_not_found"), "a side conversation is never clearable here");
+    let target = json!({"bot_id": bot, "session_id": main});
+    let preview = async || {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match client.request("bots/clear_prepare", target.clone()).await {
+                    Err(e) if e.kind() == Some("session_busy") => tokio::time::sleep(std::time::Duration::from_millis(15)).await,
+                    result => break result.expect("exact idle main review"),
+                }
+            }
+        }).await.expect("idle conversation did not settle")
+    };
+    let first = preview().await;
+    schema.check("BotClearReview", &first);
+    assert_eq!(first["bot_id"], bot);
+    assert_eq!(first["session_id"], main);
+    assert!(first["message_count"].as_u64().unwrap() >= 2);
+    assert_eq!(first["digest"].as_str().unwrap().len(), 64);
+    let commit = |review: &Value| json!({"bot_id": bot, "session_id": main, "digest": review["digest"]});
+    let trash = env.home.path().join("trash").join("sessions");
+    assert!(!trash.exists() && log.exists());
+    say(&client, &main, "[[mock:send:New main text after review.]]").await;
+    assert_eq!(sent(&until_event(&mut wire, ended).await), ["New main text after review."]);
+    until_event(&mut wire, |e| e["type"] == "idle").await;
+    let newer = preview().await;
+    assert_ne!(newer["digest"], first["digest"]);
+    assert!(newer["message_count"].as_u64().unwrap() > first["message_count"].as_u64().unwrap());
+    let stale = client.request("bots/clear_commit", commit(&first)).await.unwrap_err();
+    assert_eq!(stale.code, -32602);
+    assert!(!trash.exists() && log.exists());
+
+    say(&client, &main, "[[mock:slow:600]] Work until explicitly stopped.").await;
+    until_event(&mut wire, |e| e["type"] == "task_started").await;
+    let busy = client.request("bots/clear_prepare", target.clone()).await.unwrap_err();
+    assert_eq!(busy.kind(), Some("session_busy"));
+    let busy = client.request("bots/clear_commit", commit(&newer)).await.unwrap_err();
+    assert_eq!(busy.kind(), Some("session_busy"));
+    let still = client.request("bots/open", json!({"bot_id": bot})).await.unwrap();
+    assert_eq!(still["session_id"], main);
+    assert!(still["snapshot"]["active_task"].is_object(), "clear stopped the ongoing turn");
+    client.request("session/op", json!({"session_id": main, "op": {"type":"interrupt"}})).await.unwrap();
+    until_event(&mut wire, ended).await;
+    until_event(&mut wire, |e| e["type"] == "idle").await;
+    let final_review = preview().await;
+    let receipt = client.request("bots/clear_commit", commit(&final_review)).await.unwrap();
+    schema.check("BotClearReceipt", &receipt);
+    assert_eq!(receipt, json!({"bot_id": bot, "session_id": main, "digest": final_review["digest"], "cleared": true}));
+    let absent = client.request("bots/clear_prepare", target.clone()).await.unwrap_err();
+    assert_eq!((absent.code, absent.kind()), (-32002, Some("session_not_found")));
+    let row = client.request("bots/subscribe", Value::Null).await.unwrap()["bots"][0].clone();
+    assert!(row.get("session_id").is_none(), "the absence check should not start a new main");
+    assert!(row["routines"].as_array().unwrap().iter().any(|r| r["name"] == "Review notes again"));
+    assert!(!log.exists() && !data.exists());
+    assert!(std::fs::read_to_string(trash.join(log.file_name().unwrap())).unwrap().contains("New main text after review."));
+    assert_eq!(std::fs::read_to_string(trash.join(log.file_stem().unwrap()).join("shared.txt")).unwrap(), "session attachment");
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "bot workspace file");
+    assert_eq!(std::fs::read_to_string(&delivered).unwrap(), "bot-wide retained share");
+    assert!(std::fs::read_to_string(bot_dir.join("memory").join("MEMORY.md")).unwrap().contains(NOTE));
+    let other = client.request("bots/open", json!({"bot_id": bot, "conversation": side})).await.unwrap();
+    assert_eq!(other["session_id"], side);
+    assert!(other["snapshot"]["transcript"].to_string().contains("Named discussion remains."));
+
+    let next = client.request("bots/open", json!({"bot_id": bot})).await.unwrap();
+    assert_ne!(next["session_id"], main);
+    assert!(next["snapshot"]["transcript"]["items"].as_array().unwrap().is_empty());
+    let current = &next["snapshot"]["session"];
+    for key in ["model", "thinking", "permission_mode"] {
+        assert_eq!(current[key], info[key], "the assistant kept its {key}");
+    }
+    let repeated = client.request("bots/clear_commit", commit(&final_review)).await.unwrap_err();
+    assert_eq!(repeated.kind(), Some("session_not_found"));
+    assert_eq!(open(&client, bot).await, next["session_id"].as_str().unwrap());
 }
 
 #[tokio::test]
@@ -815,6 +1048,102 @@ async fn bots_and_their_rows_survive_a_restart() {
     let transcript = opened["snapshot"]["transcript"].to_string();
     assert!(transcript.contains("记下了。"));
     assert!(!transcript.contains("<reminder>"), "what it is told is not shown: {transcript}");
+}
+
+#[tokio::test]
+async fn guarded_memory_clear_requires_current_idle_selected_bot() {
+    let env = TestEnv::new("manual", "").await;
+    let (_child, client, incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    let mut wire = route(incoming);
+    let schema = SchemaCheck::new(&["BotMemoryClearReview", "BotMemoryClearReceipt"]);
+    let listed = client.request("bots/subscribe", Value::Null).await.unwrap();
+    let bot = listed["bots"][0]["id"].as_str().unwrap().to_string();
+    let other = client.request("bots/create", json!({"name": "Other memory", "avatar": {"kind": "mono", "hue": "clay"}})).await.unwrap();
+    let other_bot = other["bot"]["id"].as_str().unwrap();
+    let main = open(&client, &bot).await;
+    const NOTE: &str = "- Keep the approved release note.";
+    say(&client, &main, &format!("[[mock:remember:{NOTE}]] Remember the release note.")).await;
+    assert_eq!(sent(&until_event(&mut wire, ended).await), ["记下了。"]);
+    let side = client.request("bots/conversation_new", json!({"bot_id": bot})).await.unwrap();
+    let side = side["session_id"].as_str().unwrap();
+    client.request("bots/open", json!({"bot_id": bot, "conversation": side})).await.unwrap();
+    let bot_dir = env.home.path().join("bots").join(&bot);
+    let root = bot_dir.join("memory");
+    let main_memory = root.join("MEMORY.md");
+    let main_text = std::fs::read_to_string(&main_memory).unwrap();
+    assert!(main_text.contains(NOTE));
+    let other_dir = env.home.path().join("bots").join(other_bot).join("memory");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_memory = other_dir.join("MEMORY.md");
+    std::fs::write(&other_memory, &main_text).unwrap();
+    let work = bot_dir.join("files").join("project.txt");
+    std::fs::write(&work, "working file").unwrap();
+    let sent_dir = bot_dir.join("sent");
+    std::fs::create_dir_all(&sent_dir).unwrap();
+    let sent_file = sent_dir.join("delivered.txt");
+    std::fs::write(&sent_file, "sent file").unwrap();
+    let page = root.join("details.md");
+    std::fs::write(&page, "First draft.").unwrap();
+    let trash = env.home.path().join("trash").join("memory");
+
+    let initial = client.request("bots/memory_clear_prepare", json!({"bot_id": bot})).await.unwrap();
+    schema.check("BotMemoryClearReview", &initial);
+    assert_eq!(initial["file_count"], 2);
+    assert_eq!(initial["total_bytes"], (main_text.len() + "First draft.".len()) as u64);
+    assert!(!trash.exists() && root.exists());
+    let cross = client.request("bots/memory_clear_commit", json!({"bot_id": other_bot, "digest": initial["digest"]})).await.unwrap_err();
+    assert_eq!(cross.kind(), Some("bot_invalid"));
+    assert!(other_memory.exists() && !trash.exists());
+    std::fs::write(&page, "Final draft.").unwrap();
+    let stale = client.request("bots/memory_clear_commit", json!({"bot_id": bot, "digest": initial["digest"]})).await.unwrap_err();
+    assert_eq!(stale.kind(), Some("bot_invalid"));
+    assert_eq!(std::fs::read_to_string(&page).unwrap(), "Final draft.");
+
+    let link = root.join("outside.md");
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&other_memory, &link).is_ok();
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_file(&other_memory, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let created = false;
+    if created {
+        let unsafe_review = client.request("bots/memory_clear_prepare", json!({"bot_id": bot})).await.unwrap_err();
+        assert_eq!(unsafe_review.kind(), Some("bot_invalid"));
+        assert_eq!(std::fs::read_to_string(&other_memory).unwrap(), main_text);
+        std::fs::remove_file(&link).unwrap();
+    }
+    let fresh = client.request("bots/memory_clear_prepare", json!({"bot_id": bot})).await.unwrap();
+    assert_ne!(initial["digest"], fresh["digest"]);
+    let commit = json!({"bot_id": bot, "digest": fresh["digest"]});
+
+    // The mock waits for approval; interrupt it without approving the tool.
+    say(&client, side, "[[mock:confirm:touch should-not-exist.txt]] Wait for my input.").await;
+    until_event(&mut wire, |e| e["type"] == "approval_requested").await;
+    let busy = client.request("bots/memory_clear_commit", commit.clone()).await.unwrap_err();
+    assert_eq!(busy.kind(), Some("session_busy"), "{busy:?}");
+    assert!(!trash.exists() && main_memory.exists());
+    client.request("session/op", json!({"session_id": side, "op": {"type": "interrupt"}})).await.unwrap();
+    until_event(&mut wire, ended).await;
+    until_event(&mut wire, |e| e["type"] == "idle").await;
+    let cleared = client.request("bots/memory_clear_commit", commit.clone()).await.unwrap();
+    schema.check("BotMemoryClearReceipt", &cleared);
+    assert_eq!(cleared, json!({"bot_id": bot, "digest": fresh["digest"], "file_count": 2, "cleared": true}));
+    assert!(!root.exists());
+    let archived = std::fs::read_dir(&trash).unwrap().collect::<std::io::Result<Vec<_>>>().unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(std::fs::read_to_string(archived[0].path().join("MEMORY.md")).unwrap(), main_text);
+    assert_eq!(std::fs::read_to_string(archived[0].path().join("details.md")).unwrap(), "Final draft.");
+    assert_eq!(std::fs::read_to_string(&other_memory).unwrap(), main_text);
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "working file");
+    assert_eq!(std::fs::read_to_string(&sent_file).unwrap(), "sent file");
+    assert!(client.request("bots/memory_clear_commit", commit).await.is_err());
+    assert_eq!(open(&client, &bot).await, main);
+    assert_eq!(client.request("bots/open", json!({"bot_id": bot, "conversation": side})).await.unwrap()["session_id"], side);
+    for session in [main.as_str(), side] {
+        say(&client, session, "[[mock:recall]] Do you remember the note?").await;
+        assert_eq!(sent(&until_event(&mut wire, ended).await), ["什么都不记得。"]);
+    }
 }
 
 /// A bot made before the characters were told apart by their eyes: its `bot.json` keeps the old name.

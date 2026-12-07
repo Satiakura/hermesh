@@ -258,7 +258,7 @@ func (m *Manager) SwitchBranch(ctx context.Context, dir, branch string) error {
 	if strings.TrimSpace(out) != "" {
 		return fmt.Errorf("%s has uncommitted changes; commit or stash them before switching to %s", dir, branch)
 	}
-	if _, err := runGit(ctx, dir, nil, "switch", branch); err != nil {
+	if _, err := runGit(ctx, dir, nil, "switch", "--no-guess", "--", branch); err != nil {
 		return fmt.Errorf("switch %s to %s: %w", dir, branch, err)
 	}
 	return nil

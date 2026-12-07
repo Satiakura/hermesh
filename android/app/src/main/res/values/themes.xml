@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="hermeshDark" format="boolean" />
+    <color name="hermesh_light_page">#F9F9F9</color>
+    <color name="hermesh_light_surface">#FFFFFF</color>
+    <color name="hermesh_light_accent">#3D5BFF</color>
+    <color name="hermesh_light_accent_ink">#2B45C6</color>
+    <color name="hermesh_dark_page">#000000</color>
+    <color name="hermesh_dark_surface">#1C1C1E</color>
+    <color name="hermesh_dark_accent">#4A66FF</color>
+    <color name="hermesh_dark_accent_ink">#AFBCFF</color>
+    <style name="Theme.Hermesh" parent="@style/HermeshLightTheme" />
+    <style name="HermeshLightTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="hermeshDark">false</item>
+        <item name="android:colorAccent">@color/hermesh_light_accent</item>
+        <item name="android:colorBackground">@color/hermesh_light_page</item>
+        <item name="android:colorBackgroundFloating">@color/hermesh_light_surface</item>
+        <item name="android:windowBackground">@color/hermesh_light_page</item>
+        <item name="android:alertDialogTheme">@style/HermeshLightDialogTheme</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="HermeshDarkTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="hermeshDark">true</item>
+        <item name="android:colorAccent">@color/hermesh_dark_accent</item>
+        <item name="android:colorBackground">@color/hermesh_dark_page</item>
+        <item name="android:colorBackgroundFloating">@color/hermesh_dark_surface</item>
+        <item name="android:windowBackground">@color/hermesh_dark_page</item>
+        <item name="android:alertDialogTheme">@style/HermeshDarkDialogTheme</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="HermeshLightDialogTheme" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="hermeshDark">false</item>
+        <item name="android:colorAccent">@color/hermesh_light_accent_ink</item>
+        <item name="android:colorControlActivated">@color/hermesh_light_accent</item>
+        <item name="android:colorBackgroundFloating">@color/hermesh_light_surface</item>
+    </style>
+    <style name="HermeshDarkDialogTheme" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="hermeshDark">true</item>
+        <item name="android:colorAccent">@color/hermesh_dark_accent_ink</item>
+        <item name="android:colorControlActivated">@color/hermesh_dark_accent</item>
+        <item name="android:colorBackgroundFloating">@color/hermesh_dark_surface</item>
+    </style>
+</resources>

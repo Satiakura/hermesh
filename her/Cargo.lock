@@ -2116,6 +2116,7 @@ dependencies = [
  "libc",
  "notify",
  "parking_lot",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

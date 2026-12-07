@@ -377,7 +377,11 @@ service OwnerControlService {
   // if asked to anyway.
   rpc SetWake(SetWakeRequest) returns (SetWakeResponse);
   rpc CheckWake(CheckWakeRequest) returns (CheckWakeResponse);
+  // Rings only the reviewed configuration and current grant, once.
+  rpc CheckWakeExact(CheckWakeExactRequest) returns (CheckWakeResponse);
   rpc ClearWake(ClearWakeRequest) returns (ClearWakeResponse);
+  // Removes only the reviewed configuration and grant revision.
+  rpc ClearWakeExact(ClearWakeExactRequest) returns (ClearWakeExactResponse);
   // What a wake link (an agent's `message wake`) is for.
   rpc OpenWakeLink(OpenWakeLinkRequest) returns (OpenWakeLinkResponse);
   // Where Computer Control looks for a path to a machine
@@ -409,6 +413,8 @@ message Wake {
   uint32 waiting = 8;
   // Its last rings, newest first.
   repeated WakeRing recent = 9;
+  // Opaque configuration identity, unchanged by rings; absent on old relays.
+  string revision = 10;
 }
 
 // WakeRing is one time a doorbell rang.
@@ -438,6 +444,7 @@ message ListWakesRequest {
 
 message ListWakesResponse {
   repeated Wake wakes = 1;
+  bool supports_check_exact = 2;
 }
 
 message SetWakeRequest {
@@ -471,12 +478,30 @@ message CheckWakeResponse {
   WakeCheck check = 2;
 }
 
+message CheckWakeExactRequest {
+  string client_id = 1;
+  string name = 2;
+  string expected_revision = 3;
+  string grant_id = 4;
+  uint64 grant_version = 5;
+}
+
 message ClearWakeRequest {
   string client_id = 1;
   string name = 2;
 }
 
 message ClearWakeResponse {}
+
+message ClearWakeExactRequest {
+  string client_id = 1;
+  string name = 2;
+  string expected_revision = 3;
+  string grant_id = 4;
+  uint64 grant_version = 5;
+}
+
+message ClearWakeExactResponse {}
 
 message OpenWakeLinkRequest {
   string code = 1;

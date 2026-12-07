@@ -14,6 +14,7 @@ use her_core::Workspace;
 use her_core::cards::Cards;
 use her_core::cards::SiteLoginBinding;
 use her_core::cards::SiteLoginFillBinding;
+use her_core::cards::site_login_manual_note;
 use her_core::connect::ConnectorHost;
 use her_core::connect::ConnectorInfo;
 use her_core::mcp::views;
@@ -26,6 +27,7 @@ use her_protocol::card::CardOp;
 use her_protocol::card::CardState;
 use her_protocol::card::CardsAnswerParams;
 use her_protocol::card::CardsAnswerResult;
+use her_protocol::card::CardsMobileManualReview;
 use her_protocol::card::SignIn;
 use her_protocol::card::SiteLoginMode;
 use her_protocol::customize::ConfigEdit;
@@ -44,6 +46,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use crate::conn::ConnHandle;
 use crate::errors;
 use crate::hub::HubCmd;
 use crate::server::Inner;
@@ -227,6 +230,24 @@ impl Server {
         &self.0.connectors
     }
 
+    pub(crate) async fn mobile_manual_card(
+        &self, session: &str, card: String, conn: ConnHandle, digest: Option<String>,
+    ) -> Result<CardsMobileManualReview, RpcError> {
+        if session.is_empty() || session.len() > 256 || session.chars().any(|c| c.is_control() || c.is_whitespace())
+            || card.len() != 12 || !card.starts_with("c_")
+            || !card[2..].bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || digest.as_ref().is_some_and(|d| {
+                d.len() != 64 || !d.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            })
+        {
+            return Err(RpcError::invalid_params("an exact secure card review is required"));
+        }
+        let hub = self.hub(session).ok_or_else(|| errors::not_attached(session))?;
+        let (reply, result) = oneshot::channel();
+        hub.send(HubCmd::MobileManualCard { conn, card, digest, reply }).await?;
+        result.await.map_err(|_| errors::session_closed(session))?
+    }
+
     /// The cards of a conversation, which is loaded if it is not.
     async fn cards_of(&self, session: &str, card: &str) -> Result<Arc<Cards>, RpcError> {
         self.load_session(session, ResumeOverrides::default(), None).await?;
@@ -322,16 +343,11 @@ impl Server {
                         "The owner chose to enter the credentials directly in the desktop app instead of using the card.{suffix}"
                     )
                 } else if card.kind == CardKind::SiteLogin {
-                    let suffix = match cards.binding(id) {
-                        Some(SiteLoginBinding::Fill(b)) => b
-                            .agent_name
-                            .map(|name| format!(" Notify sub-agent \"{name}\" with send_message to continue."))
-                            .unwrap_or_default(),
-                        _ => String::new(),
+                    let name = match cards.binding(id) {
+                        Some(SiteLoginBinding::Fill(b)) => b.agent_name,
+                        _ => None,
                     };
-                    format!(
-                        "The owner skipped the secure input card. If they want to complete it directly in the browser, call browser_wait with user.{suffix}"
-                    )
+                    site_login_manual_note(name.as_deref())
                 } else {
                     "The owner declined.".to_string()
                 };

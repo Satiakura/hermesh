@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package hermesh.session.v1;
+
+import "hermesh/options/v1/options.proto";
+import "hermesh/session/v1/session.proto";
+
+// Owner-device recovery for a specific historical message. Each mode has
+// distinct procedures so older machines cannot mistake one for another.
+service MessageRewindService {
+  rpc PreviewMessageRewind(MessageRewindTarget) returns (MessageRewindReview) {
+    option (hermesh.options.v1.access) = ACCESS_READ;
+  }
+  rpc ApplyMessageRewind(ApplyMessageRewindRequest) returns (ApplyMessageRewindResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  rpc PreviewWorkspaceMessageRewind(MessageRewindTarget) returns (MessageRewindReview) {
+    option (hermesh.options.v1.access) = ACCESS_READ;
+  }
+  rpc ApplyWorkspaceMessageRewind(ApplyMessageRewindRequest) returns (ApplyMessageRewindResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  rpc PreviewCombinedMessageRewind(MessageRewindTarget) returns (MessageRewindReview) {
+    option (hermesh.options.v1.access) = ACCESS_READ;
+  }
+  rpc ApplyCombinedMessageRewind(ApplyMessageRewindRequest) returns (ApplyMessageRewindResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  rpc PreviewMessageRewindStop(PreviewMessageRewindStopRequest) returns (MessageRewindStopReview) {
+    option (hermesh.options.v1.access) = ACCESS_READ;
+  }
+  rpc RequestMessageRewindStop(RequestMessageRewindStopRequest) returns (RequestMessageRewindStopResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+}
+
+message MessageRewindTarget {
+  string machine_id = 1;
+  string session_id = 2;
+  string item_id = 3;
+  string run_id = 4;
+  uint64 item_seq = 5;
+  // Empty or "conversation" for a conversation rewind; exactly "workspace"
+  // for a workspace rewind or "both" for a combined rewind.
+  string mode = 6;
+}
+
+message MessageRewindReview {
+  MessageRewindTarget target = 1;
+  uint32 before_run_ordinal = 2;
+  uint64 expected_last_event_seq = 3;
+  string expected_tail_run_id = 4;
+  uint32 expected_tail_ordinal = 5;
+  uint32 later_run_count = 6;
+  string draft_text = 7;
+  string mode = 8;
+  string checkpoint_id = 9;
+  string workspace_token = 10;
+  uint32 workspace_changed_files = 11;
+  uint32 workspace_turn_count = 12;
+  // Absent on machines limited to replacing existing files. When present,
+  // the categories sum to workspace_changed_files.
+  WorkspaceRewindFileChanges workspace_file_changes = 13;
+}
+
+message WorkspaceRewindFileChanges {
+  uint32 replaced_files = 1;
+  uint32 restored_files = 2;
+  uint32 removed_files = 3;
+  // Exact safe relative workspace paths, sorted; length equals removed_files.
+  // Confirmation must echo this list before any of these paths can be removed.
+  repeated string removed_paths = 4;
+}
+
+// Echo the reviewed boundary. No mode can interrupt running work. A stale
+// review fails rather than widening the rewind.
+message ApplyMessageRewindRequest {
+  MessageRewindTarget target = 1;
+  string command_id = 2;
+  uint32 before_run_ordinal = 3;
+  uint64 expected_last_event_seq = 4;
+  string expected_tail_run_id = 5;
+  uint32 expected_tail_ordinal = 6;
+  string expected_checkpoint_id = 7;
+  string expected_workspace_token = 8;
+  // Lowercase SHA-256 of the exact UTF-8 reviewed draft, for combined rewind only.
+  string expected_draft_sha256 = 9;
+  // Echo the reviewed categories when available. Older confirmations may
+  // only replace existing files; adding or removing files requires these counts.
+  WorkspaceRewindFileChanges expected_workspace_file_changes = 10;
+}
+
+message ApplyMessageRewindResponse {
+  MessageRewindReview review = 1;
+  Session session = 2;
+}
+
+// Review a stop for the precise active run already visible to the client.
+// Stop requests leave MessageRewindTarget.mode empty: they never rewind.
+message PreviewMessageRewindStopRequest {
+  MessageRewindTarget target = 1;
+  string active_run_id = 2;
+}
+
+message MessageRewindStopReview {
+  MessageRewindTarget target = 1;
+  string active_run_id = 2;
+  uint32 active_run_ordinal = 3;
+  uint64 expected_last_event_seq = 4;
+}
+
+message RequestMessageRewindStopRequest {
+  MessageRewindStopReview review = 1;
+  string command_id = 2;
+}
+
+message RequestMessageRewindStopResponse {
+  MessageRewindStopReview review = 1;
+  // The exact stop was requested. Wait for the session state independently,
+  // then use a fresh rewind review and confirmation if desired.
+  bool stop_requested = 2;
+}

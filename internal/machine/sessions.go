@@ -59,6 +59,10 @@ type Principal struct {
 	Kind     PrincipalKind
 	ClientID string
 	Grant    *identityv1.Grant
+	// Verified tunnel identity, used by RPCs that bind confirmations to a device.
+	ownerID        string
+	ownerDeviceKey string
+	ownerRootKey   string
 }
 
 func (p *Principal) ID() string {

@@ -1,6 +1,7 @@
 //! The 联网搜索 settings (docs/kernel/web-search-design.md §6.4). The order, the switches and the
 //! master switch are ordinary configuration (`config/write`); a key goes through `set_key`, which
-//! tries it first, and away with `credentials/delete`.
+//! tries it first, and away with `credentials/delete`. Guarded clients use `key_offer` and
+//! `update_key` to act on exactly the saved entry they reviewed.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -65,6 +66,9 @@ pub struct WebSearchSource {
     /// Where to get a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_url: Option<String>,
+    /// This built-in service accepts the dedicated guarded key operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_editable: Option<bool>,
     /// Its last search, when that failed; a search that works clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<WebSearchFailure>,
@@ -115,4 +119,54 @@ impl std::fmt::Debug for WebSearchSetKeyParams {
 pub struct WebSearchSetKeyResult {
     pub saved: bool,
     pub test: WebSearchTestResult,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchKeyAction {
+    Add,
+    Replace,
+    Remove,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchKeyOfferParams {
+    pub source: String,
+    pub action: WebSearchKeyAction,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct WebSearchKeyOfferResult {
+    pub source: String,
+    pub action: WebSearchKeyAction,
+    /// Opaque, short-lived, single-use proof of the saved key's state.
+    pub token: String,
+}
+
+/// Do not print these parameters or the credential in an error.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchUpdateKeyParams {
+    pub source: String,
+    pub action: WebSearchKeyAction,
+    pub token: String,
+    /// Required on add and replace; absent on remove.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_key")]
+    #[schemars(with = "String")]
+    pub key: Option<String>,
+}
+
+fn read_key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct WebSearchUpdateKeyResult {
+    pub source: String,
+    pub action: WebSearchKeyAction,
+    pub updated: bool,
+    /// The fixed provider probe's sanitized outcome, only for add and replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<WebSearchTestResult>,
 }

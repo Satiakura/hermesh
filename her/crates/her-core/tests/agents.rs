@@ -609,6 +609,61 @@ async fn stopping_a_sub_agent_ends_its_question_and_the_next_one_asks() {
 }
 
 #[tokio::test]
+async fn exact_sub_agent_stop_preserves_the_sibling_and_the_next_task() {
+    let mut h = Harness::start(PermissionMode::Manual, true).await;
+    h.script(ROOT, spawn("c1", "one", "Write a.txt.", false).then_tool_call("c2", "spawn_agent", json!({
+        "description": "two work", "task": "Write b.txt.", "name": "two", "wait": false
+    })));
+    h.script(ROOT, Script::text("started"));
+    h.script(ROOT, Script::text("reported"));
+    for (name, file) in [("one", "a.txt"), ("two", "b.txt")] {
+        h.script(name, Script::tool_call("write", "write", json!({ "path": file, "content": name })));
+        h.script(name, Script::text("written"));
+    }
+    h.prompt("write them").await;
+    let (first, events) = h.until_asked().await;
+    let task = events.iter().find_map(|e| match &e.msg {
+        EventMsg::AgentEvent { agent_id, event } if *agent_id == first.0 => match &event.msg {
+            EventMsg::TaskStarted { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        },
+        _ => None,
+    }).expect("the review has a native task identity");
+    let selected_name = agent_ids(&events).into_iter().find(|(id, _, _)| *id == first.0).unwrap().1;
+    assert!(!h.kernel.stop_exact_agent_task(h.kernel.session_id(), &task));
+    assert!(!h.kernel.stop_exact_agent_task(&selected_name, &task));
+    assert!(!h.kernel.stop_exact_agent_task("01800000-0000-7000-8000-000000000000", &task));
+    assert!(!h.kernel.stop_exact_agent_task(&first.0, "t99"));
+    assert!(h.kernel.stop_exact_agent_task(&first.0, &task));
+    assert!(!h.kernel.stop_exact_agent_task(&first.0, &task), "the same task cannot be stopped twice");
+    let (second, stopped) = h.until_asked().await;
+    assert_ne!(second.0, first.0);
+    assert!(stopped.iter().any(|e| matches!(&e.msg, EventMsg::AgentEvent {agent_id, event}
+        if *agent_id == first.0 && matches!(event.msg, EventMsg::ApprovalResolved {decision: ApprovalDecision::Abort, ..}))));
+    h.kernel.submit(answer(&second, ApprovalDecision::Approve)).await.unwrap();
+    h.until_idle().await;
+    assert_eq!(h.work.read_dir().unwrap().filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".txt")).count(), 1);
+
+    h.script(ROOT, Script::tool_call("again", "send_message", json!({
+        "to": selected_name, "message": "Now write second.txt.", "wait": true
+    })));
+    h.script(ROOT, Script::text("finished"));
+    // The first script's unused tail may have remained after the cancelled tool; clear just
+    // that lane and replace it with the next task's own deterministic response.
+    h.lanes.0.lock().remove(&selected_name);
+    h.script(&selected_name, Script::tool_call("next-write", "write", json!({ "path": "second.txt", "content": "next" })));
+    h.script(&selected_name, Script::text("next done"));
+    h.prompt("continue exact child").await;
+    let (again, _) = h.until_asked().await;
+    assert_eq!(again.0, first.0);
+    assert!(!h.kernel.stop_exact_agent_task(&first.0, &task), "old confirmation cannot stop the next task");
+    h.kernel.submit(answer(&again, ApprovalDecision::Approve)).await.unwrap();
+    h.until_idle().await;
+    assert_eq!(std::fs::read_to_string(h.work.join("second.txt")).unwrap(), "next");
+}
+
+#[tokio::test]
 async fn stopping_everything_ends_the_question_and_the_ones_in_line() {
     let mut h = Harness::start(PermissionMode::Manual, true).await;
     h.script(ROOT, spawn("c1", "one", "Write a.txt.", false).then_tool_call("c2", "spawn_agent", json!({ "description": "two work", "task": "Write b.txt.", "name": "two", "wait": false })));

@@ -11,8 +11,10 @@ import (
 )
 
 func TestOwnerStoreUpgradesAcrossAllHistoricalAndDevStates(t *testing.T) {
+	const historicalSquashedVersion = 7
+
 	for _, startVer := range []int{1, 3, 6} {
-		t.Run(fmt.Sprintf("v0.1.x user_version %d baselines and upgrades to V7", startVer), func(t *testing.T) {
+		t.Run(fmt.Sprintf("v0.1.x user_version %d baselines and upgrades to current", startVer), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "owner.db")
 			raw, err := sqlitedb.OpenRaw(path)
 			if err != nil {
@@ -39,8 +41,8 @@ func TestOwnerStoreUpgradesAcrossAllHistoricalAndDevStates(t *testing.T) {
 				t.Fatalf("expected kv row preserved, got %v (%v)", v, err)
 			}
 			hist, err := sqlitedb.History(st.db)
-			if err != nil || len(hist) != 7 {
-				t.Fatalf("expected 7 schema_history rows, got %+v (%v)", hist, err)
+			if err != nil || len(hist) != len(migrations) {
+				t.Fatalf("expected %d schema_history rows, got %+v (%v)", len(migrations), hist, err)
 			}
 		})
 	}
@@ -119,13 +121,13 @@ PRAGMA user_version = 7;
 		}
 	})
 
-	t.Run("pre-release dev user_version 9 collapses to squashed V7", func(t *testing.T) {
+	t.Run("pre-release dev user_version 9 baselines at squashed V7 and upgrades", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "owner.db")
 		raw, err := sqlitedb.OpenRaw(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, m := range migrations {
+		for _, m := range migrations[:historicalSquashedVersion] {
 			if _, err := raw.Exec(m.SQL); err != nil {
 				t.Fatal(err)
 			}
@@ -154,8 +156,36 @@ PRAGMA user_version = 9;
 			t.Fatalf("expected session_files_kept preserved, got %d (%v)", n, err)
 		}
 		hist, err := sqlitedb.History(st.db)
-		if err != nil || len(hist) != 7 {
-			t.Fatalf("expected 7 schema_history rows after dev v9 collapse, got %+v (%v)", hist, err)
+		if err != nil || len(hist) != len(migrations) {
+			t.Fatalf("expected %d schema_history rows after dev v9 collapse, got %+v (%v)", len(migrations), hist, err)
+		}
+	})
+
+	t.Run("genuine schema history V7 gains start receipts and preserves outbox", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "owner.db")
+		db, err := sqlitedb.Open(path, migrations[:historicalSquashedVersion])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`INSERT INTO sessions_outbox(command_id, machine_id, method, req_payload, created_at)
+			VALUES('prior-start', 'original-machine', 'StartSession', x'01', 10)`)
+		db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := openStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.db.Close()
+		var existingMachine string
+		if err := st.db.QueryRow(`SELECT machine_id FROM sessions_outbox WHERE command_id='prior-start'`).Scan(&existingMachine); err != nil ||
+			existingMachine != "original-machine" {
+			t.Fatalf("expected the original outbox entry, got %q (%v)", existingMachine, err)
+		}
+		var count int
+		if err := st.db.QueryRow(`SELECT count(*) FROM session_start_receipts`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("expected an empty new start receipt table, got %d (%v)", count, err)
 		}
 	})
 
@@ -175,25 +205,26 @@ PRAGMA user_version = 9;
 		}
 	})
 
-	t.Run("genuine newer schema_history store and pre-history uv 10 return ErrNewer", func(t *testing.T) {
+	t.Run("genuine newer schema_history and pre-history stores return ErrNewer", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "owner.db")
 		future := append([]sqlitedb.Migration(nil), migrations...)
-		future = append(future, sqlitedb.Migration{Version: 8, Description: "future_v8", SQL: `CREATE TABLE future_tbl (id TEXT PRIMARY KEY)`})
+		futureVersion := migrations[len(migrations)-1].Version + 1
+		future = append(future, sqlitedb.Migration{Version: futureVersion, Description: "future_table", SQL: `CREATE TABLE future_tbl (id TEXT PRIMARY KEY)`})
 		db, err := sqlitedb.Open(path, future)
 		if err != nil {
 			t.Fatal(err)
 		}
 		db.Close()
 		if _, err := openStore(path); !errors.Is(err, sqlitedb.ErrNewer) {
-			t.Fatalf("expected ErrNewer for future schema_history v8, got %v", err)
+			t.Fatalf("expected ErrNewer for future schema_history v%d, got %v", futureVersion, err)
 		}
 
-		uv10Path := filepath.Join(t.TempDir(), "owner_uv10.db")
-		raw, _ := sqlitedb.OpenRaw(uv10Path)
-		_, _ = raw.Exec(`PRAGMA user_version = 10`)
+		rawFuturePath := filepath.Join(t.TempDir(), "owner_future.db")
+		raw, _ := sqlitedb.OpenRaw(rawFuturePath)
+		_, _ = raw.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, futureVersion))
 		raw.Close()
-		if _, err := openStore(uv10Path); !errors.Is(err, sqlitedb.ErrNewer) {
-			t.Fatalf("expected ErrNewer for uv=10 owner.db, got %v", err)
+		if _, err := openStore(rawFuturePath); !errors.Is(err, sqlitedb.ErrNewer) {
+			t.Fatalf("expected ErrNewer for uv=%d owner.db, got %v", futureVersion, err)
 		}
 	})
 }

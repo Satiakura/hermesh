@@ -316,9 +316,10 @@ type Subject struct {
 	// MachineName is the name a machine presented with its credentials:
 	// authenticated only where the credentials came in a handshake the
 	// machine's key made (an end-to-end connection).
-	MachineName string
-	Grant       *identityv1.Grant
-	Device      *identityv1.OwnerDeviceCert
+	MachineName       string
+	Grant             *identityv1.Grant
+	Device            *identityv1.OwnerDeviceCert
+	DeviceSignerKeyID string // verified root signer of an owner device credential
 }
 
 // VerifyCredentials adopts a longer root chain carried in c and then
@@ -351,7 +352,8 @@ func (t *Trust) VerifyCredentials(c *identityv1.Credentials, now time.Time) (*Su
 		if err != nil {
 			return nil, err
 		}
-		return &Subject{Kind: SubjectOwnerDevice, ID: d.OwnerId, PublicKey: pub, Device: d}, nil
+		return &Subject{Kind: SubjectOwnerDevice, ID: d.OwnerId, PublicKey: pub, Device: d,
+			DeviceSignerKeyID: s.DeviceCert.GetSignerKeyId()}, nil
 	}
 	return nil, errors.New("credentials carry no subject")
 }

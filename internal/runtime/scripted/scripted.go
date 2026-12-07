@@ -958,6 +958,43 @@ func (s *session) executeTurn(ctx context.Context, in runtime.TurnInput) {
 					}
 				}(callID, cmdStr, outStr, wakeReply, dur, isDaemon, stopCh)
 
+			case "ask-many", "park-question":
+				payload := &sessionv1.UserInputPayload{}
+				if json.Unmarshal([]byte(rest), payload) != nil || len(payload.GetQuestions()) == 0 {
+					return false
+				}
+				if verb == "park-question" {
+					s.emit(runtime.Event{Kind: runtime.EventQuestionAsked, Question: payload})
+					break
+				}
+				if s.spec.Gate == nil {
+					return false
+				}
+				result, err := s.spec.Gate(turnCtx, runtime.ToolGateRequest{
+					Kind: sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT, UserInput: payload,
+				})
+				if err != nil || result.CancelTurn {
+					s.emit(runtime.Event{Kind: runtime.EventTurnInterrupted})
+					return true
+				}
+				var answer []string
+				for _, item := range payload.Questions {
+					row := result.Answers[item.GetId()]
+					if row != nil {
+						parts := slices.Clone(row.GetSelectedOptions())
+						if row.GetCustomText() != "" {
+							parts = append(parts, row.GetCustomText())
+						}
+						answer = append(answer, item.GetId()+"="+strings.Join(parts, ","))
+					}
+				}
+				reply := strings.Join(answer, "; ")
+				if !result.Allowed {
+					reply = "question declined"
+				}
+				replyParts = append(replyParts, reply)
+				s.emit(runtime.Event{Kind: runtime.EventAssistantDelta, ItemID: msgItemID, Text: reply})
+
 			case "ask":
 				rawParts := strings.Split(rest, "|")
 				threePart := len(rawParts) <= 3
@@ -1293,7 +1330,7 @@ func isDirective(line string) bool {
 	switch verb {
 	case "Reply", "say", "stream", "draft", "warn", "think", "think-open", "think-close", "sleep", "chatter", "tool-sleep", "output",
 		"hang", "crash", "overflow", "refuse-resume", "resume-start-reject", "retry-forever", "fail-times",
-		"fail", "message", "write", "shell", "run", "bg-shell", "bg-daemon", "ask", "propose-plan", "propose-artifact", "ask-secret",
+		"fail", "message", "write", "shell", "run", "bg-shell", "bg-daemon", "ask", "ask-many", "park-question", "propose-plan", "propose-artifact", "ask-secret",
 		"tokens", "notice", "resumed", "history", "images", "env", "inspect", "echo-prompt":
 		return true
 	}

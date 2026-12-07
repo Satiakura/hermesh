@@ -212,6 +212,63 @@ struct RootSensitive {
     /// Active local Chrome takeover sign-in card ids (`Open` or `SignIn`) blocking desktop control
     /// (`cua_*`) across the root session and all sub-agents.
     takeovers: Mutex<std::collections::HashSet<String>>,
+    /// Exact pages handed to the user, keyed within the root and its sub-agents.
+    live_waits: Mutex<HashMap<(Option<String>, String), Weak<LiveWait>>>,
+}
+
+pub(crate) struct LiveWait {
+    browser: Weak<BrowserSession>,
+    tab: Arc<her_browser::router::Tab>,
+    pending: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for LiveWait {
+    fn drop(&mut self) {
+        self.pending.cancel();
+    }
+}
+
+pub(crate) fn bind_live_wait(
+    state: &her_tools::SessionState,
+    call_id: &str,
+    name: &str,
+    args: &Value,
+) -> Option<Arc<LiveWait>> {
+    let (name, args) = if name == "call_tool" {
+        (args.get("name")?.as_str()?, args.get("arguments")?)
+    } else {
+        (name, args)
+    };
+    if name != "browser_wait" || args.get("user")?.as_str()?.trim().is_empty() {
+        return None;
+    }
+    let browser = state.get::<BrowserSession>()?;
+    if browser.browser_kind() != her_browser::BrowserKind::Managed {
+        return None;
+    }
+    let tab = browser.resolve_tab(args.get("tab").and_then(Value::as_str)).ok()?;
+    let handle = state.get::<BrowserHandle>()?;
+    let agent = state.get::<crate::agents::AgentLink>().map(|link| link.id().to_string());
+    let wait = Arc::new(LiveWait { browser: Arc::downgrade(&browser), tab, pending: Default::default() });
+    let mut waits = handle.root_sensitive.live_waits.lock();
+    waits.retain(|_, wait| wait.strong_count() != 0);
+    waits.insert((agent, call_id.to_string()), Arc::downgrade(&wait));
+    Some(wait)
+}
+
+/// The exact browser and tab bound when a managed `browser_wait` asked the owner to take over.
+pub fn approved_browser_live_wait(
+    session: &str,
+    agent: Option<&str>,
+    call: &str,
+) -> Option<(Arc<BrowserSession>, Arc<her_browser::router::Tab>, tokio_util::sync::CancellationToken)> {
+    let shared = root_sensitive_map().lock().get(session)?.upgrade()?;
+    let wait = shared.live_waits.lock().get(&(agent.map(str::to_string), call.to_string()))?.upgrade()?;
+    let browser = wait.browser.upgrade()?;
+    if browser.is_dead() || wait.tab.is_closed() {
+        return None;
+    }
+    Some((browser, wait.tab.clone(), wait.pending.clone()))
 }
 
 fn root_sensitive_map() -> &'static Mutex<HashMap<String, Weak<RootSensitive>>> {

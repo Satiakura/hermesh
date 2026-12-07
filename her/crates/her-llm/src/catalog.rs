@@ -226,6 +226,13 @@ pub struct Endpoint {
 }
 
 impl ProviderConfig {
+    /// A direct list can be refreshed without invoking a credential command or another provider.
+    pub fn supports_exact_list(&self) -> bool {
+        self.listing.path.is_some()
+            && self.listing.from.is_none()
+            && matches!(self.auth, AuthConfig::None | AuthConfig::ApiKey { .. })
+    }
+
     /// What this channel declares about a model.
     pub fn entry(&self, id: &str) -> Option<&ModelToml> {
         self.listing.entries.iter().find(|e| e.id == id)

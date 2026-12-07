@@ -130,17 +130,19 @@ type Machine struct {
 	MachineID string
 	// Name is the name the machine itself presented in the end-to-end
 	// handshake (the relay cannot change it).
-	Name    string
-	Session sessionv1connect.SessionServiceClient
-	Info    machinev1connect.MachineServiceClient
-	Admin   machinev1connect.MachineAdminServiceClient
-	Her     herv1connect.HerServiceClient
-	Screen  screenv1connect.ScreenServiceClient
-	h2      tunnelConn
-	httpCli *http.Client
-	direct  bool
-	path    string
-	srtt    atomic.Int64 // smoothed tunnel RTT in nanoseconds
+	Name       string
+	Session    sessionv1connect.SessionServiceClient
+	Rewind     sessionv1connect.MessageRewindServiceClient
+	ActiveTurn sessionv1connect.ActiveTurnServiceClient
+	Info       machinev1connect.MachineServiceClient
+	Admin      machinev1connect.MachineAdminServiceClient
+	Her        herv1connect.HerServiceClient
+	Screen     screenv1connect.ScreenServiceClient
+	h2         tunnelConn
+	httpCli    *http.Client
+	direct     bool
+	path       string
+	srtt       atomic.Int64 // smoothed tunnel RTT in nanoseconds
 }
 
 // Path returns how this tunnel reaches the machine: "local", "quic_lan",
@@ -227,11 +229,13 @@ func newMachineQUIC(machineID, name string, h3 *transport.H3Client) *Machine {
 func newMachineWithConn(machineID, name string, tc tunnelConn, httpCli *http.Client) *Machine {
 	const base = "https://machine"
 	return &Machine{MachineID: machineID, Name: name, h2: tc, httpCli: httpCli, path: "relay",
-		Session: sessionv1connect.NewSessionServiceClient(tc, base, transport.ClientNoCompression),
-		Info:    machinev1connect.NewMachineServiceClient(tc, base, transport.ClientNoCompression),
-		Admin:   machinev1connect.NewMachineAdminServiceClient(tc, base, transport.ClientNoCompression),
-		Her:     herv1connect.NewHerServiceClient(tc, base, transport.ClientNoCompression),
-		Screen:  screenv1connect.NewScreenServiceClient(tc, base, transport.ClientNoCompression)}
+		Session:    sessionv1connect.NewSessionServiceClient(tc, base, transport.ClientNoCompression),
+		ActiveTurn: sessionv1connect.NewActiveTurnServiceClient(tc, base, transport.ClientNoCompression),
+		Rewind:     sessionv1connect.NewMessageRewindServiceClient(tc, base, transport.ClientNoCompression),
+		Info:       machinev1connect.NewMachineServiceClient(tc, base, transport.ClientNoCompression),
+		Admin:      machinev1connect.NewMachineAdminServiceClient(tc, base, transport.ClientNoCompression),
+		Her:        herv1connect.NewHerServiceClient(tc, base, transport.ClientNoCompression),
+		Screen:     screenv1connect.NewScreenServiceClient(tc, base, transport.ClientNoCompression)}
 }
 
 // HTTP is the tunnel's HTTP client (HTTP/2 or HTTP/3), for the machine's plain

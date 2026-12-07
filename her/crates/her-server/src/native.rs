@@ -25,6 +25,12 @@ use her_protocol::api::SessionIdParams;
 use her_protocol::api::SessionListParams;
 use her_protocol::api::SessionNewParams;
 use her_protocol::api::SessionOpParams;
+use her_protocol::api::SessionPermissionModeAskParams;
+use her_protocol::api::SessionAgentStopParams;
+use her_protocol::api::SessionAgentStopResult;
+use her_protocol::api::SessionPermissionModeAskResult;
+use her_protocol::api::SessionPermissionModeParams;
+use her_protocol::api::SessionPermissionModeResult;
 use her_protocol::api::SessionRenameParams;
 use her_protocol::api::SessionResumeParams;
 use her_protocol::api::SessionSnapshot;
@@ -189,7 +195,17 @@ impl NativeProtocol {
         F: FnOnce(Server, P) -> Fut + Send + 'static,
         Fut: Future<Output = Result<R, RpcError>> + Send + 'static,
     {
-        match her_rpc::params::<P>(params) {
+        self.call_parsed(id, conn, her_rpc::params(params), work)
+    }
+
+    fn call_parsed<P, R, F, Fut>(&self, id: &Id, conn: &ConnHandle, params: Result<P, RpcError>, work: F)
+    where
+        P: Send + 'static,
+        R: Serialize,
+        F: FnOnce(Server, P) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<R, RpcError>> + Send + 'static,
+    {
+        match params {
             Ok(p) => {
                 let reply_id = id.clone();
                 let server = self.server.clone();
@@ -471,6 +487,27 @@ impl NativeProtocol {
                 }
                 Err(err) => conn.send_error(Some(id), &err),
             },
+            method::SESSION_PERMISSION_MODE => {
+                let connection = conn.clone();
+                self.call(id, params, conn, |server, p: SessionPermissionModeParams| async move {
+                    let mode = server.checked_permission_mode(&p.session_id, connection, None).await?;
+                    Ok(SessionPermissionModeResult { session_id: p.session_id, mode })
+                });
+            }
+            method::SESSION_PERMISSION_MODE_ASK => {
+                let connection = conn.clone();
+                self.call(id, params, conn, |server, p: SessionPermissionModeAskParams| async move {
+                    let mode = server.checked_permission_mode(&p.session_id, connection, Some(p.expected_mode)).await?;
+                    Ok(SessionPermissionModeAskResult { session_id: p.session_id, previous_mode: p.expected_mode, mode })
+                });
+            }
+            method::SESSION_AGENT_STOP_EXACT => {
+                let connection = conn.clone();
+                self.call(id, params, conn, |server, p: SessionAgentStopParams| async move {
+                    server.stop_exact_agent_task(&p.session_id, connection, p.agent_id.clone(), p.task_id.clone()).await?;
+                    Ok(SessionAgentStopResult { session_id: p.session_id, agent_id: p.agent_id, task_id: p.task_id, stop_requested: true })
+                });
+            }
             method::SESSION_HISTORY => match her_rpc::params::<SessionHistoryParams>(params) {
                 Ok(p) => {
                     let (conn, id) = (conn.clone(), id.clone());
@@ -573,6 +610,10 @@ impl NativeProtocol {
                     Some(reply(&reply_id, server.0.connections.chatgpt.logout().await.map_err(crate::connections::rpc_error)))
                 });
             }
+            method::CHATGPT_DISCONNECT_EXACT => self.call(id, params, conn,
+                |server, p: her_protocol::api::ChatGptDisconnectParams| async move {
+                    server.0.connections.chatgpt.disconnect_exact(&p.disconnect_ref).await.map_err(crate::connections::rpc_error)
+                }),
             method::CHATGPT_CANCEL => {
                 let result = her_rpc::params::<her_protocol::api::ChatGptCancelParams>(params)
                     .and_then(|p| server.0.connections.chatgpt.cancel(&p.login_id).map_err(crate::connections::rpc_error));
@@ -626,7 +667,21 @@ impl NativeProtocol {
             }
             method::WEB_SEARCH_TEST => self.call(id, params, conn, |server, p: her_protocol::web_search::WebSearchTestParams| async move { server.web_search_test(p).await }),
             method::WEB_SEARCH_SET_KEY => self.call(id, params, conn, |server, p: her_protocol::web_search::WebSearchSetKeyParams| async move { server.web_search_set_key(p).await }),
+            method::WEB_SEARCH_KEY_OFFER => self.call_parsed(
+                id, conn, her_rpc::params(params).map_err(|_| RpcError::invalid_params("invalid search key offer")),
+                |server, p| async move { server.web_search_key_offer(p).await },
+            ),
+            method::WEB_SEARCH_UPDATE_KEY => self.call_parsed(
+                id, conn, her_rpc::params(params).map_err(|_| RpcError::invalid_params("invalid search key update")),
+                |server, p| async move { server.web_search_update_key(p).await },
+            ),
             method::SKILLS_INSTALL => self.call(id, params, conn, |server, p: SkillsInstallParams| async move { server.skills_install(p).await }),
+            method::SKILLS_PREPARE_INSTALL_ARCHIVE => self.call(id, params, conn, |server, p: SkillsPrepareInstallArchiveParams| async move {
+                server.skills_prepare_install_archive(p).await
+            }),
+            method::SKILLS_COMMIT_INSTALL_ARCHIVE => self.call(id, params, conn, |server, p: SkillsCommitInstallArchiveParams| async move {
+                server.skills_commit_install_archive(p).await
+            }),
             method::SKILLS_REMOVE => self.call(id, params, conn, |server, p: SkillsRemoveParams| async move { server.skills_remove(p).await }),
             method::SKILLS_SET_ENABLED => {
                 self.call(id, params, conn, |server, p: SkillsSetEnabledParams| async move { server.skills_set_enabled(p).await })
@@ -684,6 +739,21 @@ impl NativeProtocol {
             method::MCP_LOGIN_CANCEL => self.call(id, params, conn, |server, p: McpLogoutParams| async move { server.mcp_login_cancel(p).await }),
             method::MCP_LOGIN_COMPLETE => self.call(id, params, conn, |server, p: McpLoginCompleteParams| async move { server.mcp_login_complete(p).await }),
             method::CARDS_ANSWER => self.call(id, params, conn, |server, p: her_protocol::card::CardsAnswerParams| async move { server.cards_answer(p).await }),
+            method::CARDS_MOBILE_MANUAL_REVIEW => {
+                let connection = conn.clone();
+                self.call(id, params, conn, move |server, p: her_protocol::card::CardsMobileManualReviewParams| async move {
+                    server.mobile_manual_card(&p.session_id, p.card_id, connection, None).await
+                })
+            }
+            method::CARDS_MOBILE_MANUAL_DECLINE => {
+                let connection = conn.clone();
+                self.call(id, params, conn, move |server, p: her_protocol::card::CardsMobileManualDeclineParams| async move {
+                    let review = server.mobile_manual_card(&p.session_id, p.card_id, connection, Some(p.digest)).await?;
+                    Ok(her_protocol::card::CardsMobileManualDeclined {
+                        session_id: review.session_id, card_id: review.card_id, digest: review.digest, declined: true,
+                    })
+                })
+            }
             method::CONNECTORS_INSTALL => self.call(id, params, conn, |server, p: ConnectorInstallParams| async move { server.connector_install(p).await }),
             method::BROWSER_HOST => {
                 use her_protocol::api::BrowserHostKind;
@@ -826,6 +896,12 @@ impl NativeProtocol {
                     server.browser_live_start(&conn_clone, p).await
                 });
             }
+            method::BROWSER_LIVE_START_APPROVED => {
+                let conn_clone = conn.clone();
+                self.call(id, params, conn, move |server, p: her_protocol::api::BrowserLiveStartApprovedParams| async move {
+                    server.browser_live_start_approved(&conn_clone, p).await
+                });
+            }
             method::BROWSER_LIVE_STOP => {
                 let conn_id = conn.id;
                 self.call(id, params, conn, move |server, p: her_protocol::api::BrowserLiveStopParams| async move {
@@ -964,6 +1040,24 @@ impl NativeProtocol {
                 }
                 Err(err) => conn.send_error(Some(id), &err),
             },
+            method::BOTS_MEMORY_CLEAR_PREPARE => match her_rpc::params::<BotIdParams>(params) {
+                Ok(p) => {
+                    let (conn, id) = (conn.clone(), id.clone());
+                    tokio::spawn(async move {
+                        conn.send(reply(&id, server.bots_memory_clear_prepare(&p.bot_id).await.map(|r| json!(r))));
+                    });
+                }
+                Err(err) => conn.send_error(Some(id), &err),
+            },
+            method::BOTS_MEMORY_CLEAR_COMMIT => match her_rpc::params::<her_protocol::bot::BotMemoryClearCommitParams>(params) {
+                Ok(p) => {
+                    let (conn, id) = (conn.clone(), id.clone());
+                    tokio::spawn(async move {
+                        conn.send(reply(&id, server.bots_memory_clear_commit(p).await.map(|r| json!(r))));
+                    });
+                }
+                Err(err) => conn.send_error(Some(id), &err),
+            },
             method::BOTS_CONVERSATION_NEW => match her_rpc::params::<her_protocol::bot::BotConversationNewParams>(params) {
                 Ok(p) => {
                     let (conn, id) = (conn.clone(), id.clone());
@@ -1029,7 +1123,26 @@ impl NativeProtocol {
                 }
                 Err(err) => conn.send_error(Some(id), &err),
             },
-            method::BOTS_ROUTINE | method::BOTS_ROUTINE_RUN_NOW | method::BOTS_ROUTINE_STOP | method::BOTS_ROUTINE_DELETE => {
+            method::BOTS_CLEAR_PREPARE => match her_rpc::params::<her_protocol::bot::BotClearPrepareParams>(params) {
+                Ok(p) => {
+                    let (conn, id) = (conn.clone(), id.clone());
+                    tokio::spawn(async move {
+                        conn.send(reply(&id, server.bots_clear_prepare(p).await.map(|r| json!(r))));
+                    });
+                }
+                Err(err) => conn.send_error(Some(id), &err),
+            },
+            method::BOTS_CLEAR_COMMIT => match her_rpc::params::<her_protocol::bot::BotClearCommitParams>(params) {
+                Ok(p) => {
+                    let (conn, id) = (conn.clone(), id.clone());
+                    tokio::spawn(async move {
+                        conn.send(reply(&id, server.bots_clear_commit(p).await.map(|r| json!(r))));
+                    });
+                }
+                Err(err) => conn.send_error(Some(id), &err),
+            },
+            method::BOTS_ROUTINE | method::BOTS_ROUTINE_RUN_NOW | method::BOTS_ROUTINE_STOP | method::BOTS_ROUTINE_DELETE
+            | method::BOTS_ROUTINE_DELETE_PREPARE => {
                 match her_rpc::params::<her_protocol::bot::BotRoutineParams>(params) {
                     Ok(p) => {
                         let (conn, id, name) = (conn.clone(), id.clone(), method_name.to_string());
@@ -1039,6 +1152,7 @@ impl NativeProtocol {
                                 method::BOTS_ROUTINE => server.bots_routine(bot, routine).await.map(|r| json!(r)),
                                 method::BOTS_ROUTINE_RUN_NOW => server.bots_routine_run_now(bot, routine).await.map(|()| json!({})),
                                 method::BOTS_ROUTINE_STOP => server.bots_routine_stop(bot, routine).await.map(|()| json!({})),
+                                method::BOTS_ROUTINE_DELETE_PREPARE => server.bots_routine_delete_prepare(bot, routine).await.map(|r| json!(r)),
                                 _ => server.bots_routine_delete(bot, routine).await.map(|()| json!({})),
                             };
                             conn.send(reply(&id, result));
@@ -1047,6 +1161,15 @@ impl NativeProtocol {
                     Err(err) => conn.send_error(Some(id), &err),
                 }
             }
+            method::BOTS_ROUTINE_DELETE_COMMIT => match her_rpc::params::<her_protocol::bot::BotRoutineDeleteCommitParams>(params) {
+                Ok(p) => {
+                    let (conn, id) = (conn.clone(), id.clone());
+                    tokio::spawn(async move {
+                        conn.send(reply(&id, server.bots_routine_delete_commit(p).await.map(|r| json!(r))));
+                    });
+                }
+                Err(err) => conn.send_error(Some(id), &err),
+            },
             method::BOTS_ROUTINE_RUNS => match her_rpc::params::<her_protocol::bot::BotRoutineRunsParams>(params) {
                 Ok(p) => {
                     let (conn, id) = (conn.clone(), id.clone());
@@ -1224,6 +1347,27 @@ impl NativeProtocol {
                 }
                 Err(err) => conn.send_error(Some(id), &err),
             },
+            method::AUTH_KEY_OFFER => self.call_parsed(
+                id,
+                conn,
+                her_rpc::params::<her_protocol::api::AuthKeyOfferParams>(params)
+                    .map_err(|_| RpcError::invalid_params("invalid model key review")),
+                |server, p| async move { server.model_key_offer(p).await },
+            ),
+            method::AUTH_ADD_KEY => self.call_parsed(
+                id,
+                conn,
+                her_rpc::params::<her_protocol::api::AuthAddKeyParams>(params)
+                    .map_err(|_| RpcError::invalid_params("invalid model key submission")),
+                |server, p| async move { server.add_verified_model_key(p).await },
+            ),
+            method::AUTH_UPDATE_KEY => self.call_parsed(
+                id,
+                conn,
+                her_rpc::params::<her_protocol::api::AuthUpdateKeyParams>(params)
+                    .map_err(|_| RpcError::invalid_params("invalid model key submission")),
+                |server, p| async move { server.update_verified_model_key(p).await },
+            ),
             method::AUTH_DELETE => match her_rpc::params::<AuthDeleteParams>(params) {
                 Ok(p) => {
                     let (conn, id) = (conn.clone(), id.clone());

@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -20,7 +22,7 @@ import (
 )
 
 // Notifications for the owner's trusted devices while their app is not
-// running (an iPhone). A device registers where to reach it (an APNs
+// running. A device registers where to reach it (an APNs or FCM
 // token) and a notice key, signed with its device key; the relay hands the
 // registrations to the owner's machines, which seal each notice to the
 // device's notice key; the relay forwards the ciphertext to the push
@@ -29,10 +31,12 @@ import (
 // Push is one notification for the push service.
 type Push struct {
 	Token string
-	// "production" or "development".
+	// "production" or "development" with APNs; empty with FCM.
 	Environment string
 	// The APNs JSON payload.
 	Payload []byte
+	// The data-only FCM payload.
+	Data map[string]string
 	// Urgent notices (a question, a request to connect, Her's messages,
 	// which the owner waits for) are sent at once; others may wait.
 	Urgent bool
@@ -40,9 +44,22 @@ type Push struct {
 	Thread string
 }
 
-// Pusher delivers notifications (APNs, or a spool directory in tests).
+// Pusher delivers notifications (APNs, FCM, or a spool directory in tests).
 type Pusher interface {
 	Push(ctx context.Context, p Push) error
+}
+
+func (s *Server) hasPush() bool { return s.cfg.Pusher != nil || s.cfg.FCMPusher != nil }
+
+func (s *Server) pusher(platform identityv1.PushPlatform) Pusher {
+	switch platform {
+	case identityv1.PushPlatform_PUSH_PLATFORM_UNSPECIFIED:
+		return s.cfg.Pusher
+	case identityv1.PushPlatform_PUSH_PLATFORM_FCM:
+		return s.cfg.FCMPusher
+	default:
+		return nil
+	}
 }
 
 // PushStore keeps push registrations across restarts. A Backend may
@@ -154,12 +171,15 @@ func (o *ownerControl) RegisterPush(ctx context.Context, req *relayv1.RegisterPu
 	if key != identity.KeyID(p.subject.PublicKey) {
 		return nil, errf(connect.CodePermissionDenied, "a device registers only itself")
 	}
-	switch {
-	case reg.Token == "":
+	if err := validatePushRegistration(reg); err != nil {
+		return nil, err
+	}
+	if reg.Token == "" {
 		err = o.s.pushStore().DeletePushTarget(t.ownerID, key)
-	case len(reg.Token) > 200 || len(reg.NoticePublicKey) != 32 || (reg.Environment != "production" && reg.Environment != "development") || len(reg.Kinds) > 8:
-		return nil, errf(connect.CodeInvalidArgument, "bad push registration")
-	default:
+	} else {
+		if reg.Platform == identityv1.PushPlatform_PUSH_PLATFORM_FCM && o.s.cfg.FCMPusher == nil {
+			return nil, errf(connect.CodeUnimplemented, "this relay has not configured Android push")
+		}
 		err = o.s.pushStore().PutPushTarget(t.ownerID, key, pt)
 	}
 	if err != nil {
@@ -170,13 +190,37 @@ func (o *ownerControl) RegisterPush(ctx context.Context, req *relayv1.RegisterPu
 	return &relayv1.RegisterPushResponse{}, nil
 }
 
+func validatePushRegistration(reg *identityv1.PushRegistration) error {
+	if reg.Platform != identityv1.PushPlatform_PUSH_PLATFORM_UNSPECIFIED && reg.Platform != identityv1.PushPlatform_PUSH_PLATFORM_FCM {
+		return errf(connect.CodeInvalidArgument, "unsupported push platform")
+	}
+	if reg.Token == "" {
+		return nil // unregister only this authenticated device
+	}
+	if len(reg.NoticePublicKey) != 32 || len(reg.Kinds) > 8 {
+		return errf(connect.CodeInvalidArgument, "bad push registration")
+	}
+	valid := false
+	switch reg.Platform {
+	case identityv1.PushPlatform_PUSH_PLATFORM_UNSPECIFIED:
+		valid = len(reg.Token) <= 200 && (reg.Environment == "production" || reg.Environment == "development")
+	case identityv1.PushPlatform_PUSH_PLATFORM_FCM:
+		valid = reg.Environment == "" && len(reg.Token) <= 4096 &&
+			strings.IndexFunc(reg.Token, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) == -1
+	}
+	if !valid {
+		return errf(connect.CodeInvalidArgument, "bad push token or environment")
+	}
+	return nil
+}
+
 // Notices a machine may send per minute: a runaway session must not flood the owner's phone.
 const noticesPerMinute = 60
 
 func (n *machineControl) Notify(ctx context.Context, req *relayv1.NotifyRequest) (*relayv1.NotifyResponse, error) {
 	s := n.s
 	p := peerFrom(ctx)
-	if s.cfg.Pusher == nil || len(req.Notices) == 0 {
+	if !s.hasPush() || len(req.Notices) == 0 {
 		return &relayv1.NotifyResponse{}, nil
 	}
 	if len(req.Notices) > 16 {
@@ -200,7 +244,7 @@ func (n *machineControl) Notify(ctx context.Context, req *relayv1.NotifyRequest)
 // relay knows its contents anyway (it is public), and seals it like a
 // machine's notice so the phone reads both alike.
 func (s *Server) notifyPairing(ownerID, code string, pr *identityv1.PairingRequest) {
-	if s.cfg.Pusher == nil || ownerID == "" {
+	if !s.hasPush() || ownerID == "" {
 		return
 	}
 	t, err := s.loadTenant(ownerID)
@@ -221,11 +265,15 @@ func (s *Server) notifyPairing(ownerID, code string, pr *identityv1.PairingReque
 }
 
 // deliver hands one sealed notice to the push service. What the person
-// sees before their phone opens it says nothing ("Hermesh: something needs
-// you"); the app's notification extension replaces it with the content.
+// sees before the iPhone opens it says nothing ("Hermesh: something needs
+// you"); Android opens the data message before posting the notification.
 func (s *Server) deliver(pt *relayv1.PushTarget, sealed []byte, kind, thread string) {
 	reg := &identityv1.PushRegistration{}
 	identity.Unverified(pt.Registration, reg)
+	pusher := s.pusher(reg.Platform)
+	if pusher == nil {
+		return
+	}
 	// A question or a request to connect also breaks through Focus as
 	// time-sensitive; Her says too much for that.
 	timeSensitive := kind == "question" || kind == "session_request" || kind == "pairing"
@@ -234,21 +282,32 @@ func (s *Server) deliver(pt *relayv1.PushTarget, sealed []byte, kind, thread str
 	if timeSensitive {
 		level = "time-sensitive"
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"aps": map[string]any{
-			"alert":              map[string]string{"title-loc-key": "notice.title", "loc-key": "notice.body"},
-			"mutable-content":    1,
-			"sound":              "default",
-			"thread-id":          threadID(thread),
-			"interruption-level": level,
-		},
-		"hermesh": map[string]string{"n": base64.StdEncoding.EncodeToString(sealed), "k": kind},
-	})
-	p := Push{Token: reg.Token, Environment: reg.Environment, Payload: payload, Urgent: urgent, Thread: threadID(thread)}
+	p := Push{Token: reg.Token, Environment: reg.Environment, Urgent: urgent, Thread: threadID(thread)}
+	encoded := base64.StdEncoding.EncodeToString(sealed)
+	if reg.Platform == identityv1.PushPlatform_PUSH_PLATFORM_FCM {
+		p.Data = map[string]string{"n": encoded}
+		if len(kind) <= 24 && strings.IndexFunc(kind, func(r rune) bool { return r != '_' && (r < 'a' || r > 'z') }) == -1 {
+			p.Data["k"] = kind
+		}
+		if p.Thread != "" {
+			p.Data["t"] = p.Thread
+		}
+	} else {
+		p.Payload, _ = json.Marshal(map[string]any{
+			"aps": map[string]any{
+				"alert":              map[string]string{"title-loc-key": "notice.title", "loc-key": "notice.body"},
+				"mutable-content":    1,
+				"sound":              "default",
+				"thread-id":          p.Thread,
+				"interruption-level": level,
+			},
+			"hermesh": map[string]string{"n": encoded, "k": kind},
+		})
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := s.cfg.Pusher.Push(ctx, p); err != nil {
+		if err := pusher.Push(ctx, p); err != nil {
 			s.log.Warn("push failed", "owner", reg.OwnerId, "err", err)
 		}
 	}()

@@ -19,6 +19,10 @@ impl Emitter {
         }
     }
 
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.inner.lock().0
+    }
+
     /// Sequence assignment and delivery happen under one lock, so `seq` order is delivery order.
     pub(crate) fn emit(&self, msg: EventMsg) {
         let mut inner = self.inner.lock();

@@ -382,12 +382,24 @@ func TestSteerQueueReorderEditCancelPromoteAndForceStop(t *testing.T) {
 	sid := launched.Session.SessionId
 
 	deadline := time.Now().Add(3 * time.Second)
+	steerReady := false
 	for time.Now().Before(deadline) {
 		p, _ := eng.GetSession(ctx, owner, sid)
-		if p.GetSession().GetActiveProviderSessionId() != "" && len(p.GetItems()) >= 2 {
-			break
+		psID := p.GetSession().GetActiveProviderSessionId()
+		if len(p.GetItems()) >= 2 && psID != "" {
+			lease, pump := eng.sup.Get(psID), eng.getLeasePump(psID)
+			if pump != nil && lease != nil && pump.lease == lease {
+				turn := pump.getActive()
+				if turn != nil && turn.runID == p.GetSession().GetActiveRunId() && turn.sent.Load() {
+					steerReady = true
+					break
+				}
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !steerReady {
+		t.Fatal("the scripted provider did not accept the active turn before the live-steer check")
 	}
 
 	// 1. Live mid-turn STEER injects into Run 1!
@@ -631,6 +643,9 @@ func TestDaemonCrashOrphanRecoveryAndStreamingReplay(t *testing.T) {
 	sid := launched.Session.SessionId
 	p1 := waitForSessionStatus(t, eng1, owner, sid, sessionv1.SessionStatus_SESSION_STATUS_WAITING_INPUT)
 	reqID := p1.Session.PendingRequestId
+	if !p1.Session.GetProgress().GetPendingQuestion().GetScopedQuickAnswerAvailable() {
+		t.Fatal("synchronous live question did not advertise quick answer")
+	}
 
 	_, err = eng1.DispatchMessage(ctx, owner, &sessionv1.DispatchMessageRequest{
 		SessionId: sid, Text: "say queued_survived_crash", Intent: sessionv1.DispatchIntent_DISPATCH_INTENT_QUEUE,
@@ -664,6 +679,17 @@ func TestDaemonCrashOrphanRecoveryAndStreamingReplay(t *testing.T) {
 	}
 	if pendingReq == nil || pendingReq.ResponseMode != sessionv1.ResponseMode_RESPONSE_MODE_RESUME_TURN {
 		t.Fatalf("expected pending request downgraded to RESUME_TURN, got %+v", pendingReq)
+	}
+	if recProj.Session.GetProgress().GetPendingQuestion().GetScopedQuickAnswerAvailable() {
+		t.Fatal("detached question still advertised an atomic live answer")
+	}
+	if _, err := eng2.AnswerQuickCodingQuestion(ctx, owner, &sessionv1.AnswerQuickCodingQuestionRequest{
+		Target: &sessionv1.QuickCodingQuestionTarget{
+			MachineId: p1.Session.GetMachineId(), SessionId: sid, RunId: p1.Session.GetActiveRunId(), RequestId: reqID, ItemId: "q1",
+		},
+		OptionLabel: "staging",
+	}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("parked question accepted the live shortcut: %v", err)
 	}
 
 	// SubscribeSession from afterSeq=0 replays full event log seamlessly!

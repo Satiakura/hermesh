@@ -258,14 +258,16 @@ message ProjectRef {
 }
 
 message RegisterPushRequest {
-  // The APNs device token, hex; empty stops notifications.
+  // An APNs or FCM registration token; empty stops notifications.
   string token = 1;
-  // "production" or "development".
+  // For APNs: "production" or "development". Empty for FCM.
   string environment = 2;
   // X25519 public key (32 bytes) to seal notices to.
   bytes notice_public_key = 3;
   // "question", "failure", "turn_done" (requests to connect always come).
   repeated string kinds = 4;
+  // Unspecified retains the existing APNs behavior.
+  hermesh.identity.v1.PushPlatform platform = 5;
 }
 
 message RegisterPushResponse {}

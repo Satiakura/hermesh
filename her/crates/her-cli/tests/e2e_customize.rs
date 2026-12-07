@@ -178,6 +178,74 @@ fn error_kind(err: &her_rpc::RpcError) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_skill_archive_requires_current_preview_for_replace() {
+    use base64::Engine as _;
+
+    let env = TestEnv::new("manual", "").await;
+    let schema = SchemaCheck::new(&["SkillsPrepareInstallArchiveResult", "SkillsCommitInstallArchiveResult"]);
+    let (mut child, client, _rx) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    // One stored SKILL.md ("weekly-guarded", "Scoped weekly report.").
+    let archive = base64::engine::general_purpose::STANDARD
+        .decode("UEsDBBQAAAAAAAAAIQDMkP4rVwAAAFcAAAAIAAAAU0tJTEwubWQtLS0KbmFtZTogd2Vla2x5LWd1YXJkZWQKZGVzY3JpcHRpb246IFNjb3BlZCB3ZWVrbHkgcmVwb3J0LgotLS0KUmVhZCB0aGUgd2Vla2x5IG5vdGVzLgpQSwECFAAUAAAAAAAAACEAzJD+K1cAAABXAAAACAAAAAAAAAAAAAAAgAEAAAAAU0tJTEwubWRQSwUGAAAAAAEAAQA2AAAAfQAAAAAA")
+        .unwrap();
+    let hash: String = ring::digest::digest(&ring::digest::SHA256, &archive).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let staging = env.home.path().join("uploads/console");
+    std::fs::create_dir_all(&staging).unwrap();
+    let from = staging.join("0000000000000001-skill.zip");
+    std::fs::write(&from, &archive).unwrap();
+    let outside = env.home.path().join("0000000000000002-skill.zip");
+    std::fs::write(&outside, &archive).unwrap();
+    let err = client.request("skills/prepare_install_archive", json!({"from": outside, "archive_sha256": hash})).await.unwrap_err();
+    assert_eq!(error_kind(&err), "skill_invalid");
+
+    let preview = client.request("skills/prepare_install_archive", json!({"from": from, "archive_sha256": hash})).await.unwrap();
+    schema.check("SkillsPrepareInstallArchiveResult", &preview);
+    let target = PathBuf::from(preview["target"].as_str().unwrap());
+    assert!(!target.exists() && preview.get("conflict").is_none());
+    let commit = |preview: &Value, decision: &str| json!({
+        "from": from, "archive_sha256": hash, "review_token": preview["review_token"], "decision": decision
+    });
+    let wrong = client.request("skills/commit_install_archive", commit(&preview, "replace")).await.unwrap_err();
+    assert_eq!(error_kind(&wrong), "skill_conflict");
+    let added = client.request("skills/commit_install_archive", commit(&preview, "add")).await.unwrap();
+    schema.check("SkillsCommitInstallArchiveResult", &added);
+    assert_eq!(added["replaced"], false);
+    assert_eq!(added["target"], preview["target"]);
+    assert!(target.join("SKILL.md").is_file());
+
+    let notes = target.join(".user-notes");
+    std::fs::write(&notes, "reviewed local note").unwrap();
+    let replacement = client.request("skills/prepare_install_archive", json!({"from": from, "archive_sha256": hash})).await.unwrap();
+    assert_eq!(replacement["conflict"], replacement["target"]);
+    std::fs::write(&notes, "newer local edit").unwrap();
+    let stale = client.request("skills/commit_install_archive", commit(&replacement, "replace")).await.unwrap_err();
+    assert_eq!(error_kind(&stale), "skill_conflict");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "newer local edit");
+    let fresh = client.request("skills/prepare_install_archive", json!({"from": from, "archive_sha256": hash})).await.unwrap();
+    assert_ne!(fresh["review_token"], replacement["review_token"]);
+    let installed = client.request("skills/commit_install_archive", commit(&fresh, "replace")).await.unwrap();
+    assert_eq!(installed["replaced"], true);
+    assert_eq!(installed["target"], preview["target"]);
+    assert!(!notes.exists(), "the replacement revealed an old file");
+    let recoveries = std::fs::read_dir(target.parent().unwrap()).unwrap().flatten().filter_map(|entry| {
+        entry.file_name().to_string_lossy().starts_with(".skill-recovery-")
+            .then(|| entry.path().join("weekly-guarded/.user-notes"))
+    });
+    let trash = if cfg!(target_os = "macos") { ".Trash" } else { ".local/share/Trash/files" };
+    let trashed = (!cfg!(windows)).then(|| env.user_home().join(trash).join("weekly-guarded/.user-notes"));
+    assert!(recoveries.chain(trashed).any(|path| {
+        std::fs::read_to_string(path).is_ok_and(|text| text == "newer local edit")
+    }), "the reviewed previous version was not recoverable");
+    let list = client.request("skills/list", json!({})).await.unwrap();
+    let found = list["skills"].as_array().unwrap().iter().find(|s| s["name"] == "weekly-guarded").unwrap();
+    assert_eq!(found["scope"], "user");
+    assert_eq!(found["source"]["kind"], "upload");
+    assert_eq!(found["source"]["sha256"], installed["skill"]["source"]["sha256"]);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_page_manages_configuration_skills_and_servers_through_the_service() {
     let env = TestEnv::new("manual", "").await;
     let schema = SchemaCheck::new(&[

@@ -411,6 +411,10 @@ func (o *Owner) cacheSession(sess *sessionv1.Session, proj *sessionv1.SessionPro
 			sess.SessionId, sess.MachineId, archived, updatedMs, sb,
 		)
 	}
+	o.notifyCachedSession(sess)
+}
+
+func (o *Owner) notifyCachedSession(sess *sessionv1.Session) {
 	if o.rep != nil {
 		o.rep.sessionWritten(sess.SessionId, sess, false)
 		o.rep.broadcastLocalSessionChange([]*sessionv1.Session{machine.BasicSession(sess)}, nil)
@@ -439,9 +443,30 @@ func (o *Owner) CancelQueuedSession(sessionID string) error {
 	if sessionID == "" {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("session_id is required"))
 	}
-	_, err := o.st.db.Exec(`DELETE FROM sessions_outbox WHERE session_id = ?`, sessionID)
+	tx, err := o.st.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var started bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM session_start_receipts WHERE provisional_id=? AND real_id<>'')`,
+		sessionID).Scan(&started); err != nil {
+		return err
+	}
+	if started {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("the queued session has already started on its machine"))
+	}
+	if _, err := tx.Exec(`UPDATE session_start_receipts SET cancelled=1, response=NULL WHERE provisional_id=? AND real_id=''`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions_outbox WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	o.removeCachedSession(sessionID)
-	return err
+	return nil
 }
 
 func (o *Owner) cachedSessions(includeArchived bool) []*sessionv1.Session {
@@ -691,12 +716,15 @@ func (o *Owner) flushSessionOutboxOnce(ctx context.Context) bool {
 			remaining = true
 			continue
 		}
+		o.sessionReplayMu.Lock()
 		if o.st.db.QueryRow(`SELECT session_id, req_payload FROM sessions_outbox WHERE seq = ?`, item.seq).Scan(&item.sessionID, &item.payload) != nil {
+			o.sessionReplayMu.Unlock()
 			continue
 		}
 		err = o.replayOutboxItem(ctx, pm, item)
 		if err == nil {
 			_, _ = o.st.db.Exec(`DELETE FROM sessions_outbox WHERE seq = ?`, item.seq)
+			o.sessionReplayMu.Unlock()
 			continue
 		}
 		_, _ = o.st.db.Exec(`UPDATE sessions_outbox SET attempts = attempts + 1, last_error = ? WHERE seq = ?`, err.Error(), item.seq)
@@ -704,21 +732,27 @@ func (o *Owner) flushSessionOutboxOnce(ctx context.Context) bool {
 			skipMachine[item.machineID] = true
 			remaining = true
 		} else {
-			o.recordOutboxFailure(ctx, pm, item, err)
+			if saveErr := o.recordOutboxFailure(ctx, pm, item, err); saveErr != nil {
+				skipMachine[item.machineID] = true
+				remaining = true
+				o.sessionReplayMu.Unlock()
+				continue
+			}
 			_, _ = o.st.db.Exec(`DELETE FROM sessions_outbox WHERE seq = ?`, item.seq)
 		}
+		o.sessionReplayMu.Unlock()
 	}
 	return remaining
 }
 
-func (o *Owner) recordOutboxFailure(ctx context.Context, pm *peer.Machine, item outboxRow, err error) {
+func (o *Owner) recordOutboxFailure(ctx context.Context, pm *peer.Machine, item outboxRow, err error) error {
 	// If an optimistic offline UpdateSession (e.g. Archive) was rejected because the
 	// remote session changed state (e.g. started running), reconcile from the machine
 	// immediately instead of leaving stale optimistic status or zeroing LastEventSeq.
 	if item.method == "UpdateSession" && pm != nil && item.sessionID != "" {
 		if remote, gErr := pm.Session.GetSession(ctx, &sessionv1.GetSessionRequest{SessionId: item.sessionID}); gErr == nil && remote.GetProjection().GetSession() != nil {
 			o.cacheSession(remote.Projection.Session, remote.Projection)
-			return
+			return nil
 		}
 	}
 	proj := o.cachedProjectionOnly(item.sessionID)
@@ -729,10 +763,10 @@ func (o *Owner) recordOutboxFailure(ctx context.Context, pm *peer.Machine, item 
 		sess = o.cachedSession(item.sessionID)
 	}
 	if sess == nil {
-		return
+		return nil
 	}
 	if sess.OfflineQueued && sess.Status == sessionv1.SessionStatus_SESSION_STATUS_CRASHED {
-		return
+		return nil
 	}
 	msg := fmt.Sprintf("%s was rejected by the machine: %s", item.method, connectMessage(err))
 	sess.Error = msg
@@ -751,7 +785,11 @@ func (o *Owner) recordOutboxFailure(ctx context.Context, pm *peer.Machine, item 
 	if proj != nil {
 		proj.Session = sess
 	}
+	if sess.GetOfflineQueued() && item.method == "StartSession" && sess.GetModelSelection().GetInstanceId() == "her" {
+		return o.failHerSessionStart(item, sess, proj)
+	}
 	o.cacheSession(sess, proj)
+	return nil
 }
 
 func connectMessage(err error) string {
@@ -765,26 +803,41 @@ func connectMessage(err error) string {
 func (o *Owner) replayOutboxItem(ctx context.Context, pm *peer.Machine, item outboxRow) error {
 	switch item.method {
 	case "StartSession":
+		if err := o.checkPendingSessionStart(item.commandID, item.machineID); err != nil {
+			return err
+		}
 		req := &sessionv1.StartSessionRequest{}
 		if err := proto.Unmarshal(item.payload, req); err != nil {
 			return err
 		}
-		if err := o.syncBlobsToRemote(ctx, pm, req.Attachments); err != nil {
+		if herStartWithAttachments(req) {
+			blobs, err := o.herStartBlobs(ctx, req.Attachments)
+			if err != nil {
+				return err
+			}
+			if err := o.syncHerStartBlobs(ctx, pm, req, blobs); err != nil {
+				return err
+			}
+		} else if err := o.syncBlobsToRemote(ctx, pm, req.Attachments); err != nil {
 			return err
 		}
 		res, err := pm.Session.StartSession(ctx, req)
 		if err != nil {
 			return err
 		}
-		realID := res.GetSession().GetSessionId()
-		if item.sessionID != "" && realID != "" && item.sessionID != realID {
-			o.rewriteOutboxSessionID(item.sessionID, realID)
-			o.removeCachedSession(item.sessionID)
+		if err := o.finishSessionStart(item.commandID, res); err != nil {
+			return connect.NewError(connect.CodeUnavailable, err)
 		}
-		if proj, gErr := pm.Session.GetSession(ctx, &sessionv1.GetSessionRequest{SessionId: realID}); gErr == nil {
+		realID := res.GetSession().GetSessionId()
+		if proj, gErr := pm.Session.GetSession(ctx, &sessionv1.GetSessionRequest{SessionId: realID}); gErr == nil &&
+			proj.GetProjection().GetSession() != nil {
 			o.cacheSession(proj.Projection.GetSession(), proj.Projection)
 		} else {
 			o.cacheSession(res.GetSession(), nil)
+		}
+		if item.sessionID != "" && realID != "" && item.sessionID != realID {
+			o.rewriteOutboxSessionID(item.sessionID, realID)
+			o.removeCachedSession(item.sessionID)
 		}
 		return nil
 
@@ -898,7 +951,13 @@ func (o *Owner) rewriteOutboxSessionID(oldID, newID string) {
 // Owner SessionServiceHandler Implementation
 
 func (s *ownerSessionService) ListProviders(ctx context.Context, req *sessionv1.ListProvidersRequest) (*sessionv1.ListProvidersResponse, error) {
-	o := s.o()
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, scoped := ctx.Value(sessionScope{}).(sessionScope); scoped && (req.MachineId == "" || req.ProjectId == "") {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("the execution machine and project are required"))
+	}
 	if eng, _ := o.localEngineFor(req.MachineId); eng != nil {
 		return eng.ListProviders(ctx, o.ownerPrincipal(), req.ProjectId, req.Refresh)
 	}
@@ -950,21 +1009,20 @@ func (s *ownerSessionService) RemoveProviderInstance(ctx context.Context, req *s
 }
 
 func (s *ownerSessionService) StartSession(ctx context.Context, req *sessionv1.StartSessionRequest) (*sessionv1.StartSessionResponse, error) {
-	o := s.o()
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if o.isSignedOut() {
+		return nil, errSignedOut
+	}
 	if req.CommandId == "" {
 		req.CommandId = "cmd_" + strings.ToLower(ulid.Make().String())
 	}
-	if eng, _ := o.localEngineFor(req.MachineId); eng != nil {
-		for _, r := range req.Attachments {
-			var name, mime string
-			var data []byte
-			if o.st.db.QueryRow(`SELECT name, mime_type, data FROM sessions_blobs WHERE sha256 = ?`, r.BlobSha256).Scan(&name, &mime, &data) == nil && len(data) > 0 {
-				_, _ = eng.Store().PutBlob(name, mime, data)
-			}
-		}
-		return eng.StartSession(ctx, o.ownerPrincipal(), req)
+	eng, targetMachine := o.localEngineFor(req.MachineId)
+	if targetMachine == "" {
+		targetMachine = req.MachineId
 	}
-	targetMachine := req.MachineId
 	if targetMachine == "" {
 		machines, _ := o.ListMachines(ctx)
 		if len(machines) > 0 {
@@ -974,17 +1032,56 @@ func (s *ownerSessionService) StartSession(ctx context.Context, req *sessionv1.S
 	if targetMachine == "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("no execution machine available"))
 	}
+	if herStartWithAttachments(req) && req.GetMachineId() == "" {
+		req = proto.CloneOf(req)
+		req.MachineId = targetMachine
+	}
+	if receipt, err := o.claimSessionStart(req, targetMachine); receipt != nil || err != nil {
+		return receipt, err
+	}
+	if eng != nil {
+		for _, r := range req.Attachments {
+			var name, mime string
+			var data []byte
+			if o.st.db.QueryRow(`SELECT name, mime_type, data FROM sessions_blobs WHERE sha256 = ?`, r.BlobSha256).Scan(&name, &mime, &data) == nil && len(data) > 0 {
+				_, _ = eng.Store().PutBlob(name, mime, data)
+			}
+		}
+		res, err := eng.StartSession(ctx, o.ownerPrincipal(), req)
+		if err == nil {
+			err = o.finishSessionStart(req.CommandId, res)
+		}
+		return res, err
+	}
+	var herBlobs []*sessionv1.UploadBlobRequest
+	if herStartWithAttachments(req) {
+		herBlobs, err = o.herStartBlobs(ctx, req.Attachments)
+		if err != nil {
+			return nil, err
+		}
+	}
 	pm, err := o.dialRemoteSessionMachine(ctx, targetMachine)
 	if err == nil {
-		if bErr := o.syncBlobsToRemote(ctx, pm, req.Attachments); bErr == nil {
+		var bErr error
+		if herBlobs != nil {
+			bErr = o.syncHerStartBlobs(ctx, pm, req, herBlobs)
+		} else {
+			bErr = o.syncBlobsToRemote(ctx, pm, req.Attachments)
+		}
+		if bErr == nil {
 			res, lErr := pm.Session.StartSession(ctx, req)
 			if lErr == nil {
+				if err := o.finishSessionStart(req.CommandId, res); err != nil {
+					return nil, connect.NewError(connect.CodeUnavailable, err)
+				}
 				o.cacheSession(res.GetSession(), nil)
 				return res, nil
 			}
 			if !isOfflineErr(lErr) {
 				return nil, lErr
 			}
+		} else if herBlobs != nil && !isOfflineErr(bErr) {
+			return nil, bErr
 		}
 	} else if !isOfflineErr(err) {
 		return nil, err
@@ -1054,15 +1151,11 @@ func (s *ownerSessionService) StartSession(ctx context.Context, req *sessionv1.S
 			CreatedAt:   now,
 		}},
 	}
-	if err := o.enqueueOutbox(req.CommandId, targetMachine, tempID, "StartSession", title, req); err != nil {
-		return nil, err
-	}
-	o.cacheSession(optSession, proj)
-	return &sessionv1.StartSessionResponse{
+	return o.queueSessionStart(req, &sessionv1.StartSessionResponse{
 		Session:       optSession,
 		InitialRun:    optRun,
 		QueuedOffline: true,
-	}, nil
+	}, proj)
 }
 
 func mergeCachedProjectionPage(existing, incoming *sessionv1.SessionProjection, beforeItemSeq uint64) *sessionv1.SessionProjection {
@@ -1147,7 +1240,38 @@ func mergeCachedProjectionPage(existing, incoming *sessionv1.SessionProjection, 
 }
 
 func (s *ownerSessionService) GetSession(ctx context.Context, req *sessionv1.GetSessionRequest) (*sessionv1.GetSessionResponse, error) {
-	o := s.o()
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, scoped := ctx.Value(sessionScope{}).(sessionScope)
+	inline, _ := ctx.Value(inlineQueueScope{}).(bool)
+	if scoped {
+		machine, id := req.GetMachineId(), req.GetSessionId()
+		if machine == "" || id == "" || !req.GetCompact() || req.GetItemLimit() == 0 ||
+			req.GetItemLimit() > 80 || !inline && req.GetBeforeItemSeq() == 0 ||
+			inline && (req.GetBeforeItemSeq() != 0 || req.GetCachedOnly()) {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("an exact session and bounded earlier page are required"))
+		}
+		row := o.cachedSession(id)
+		if engine, _ := o.localEngineFor(machine); engine != nil {
+			row, _ = engine.Store().Session(id)
+		}
+		if row.GetSessionId() != id || row.GetMachineId() != machine || !inline && row.GetOfflineQueued() {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the earlier page is no longer available for that session and machine"))
+		}
+	}
+	replacement, err := o.completedSessionStart(req.SessionId, req.MachineId)
+	if err != nil {
+		return nil, err
+	}
+	if replacement != "" {
+		if scoped {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the session changed"))
+		}
+		req = proto.CloneOf(req)
+		req.SessionId = replacement
+	}
 	shape := func(proj *sessionv1.SessionProjection) (*sessionv1.SessionProjection, bool) {
 		if proj == nil {
 			return nil, false
@@ -1170,7 +1294,11 @@ func (s *ownerSessionService) GetSession(ctx context.Context, req *sessionv1.Get
 				return &sessionv1.GetSessionResponse{Projection: shaped, HasEarlierItems: hasEarlier}, nil
 			}
 		}
-		if cached := o.cachedProjectionOnly(req.SessionId); cached != nil {
+		cached := o.cachedProjectionOnly(req.SessionId)
+		if cached == nil && replacement != "" {
+			cached = o.cachedProjection(req.SessionId)
+		}
+		if cached != nil {
 			shaped, hasEarlier := shape(cached)
 			return &sessionv1.GetSessionResponse{Projection: shaped, FromCache: true, HasEarlierItems: hasEarlier}, nil
 		}
@@ -1202,6 +1330,9 @@ func (s *ownerSessionService) GetSession(ctx context.Context, req *sessionv1.Get
 			return &sessionv1.GetSessionResponse{Projection: shaped, FromCache: true, HasEarlierItems: hasEarlier}, nil
 		}
 		return nil, err
+	}
+	if scoped && machineID != req.GetMachineId() {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the session machine changed"))
 	}
 	if eng != nil {
 		proj, err := eng.GetSession(ctx, o.ownerPrincipal(), req.SessionId)
@@ -1911,6 +2042,9 @@ func (s *ownerSessionService) StopBackgroundTask(ctx context.Context, req *sessi
 }
 
 func (s *ownerSessionService) ManageQueue(ctx context.Context, req *sessionv1.ManageQueueRequest) (*sessionv1.ManageQueueResponse, error) {
+	if inline, _ := ctx.Value(inlineQueueScope{}).(bool); inline {
+		return s.manageInlineQueue(ctx, req)
+	}
 	o := s.o()
 	if req.CommandId == "" {
 		req.CommandId = "cmd_" + strings.ToLower(ulid.Make().String())
@@ -2118,13 +2252,33 @@ func (o *Owner) applyOfflineQueueCache(req *sessionv1.ManageQueueRequest) (*sess
 }
 
 func (s *ownerSessionService) UpdateSession(ctx context.Context, req *sessionv1.UpdateSessionRequest) (*sessionv1.UpdateSessionResponse, error) {
-	o := s.o()
+	if req.GetArchiveReview() != "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("reviewed archive requires a live family operation"))
+	}
+	if mode, _ := ctx.Value(sessionModeScope{}).(bool); mode {
+		return s.updateSessionMode(ctx, req)
+	}
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_, scoped := ctx.Value(sessionScope{}).(sessionScope)
+	if scoped && (req.CommandId == "" || req.SessionId == "" || req.MachineId == "" ||
+		req.ModelSelection.GetInstanceId() == "" || req.ModelSelection.GetInstanceId() == "her" || req.ModelSelection.GetModel() == "" ||
+		!proto.Equal(req, &sessionv1.UpdateSessionRequest{
+			CommandId: req.CommandId, MachineId: req.MachineId, SessionId: req.SessionId, ModelSelection: req.ModelSelection,
+		})) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("only a coding model selection for the exact session may be changed"))
+	}
 	if req.CommandId == "" {
 		req.CommandId = "cmd_" + strings.ToLower(ulid.Make().String())
 	}
 	eng, machineID, err := o.resolveMachineForSession(ctx, req.SessionId)
 	if err != nil {
 		return nil, err
+	}
+	if scoped && req.MachineId != machineID {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("the session is not on the selected execution machine"))
 	}
 	if eng != nil {
 		return eng.UpdateSession(ctx, o.ownerPrincipal(), req)
@@ -2252,19 +2406,40 @@ func (s *ownerSessionService) RollbackCheckpoint(ctx context.Context, req *sessi
 }
 
 func (s *ownerSessionService) GetDiff(ctx context.Context, req *sessionv1.GetDiffRequest) (*sessionv1.GetDiffResponse, error) {
-	o := s.o()
-	eng, machineID, err := o.resolveMachineForSession(ctx, req.SessionId)
+	o, err := s.scopedOwner(ctx)
 	if err != nil {
 		return nil, err
 	}
+	_, scoped := ctx.Value(sessionScope{}).(sessionScope)
+	if scoped && (!screenID(req.GetMachineId(), 'm') || req.GetSessionId() == "" ||
+		req.GetTurn() != 0 || req.GetCheckpointId() != "" || req.GetStatOnly()) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("select an exact session and computer"))
+	}
+	eng, machineID, err := o.resolveMachineForSession(ctx, req.GetSessionId())
+	if err != nil {
+		return nil, err
+	}
+	changed := connect.NewError(connect.CodeFailedPrecondition, errors.New("the selected session or workspace changed"))
+	if scoped && (req.GetMachineId() != machineID || !s.currentFileReadOwner(ctx, o)) {
+		return nil, changed
+	}
+	var result *sessionv1.GetDiffResponse
 	if eng != nil {
-		return eng.GetDiff(ctx, o.ownerPrincipal(), req)
+		result, err = eng.GetDiff(ctx, o.ownerPrincipal(), req)
+	} else {
+		pm, dialErr := o.dialRemoteSessionMachine(ctx, machineID)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		if scoped && (pm.MachineID != machineID || !s.currentFileReadOwner(ctx, o)) {
+			return nil, changed
+		}
+		result, err = pm.Session.GetDiff(ctx, req)
 	}
-	pm, err := o.dialRemoteSessionMachine(ctx, machineID)
-	if err != nil {
-		return nil, err
+	if scoped && !s.currentFileReadOwner(ctx, o) {
+		return nil, changed
 	}
-	return pm.Session.GetDiff(ctx, req)
+	return result, err
 }
 
 func (s *ownerSessionService) ForkSession(ctx context.Context, req *sessionv1.ForkSessionRequest) (*sessionv1.ForkSessionResponse, error) {
@@ -2444,12 +2619,21 @@ func importProjectID(dir string, taken map[string]bool) string {
 
 func (s *ownerSessionService) DeleteSession(ctx context.Context, req *sessionv1.DeleteSessionRequest) (*sessionv1.DeleteSessionResponse, error) {
 	o := s.o()
+	if cached := o.cachedSession(req.SessionId); cached.GetOfflineQueued() {
+		if req.MachineId != "" && req.MachineId != cached.GetMachineId() {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("this queued session belongs to a different machine"))
+		}
+		return &sessionv1.DeleteSessionResponse{}, o.CancelQueuedSession(req.SessionId)
+	}
 	eng, machineID, err := o.resolveMachineForSession(ctx, req.SessionId)
 	if err != nil {
 		return nil, err
 	}
 	if eng != nil {
 		if err := eng.DeleteSession(ctx, o.ownerPrincipal(), req.SessionId); err != nil {
+			return nil, err
+		}
+		if err := o.forgetSessionStartReceipt(req.SessionId); err != nil {
 			return nil, err
 		}
 		o.removeCachedSession(req.SessionId)
@@ -2478,6 +2662,9 @@ func (s *ownerSessionService) DeleteSession(ctx context.Context, req *sessionv1.
 			}
 		}
 	}
+	if err := o.forgetSessionStartReceipt(req.SessionId); err != nil {
+		return nil, err
+	}
 	_, _ = o.st.db.Exec(`DELETE FROM sessions_outbox WHERE session_id = ?`, req.SessionId)
 	for _, sha := range cachedBlobs {
 		_, _ = o.st.db.Exec(`DELETE FROM sessions_blobs WHERE sha256 = ?`, sha)
@@ -2486,11 +2673,14 @@ func (s *ownerSessionService) DeleteSession(ctx context.Context, req *sessionv1.
 	return &sessionv1.DeleteSessionResponse{}, nil
 }
 
-func (s *ownerSessionService) UploadBlob(_ context.Context, req *sessionv1.UploadBlobRequest) (*sessionv1.UploadBlobResponse, error) {
+func (s *ownerSessionService) UploadBlob(ctx context.Context, req *sessionv1.UploadBlobRequest) (*sessionv1.UploadBlobResponse, error) {
 	if len(req.Data) > 64<<20 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("attachment exceeds 64 MiB limit"))
 	}
-	o := s.o()
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if eng, _ := o.localEngineFor(""); eng != nil {
 		ref, err := eng.Store().PutBlob(req.Name, req.MimeType, req.Data)
 		if err == nil {
@@ -2507,7 +2697,7 @@ func (s *ownerSessionService) UploadBlob(_ context.Context, req *sessionv1.Uploa
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	_, err := o.st.db.Exec(
+	_, err = o.st.db.Exec(
 		`INSERT OR IGNORE INTO sessions_blobs(sha256, name, mime_type, data, created_at) VALUES(?, ?, ?, ?, ?)`,
 		digest, name, mime, req.Data, time.Now().UnixMilli(),
 	)
@@ -2524,7 +2714,26 @@ func (s *ownerSessionService) UploadBlob(_ context.Context, req *sessionv1.Uploa
 	}, nil
 }
 
+type downloadBlobResponseLimitKey struct{}
+
+// WithDownloadBlobResponseLimit bounds bytes before the local handler encodes a blob for a memory-constrained caller.
+func WithDownloadBlobResponseLimit(ctx context.Context, maxBytes int) context.Context {
+	return context.WithValue(ctx, downloadBlobResponseLimitKey{}, maxBytes)
+}
+
 func (s *ownerSessionService) DownloadBlob(ctx context.Context, req *sessionv1.DownloadBlobRequest) (*sessionv1.DownloadBlobResponse, error) {
+	if scoped, _ := ctx.Value(attachmentImageScope{}).(bool); scoped {
+		return s.downloadAttachmentImage(ctx, req)
+	}
+	res, err := s.downloadBlob(ctx, req)
+	if limit, ok := ctx.Value(downloadBlobResponseLimitKey{}).(int); err == nil && ok &&
+		(len(res.GetData()) > limit || len(res.GetName()) > 4096 || len(res.GetMimeType()) > 256) {
+		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("attachment response exceeds the download limit"))
+	}
+	return res, err
+}
+
+func (s *ownerSessionService) downloadBlob(ctx context.Context, req *sessionv1.DownloadBlobRequest) (*sessionv1.DownloadBlobResponse, error) {
 	o := s.o()
 	readLocalBlob := func(eng *kernel.Engine) (*sessionv1.DownloadBlobResponse, bool, error) {
 		if _, _, _, ok := kernel.ParseTurnItemBlobKey(req.BlobSha256); ok {
@@ -2654,6 +2863,9 @@ func (s *ownerSessionService) RunCommand(ctx context.Context, req *sessionv1.Run
 }
 
 func (s *ownerSessionService) RefreshGitStatus(ctx context.Context, req *sessionv1.RefreshGitStatusRequest) (*sessionv1.RefreshGitStatusResponse, error) {
+	if _, scoped := ctx.Value(sessionScope{}).(sessionScope); scoped {
+		return s.refreshScopedSessionGit(ctx, req)
+	}
 	o := s.o()
 	remoteTimeout := 5 * time.Second
 	if req.GetSyncRemote() {
@@ -2809,7 +3021,19 @@ func (s *ownerSessionService) RefreshGitStatus(ctx context.Context, req *session
 }
 
 func (s *ownerSessionService) ResolvePullRequests(ctx context.Context, req *sessionv1.ResolvePullRequestsRequest) (*sessionv1.ResolvePullRequestsResponse, error) {
-	o := s.o()
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, scoped := ctx.Value(sessionScope{}).(sessionScope); scoped {
+		if req.GetSessionId() == "" || req.GetMachineId() == "" || len(req.GetRefs()) != 1 {
+			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("the session, machine, and pull request are required"))
+		}
+		_, mid, err := o.resolveMachineForSession(ctx, req.GetSessionId())
+		if err != nil || mid != req.GetMachineId() {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("the session machine changed"))
+		}
+	}
 	if eng, _ := o.localEngineFor(""); eng != nil {
 		res, err := eng.ResolvePullRequests(ctx, o.ownerPrincipal(), req)
 		if err == nil {

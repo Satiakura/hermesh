@@ -153,6 +153,7 @@ pub(crate) async fn execute_batch(
                     mode: proposed_mode,
                     grants: proposed_grants,
                     own_browser,
+                    builtin_browser_step: authorities.iter().any(|authority| matches!(authority, Authority::UserStep { own: false, .. })),
                 };
                 match request_approval(session, task, &call, summary, reason, proposal).await {
                     Approval::Granted => {
@@ -302,6 +303,7 @@ struct Proposal {
     mode: Option<PermissionMode>,
     grants: Vec<SiteGrant>,
     own_browser: bool,
+    builtin_browser_step: bool,
 }
 
 async fn request_approval(
@@ -323,10 +325,14 @@ async fn request_approval(
     }
     let (tx, rx) = oneshot::channel();
     session.state.lock().pending_approvals.insert(call.id.clone(), tx);
+    let args = call.arguments.to_value();
+    let browser_wait = proposal.builtin_browser_step.then(|| {
+        crate::browser::bind_live_wait(&session.tool_state, &call.id, &call.name, &args)
+    }).flatten();
     session.emit(EventMsg::ApprovalRequested {
         call_id: call.id.clone(),
         name: call.name.clone(),
-        args: call.arguments.to_value(),
+        args,
         summary,
         reason,
         proposed_rule: proposal.rule.clone(),
@@ -338,6 +344,7 @@ async fn request_approval(
         decision = rx => decision.unwrap_or(ApprovalDecision::Abort),
         _ = task.cancel.cancelled() => ApprovalDecision::Abort,
     };
+    drop(browser_wait);
     session.state.lock().pending_approvals.remove(&call.id);
     session.emit(EventMsg::ApprovalResolved {
         call_id: call.id.clone(),

@@ -1,0 +1,9 @@
+/.gradle/
+/build/
+/.test-bin/
+/*/build/
+/local.properties
+/app/google-services.json
+/app/libs/hermesh-mobile.aar
+*.jks
+*.keystore

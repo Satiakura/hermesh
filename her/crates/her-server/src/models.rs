@@ -141,6 +141,9 @@ impl Server {
     /// `models/refresh`: asks providers for their lists now; failures show in `listing.error`.
     pub async fn refresh_models(&self, params: ModelsRefreshParams) -> Result<ModelsRefreshResult, RpcError> {
         let llm = self.0.llm.clone();
+        if params.exact && (params.provider.is_none() || params.catalog) {
+            return Err(RpcError::invalid_params("an exact model list refresh requires one provider"));
+        }
         let targets: Vec<String> = match &params.provider {
             Some(id) => {
                 let provider = llm
@@ -151,7 +154,15 @@ impl Server {
                         "provider '{id}' is an account connection; use connections/models"
                     )));
                 }
-                vec![provider.listing.from.clone().unwrap_or_else(|| id.clone())]
+                if params.exact {
+                    if !provider.supports_exact_list() ||
+                        matches!(provider.auth.status(id), her_llm::AuthStatus::Missing(_)) {
+                        return Err(RpcError::invalid_params("the selected provider does not have a configured model list"));
+                    }
+                    vec![id.to_owned()]
+                } else {
+                    vec![provider.listing.from.clone().unwrap_or_else(|| id.clone())]
+                }
             }
             None => her_core::models::refreshable(&llm),
         };
@@ -162,7 +173,7 @@ impl Server {
                 Err(e) => tracing::warn!("model catalog refresh failed: {}", e.message),
             }
         }
-        changed |= self.refresh_lists(targets).await;
+        changed |= self.refresh_lists(targets, params.exact).await;
         if changed {
             self.models_changed();
         }
@@ -294,7 +305,7 @@ impl Server {
     }
 
     /// Refreshes the given providers' lists, a few at a time. Returns whether any changed.
-    async fn refresh_lists(&self, ids: Vec<String>) -> bool {
+    async fn refresh_lists(&self, ids: Vec<String>, exact: bool) -> bool {
         let upkeep = &self.0.model_upkeep;
         let ids: Vec<String> = ids.into_iter().filter(|id| upkeep.refreshing.lock().insert(id.clone())).collect();
         if ids.is_empty() {
@@ -306,7 +317,8 @@ impl Server {
             .map(|id| {
                 let llm = llm.clone();
                 async move {
-                    let changed = match llm.refresh_list(&id, None).await {
+                    let result = if exact { llm.refresh_list_exact(&id).await } else { llm.refresh_list(&id, None).await };
+                    let changed = match result {
                         Ok(refresh) => refresh.changed,
                         Err(error) => {
                             tracing::info!(provider = %id, "model list refresh failed: {}", error.message);
@@ -417,6 +429,7 @@ impl Server {
                 let now = her_llm::credentials::changes_elsewhere();
                 if now != seen {
                     seen = now;
+                    inner.llm.directory().invalidate();
                     Server(inner).models_changed();
                 }
             }
@@ -482,7 +495,7 @@ impl Server {
             })
             .map(|p| p.id)
             .collect();
-        changed |= self.refresh_lists(due).await;
+        changed |= self.refresh_lists(due, false).await;
         // Account connections' catalogs, on the same schedule; they publish their own changes.
         self.0.connections.refresh_stale_catalogs(Duration::from_secs(MAX_AGE_SECS as u64)).await;
         if changed {

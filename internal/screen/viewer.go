@@ -661,6 +661,23 @@ func (v *Viewer) Send(move bool, input []byte) error {
 	return dc.Send(input)
 }
 
+// SendInteractive passes one authenticated mobile input without letting SCTP
+// accumulate stale keyboard, clipboard or pointer events during a slowdown.
+func (v *Viewer) SendInteractive(move bool, input []byte) error {
+	dc := v.input
+	var limit uint64 = 128 << 10
+	if move {
+		dc, limit = v.pointer, 8<<10
+	}
+	if !v.Connected() || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return errors.New("remote input is disconnected")
+	}
+	if dc.BufferedAmount()+uint64(len(input)) > limit {
+		return errors.New("remote input is congested")
+	}
+	return dc.Send(input)
+}
+
 // RequestKeyframe asks the machine for a frame that needs none before it:
 // whatever shows the frames lost its place.
 func (v *Viewer) RequestKeyframe() {

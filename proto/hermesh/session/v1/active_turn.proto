@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package hermesh.session.v1;
+
+import "google/protobuf/timestamp.proto";
+import "hermesh/options/v1/options.proto";
+import "hermesh/session/v1/session.proto";
+
+// Owner-device actions that must be accepted by the selected live run. They
+// have no legacy or offline equivalent.
+service ActiveTurnService {
+  rpc CheckInterruptAndDispatch(InterruptAndDispatchTarget) returns (InterruptAndDispatchTarget) {
+    option (hermesh.options.v1.access) = ACCESS_READ;
+  }
+  rpc InterruptAndDispatch(InterruptAndDispatchRequest) returns (InterruptAndDispatchResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  rpc CheckStopBackgroundTask(ExactBackgroundTaskTarget) returns (ExactBackgroundTaskTarget) {
+    option (hermesh.options.v1.access) = ACCESS_READ;
+  }
+  rpc StopExactBackgroundTask(StopExactBackgroundTaskRequest) returns (StopExactBackgroundTaskResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  // Continue the reviewed failed turn using a vetted alternative, without
+  // replaying the original user message or taking composer input.
+  rpc RecoverCodingTurn(RecoverCodingTurnRequest) returns (DispatchMessageResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  rpc AnswerQuickCodingQuestion(AnswerQuickCodingQuestionRequest) returns (RespondRuntimeRequestResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  // Submit or decline an entire ordinary question in the current coding turn.
+  rpc AnswerCodingQuestion(AnswerCodingQuestionRequest) returns (RespondRuntimeRequestResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+  // Approve the exact reviewed parked plan and start its continuation.
+  rpc ApproveCodingPlan(ApproveCodingPlanRequest) returns (RespondRuntimeRequestResponse) {
+    option (hermesh.options.v1.access) = ACCESS_WRITE;
+  }
+}
+
+message QuickCodingQuestionTarget {
+  string machine_id = 1;
+  string session_id = 2;
+  string run_id = 3;
+  string request_id = 4;
+  string item_id = 5;
+}
+
+// Select exactly one displayed label of the current live non-secret question.
+message AnswerQuickCodingQuestionRequest {
+  QuickCodingQuestionTarget target = 1;
+  string option_label = 2;
+}
+
+message CodingQuestionAnswer {
+  repeated string selected_options = 1;
+  string custom_text = 2;
+}
+
+message AnswerCodingQuestionRequest {
+  string command_id = 1;
+  string machine_id = 2;
+  string session_id = 3;
+  string run_id = 4;
+  string request_id = 5;
+  map<string, CodingQuestionAnswer> answers = 6;
+  bool decline = 7;
+  // The user reviewed a parked request and explicitly chose to resume it.
+  // Omitted for a live waiter; the host never converts between the two.
+  bool resume_turn = 8;
+}
+
+message ApproveCodingPlanRequest {
+  string command_id = 1;
+  string machine_id = 2;
+  string session_id = 3;
+  string run_id = 4;
+  string request_id = 5;
+  // SHA-256 of UTF-8 (plan_id + NUL + title + NUL + markdown), lowercase hex.
+  string expected_plan_sha256 = 6;
+}
+
+message RecoverCodingTurnRequest {
+  string machine_id = 1;
+  string session_id = 2;
+  string failed_run_id = 3;
+  string locale = 4;
+  // Explicit instance and model, with no caller-supplied options.
+  ModelSelection model_selection = 5;
+  FailureKind expected_failure_kind = 6;
+}
+
+message InterruptAndDispatchTarget {
+  string machine_id = 1;
+  string session_id = 2;
+  string run_id = 3;
+}
+
+message InterruptAndDispatchRequest {
+  InterruptAndDispatchTarget target = 1;
+  string command_id = 2;
+  string text = 3;
+  repeated AttachmentRef attachments = 4;
+  repeated MessageQuote quotes = 5;
+  string locale = 6;
+}
+
+// The machine has accepted the new message as the first follow-up to the
+// selected run. This does not report that the new run has already begun.
+message InterruptAndDispatchResponse {
+  InterruptAndDispatchTarget target = 1;
+  Session session = 2;
+  Run run = 3;
+}
+
+message ExactBackgroundTaskTarget {
+  string machine_id = 1;
+  string session_id = 2;
+  string task_id = 3;
+  string run_id = 4;
+  string item_id = 5;
+  // Derived by Check from the exact task's originating run. Required on Stop.
+  string provider_session_id = 6;
+  google.protobuf.Timestamp started_at = 7;
+}
+
+message StopExactBackgroundTaskRequest {
+  ExactBackgroundTaskTarget target = 1;
+  string command_id = 2;
+}
+
+// The provider acknowledged one stop request. The task's terminal state is
+// reported separately by the normal session event stream.
+message StopExactBackgroundTaskResponse {
+  ExactBackgroundTaskTarget target = 1;
+  bool stop_requested = 2;
+}

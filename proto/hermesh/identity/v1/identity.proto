@@ -75,8 +75,14 @@ message OwnerDeviceCert {
   google.protobuf.Timestamp issued_at = 4;
 }
 
-// A trusted device (an iPhone) asks to be notified while its app is not
-// running: where (an APNs token) and how to seal notices so only it can
+enum PushPlatform {
+  // Existing registrations have no platform field and still use APNs.
+  PUSH_PLATFORM_UNSPECIFIED = 0;
+  PUSH_PLATFORM_FCM = 1;
+}
+
+// A trusted device asks to be notified while its app is not
+// running: where (a push token) and how to seal notices so only it can
 // read them. Signed by the device's own device key, which its
 // OwnerDeviceCert certifies, so the relay can neither redirect notices to
 // another key nor read them; it learns only the token.
@@ -84,9 +90,9 @@ message PushRegistration {
   string owner_id = 1;
   // SPKI DER of the device key that signs this.
   bytes device_public_key = 2;
-  // The APNs device token, hex.
+  // The APNs device token (hex) or the FCM registration token.
   string token = 3;
-  // The APNs environment the app was built for: "production" or "development".
+  // For APNs: "production" or "development". Empty for FCM.
   string environment = 4;
   // An X25519 public key (32 bytes). Notices are HPKE-sealed to it:
   // DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM, info
@@ -96,6 +102,7 @@ message PushRegistration {
   // come: "question", "failure", "turn_done".
   repeated string kinds = 6;
   google.protobuf.Timestamp issued_at = 7;
+  PushPlatform platform = 8;
 }
 
 enum PairingKind {

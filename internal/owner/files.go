@@ -179,6 +179,9 @@ func (o *Owner) sessionTurnStamp(sessionID string) string {
 }
 
 func (s *ownerSessionService) ResolveFiles(ctx context.Context, req *sessionv1.ResolveFilesRequest) (*sessionv1.ResolveFilesResponse, error) {
+	if replyImageScoped(ctx) {
+		return s.resolveReplyImage(ctx, req)
+	}
 	o := s.o()
 	joined := strings.Join(req.Paths, "\x01")
 	key := func(m string) string { return filesKey("resolve", m, req.SessionId, req.RunId, joined) }
@@ -221,6 +224,9 @@ func (s *ownerSessionService) ListFiles(ctx context.Context, req *sessionv1.List
 }
 
 func (s *ownerSessionService) ReadFile(ctx context.Context, req *sessionv1.ReadFileRequest) (*sessionv1.ReadFileResponse, error) {
+	if replyImageScoped(ctx) {
+		return s.readReplyImage(ctx, req)
+	}
 	o := s.o()
 	key := func(m string) string { return filesKey("read", m, req.SessionId, req.RunId, req.Path) }
 	stamp := o.sessionTurnStamp(req.SessionId)
@@ -250,7 +256,10 @@ func (s *ownerSessionService) ReadFile(ctx context.Context, req *sessionv1.ReadF
 }
 
 func (s *ownerSessionService) ReadFileBytes(ctx context.Context, req *sessionv1.ReadFileBytesRequest) (*sessionv1.ReadFileBytesResponse, error) {
-	o := s.o()
+	o, err := s.scopedOwner(ctx)
+	if err != nil {
+		return nil, err
+	}
 	key := func(m string) string {
 		return filesKey("bytes", m, req.SessionId, req.RunId, req.Path, fmt.Sprintf("%d+%d", req.Offset, req.Length))
 	}

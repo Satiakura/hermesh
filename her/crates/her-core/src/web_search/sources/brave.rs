@@ -83,12 +83,14 @@ impl Adapter for Brave {
     }
 
     async fn search(&self, request: &SearchRequest, net: &Net) -> Result<Found, SearchError> {
+        let mut token = reqwest::header::HeaderValue::from_str(net.key.as_deref().unwrap_or_default()).map_err(|_| SearchError::Auth)?;
+        token.set_sensitive(true);
         let call = net
             .http
             .get(format!("{}/res/v1/web/search", net.endpoint))
             .query(&parameters(request))
             .header("Accept", "application/json")
-            .header("X-Subscription-Token", net.key.as_deref().unwrap_or_default());
+            .header("X-Subscription-Token", token);
         Ok(Found { hits: parse(&json_answer(call).await?)?, recency_applied: true })
     }
 }

@@ -3110,28 +3110,29 @@ impl BrowserSession {
 
     // ---- Remote Live View (Screencast + Input) ----
 
-    /// Starts streaming JPEG frames from `tab` (or the current tab) for remote interactive takeover.
-    /// Returns `(tab_id, initial_url, initial_title, frame_receiver)`.
+    /// Starts streaming JPEG frames from the exact tab reserved by the caller.
     pub async fn start_live_view(
         &self,
-        tab: Option<&str>,
+        tab: &Tab,
         max_width: u32,
         max_height: u32,
         quality: u8,
-    ) -> Result<(String, String, String, tokio::sync::mpsc::Receiver<crate::router::ScreencastFrame>), BrowserError> {
-        let tab = self.resolve_tab(tab)?;
-        if self.sensitive_active(&tab).is_some() && !self.live_tabs.lock().contains(&tab.id) {
+    ) -> Result<(String, String, tokio::sync::mpsc::Receiver<crate::router::ScreencastFrame>), BrowserError> {
+        if tab.is_closed() {
+            return Err(BrowserError::failed("This browser tab is closed."));
+        }
+        if self.sensitive_active(tab).is_some() {
             return Err(BrowserError::failed(
                 "Live View cannot start while a sensitive sign-in card is active on this tab.",
             ));
         }
-        self.activate(&tab).await;
         let (tx, rx) = tokio::sync::mpsc::channel(2);
-        self.browser.router.set_screencast(tab.session.clone(), tx);
-        let inserted = self.live_tabs.lock().insert(tab.id.clone());
-        if inserted {
-            self.browser.router.pin();
+        if !self.browser.router.reserve_screencast(tab.session.clone(), tx) {
+            return Err(BrowserError::failed("Live View is already open on this tab."));
         }
+        self.live_tabs.lock().insert(tab.id.clone());
+        self.browser.router.pin();
+        self.activate(tab).await;
         let params = json!({
             "format": "jpeg",
             "quality": quality.clamp(30, 95),
@@ -3140,39 +3141,38 @@ impl BrowserSession {
             "everyNthFrame": 2,
         });
         if let Err(err) = self.conn().send(Some(&tab.session), "Page.startScreencast", params).await {
+            self.live_tabs.lock().remove(&tab.id);
+            self.browser.router.unpin();
             self.browser.router.clear_screencast(&tab.session);
-            if inserted {
-                self.live_tabs.lock().remove(&tab.id);
-                self.browser.router.unpin();
-            }
             return Err(err.into());
         }
         let (url, title) = {
             let s = tab.state.lock();
             (s.url.clone(), s.title.clone())
         };
-        Ok((tab.id.clone(), url, title, rx))
+        Ok((url, title, rx))
     }
 
     /// Stops an active Live View stream on `tab` and releases the observation isolation lock.
-    pub async fn stop_live_view(&self, tab: Option<&str>) {
-        let Ok(tab) = self.resolve_tab(tab) else {
-            return;
+    pub async fn stop_live_view(&self, tab: &Tab) -> Result<(), BrowserError> {
+        let stopped = if tab.is_closed() {
+            Ok(())
+        } else {
+            self.conn()
+                .send_with_timeout(Some(&tab.session), "Page.stopScreencast", json!({}), Duration::from_secs(2))
+                .await
+                .map(|_| ())
         };
-        self.browser.router.clear_screencast(&tab.session);
-        let _ = self
-            .conn()
-            .send_with_timeout(Some(&tab.session), "Page.stopScreencast", json!({}), Duration::from_secs(2))
-            .await;
         if self.live_tabs.lock().remove(&tab.id) {
             self.browser.router.unpin();
         }
+        self.browser.router.clear_screencast(&tab.session);
+        stopped.map_err(Into::into)
     }
 
     /// Dispatches one remote user mouse, wheel, or keyboard event into an active Live View tab.
-    pub async fn dispatch_live_input(&self, tab: Option<&str>, event: LiveInput) -> Result<(), BrowserError> {
-        let tab = self.resolve_tab(tab)?;
-        if !self.live_tabs.lock().contains(&tab.id) {
+    pub async fn dispatch_live_input(&self, tab: &Tab, event: LiveInput) -> Result<(), BrowserError> {
+        if tab.is_closed() || !self.live_tabs.lock().contains(&tab.id) {
             return Err(BrowserError::failed("Live View is not active on this tab."));
         }
         let s = Some(tab.session.as_str());

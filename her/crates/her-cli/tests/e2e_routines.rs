@@ -597,6 +597,78 @@ async fn a_deleted_routines_run_still_opens_from_the_chat() {
     assert_eq!(kind(&err), "routine_not_found");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_scheduled_task_removal_preserves_history_and_never_stops_a_run() {
+    let env = TestEnv::new("bypass-permissions", "").await;
+    let (_child, client, incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    native_init(&client).await;
+    let mut wire = route(incoming);
+    let schema = SchemaCheck::new(&["BotRoutineDeleteReview", "BotRoutineDeleteReceipt"]);
+    let bot = the_bot(&client).await;
+    let session = open(&client, &bot).await;
+    let id = make(&mut wire, &client, &session, &bot, "Review notes", "in 12h", "slow:600").await;
+    let sibling = make(&mut wire, &client, &session, &bot, "Keep this task", "in 12h", "say:NOTHING_TO_REPORT").await;
+    let other = client.request("bots/create", json!({"name": "Other assistant", "avatar": {"kind": "mono", "hue": "teal"}})).await.unwrap();
+    let other = other["bot"]["id"].as_str().unwrap();
+    let selected = json!({"bot_id": bot, "routine_id": id});
+    let first = client.request("bots/routine_delete_prepare", selected.clone()).await.unwrap();
+    schema.check("BotRoutineDeleteReview", &first);
+    assert_eq!(first["name"], "Review notes");
+    assert_eq!(first["state"], "active");
+    assert_eq!(first["bot_id"], bot);
+    assert_eq!(first["routine_id"], id);
+    assert_eq!(first["digest"].as_str().unwrap().len(), 64);
+    let commit = |digest: &Value| json!({"bot_id": bot, "routine_id": id, "digest": digest});
+    let mut wrong = json!({"bot_id": other, "routine_id": id, "digest": first["digest"]});
+    let err = client.request("bots/routine_delete_commit", wrong.clone()).await.unwrap_err();
+    assert_eq!((err.code, kind(&err).as_str()), (-32043, "routine_not_found"));
+    wrong["bot_id"] = json!(bot);
+    wrong["routine_id"] = json!(sibling);
+    let err = client.request("bots/routine_delete_commit", wrong).await.unwrap_err();
+    assert_eq!(err.code, -32602);
+    assert_eq!(client.request("bots/routine_delete_prepare", selected.clone()).await.unwrap(), first, "a review is read-only");
+
+    // Pause then resume: even a definition returned to the same displayed state requires new review.
+    for enabled in [false, true] {
+        client.request("bots/routine_set_enabled", json!({"bot_id": bot, "routine_id": id, "enabled": enabled})).await.unwrap();
+        let err = client.request("bots/routine_delete_commit", commit(&first["digest"])).await.unwrap_err();
+        assert_eq!(err.code, -32602, "{err:?}");
+    }
+    let before_run = client.request("bots/routine_delete_prepare", selected.clone()).await.unwrap();
+    assert_ne!(before_run["digest"], first["digest"]);
+    client.request("bots/routine_run_now", selected.clone()).await.unwrap();
+    until_row(&mut wire, &bot, |b| routine(b, &id)["running"] == true).await;
+    let denied = client.request("bots/routine_delete_prepare", selected.clone()).await.unwrap_err();
+    assert_eq!((denied.code, kind(&denied).as_str()), (-32044, "routine_busy"));
+    let denied = client.request("bots/routine_delete_commit", commit(&before_run["digest"])).await.unwrap_err();
+    assert_eq!((denied.code, kind(&denied).as_str()), (-32044, "routine_busy"));
+    let running = client.request("bots/routine_runs", selected.clone()).await.unwrap();
+    let run = running["runs"][0]["id"].as_str().unwrap();
+    assert!(running["runs"][0].get("outcome").is_none(), "remove stopped the running task");
+    assert_eq!(client.request("bots/routine", selected.clone()).await.unwrap()["routine"]["summary"]["running"], true);
+
+    // Stop the isolated fixture explicitly. Its finished record is retained by removal.
+    client.request("bots/routine_stop", selected.clone()).await.unwrap();
+    until_row(&mut wire, &bot, |b| routine(b, &id)["last_run"]["outcome"] == "interrupted").await;
+    let run_params = json!({"bot_id": bot, "routine_id": id, "run_id": run});
+    let history = client.request("bots/routine_run", run_params.clone()).await.unwrap();
+    assert_eq!(history["run"]["outcome"], "interrupted");
+    let stale_run = client.request("bots/routine_delete_commit", commit(&before_run["digest"])).await.unwrap_err();
+    assert_eq!(stale_run.code, -32602, "the run must invalidate the review even though the task is idle again");
+    let fresh = client.request("bots/routine_delete_prepare", selected.clone()).await.unwrap();
+    let removed = client.request("bots/routine_delete_commit", commit(&fresh["digest"])).await.unwrap();
+    schema.check("BotRoutineDeleteReceipt", &removed);
+    assert_eq!(removed, json!({"bot_id": bot, "routine_id": id, "digest": fresh["digest"], "removed": true}));
+    let row = until_row(&mut wire, &bot, |b| routine(b, &id).is_null()).await;
+    assert_eq!(routine(&row, &sibling)["state"], "active");
+    let missing = client.request("bots/routine_delete_prepare", selected).await.unwrap_err();
+    assert_eq!((missing.code, kind(&missing).as_str()), (-32043, "routine_not_found"));
+    let retained = client.request("bots/routine_run", run_params).await.unwrap();
+    assert_eq!(retained["routine_deleted"], true);
+    assert_eq!(retained["run"], history["run"]);
+    assert_eq!(retained["transcript"], history["transcript"]);
+}
+
 /// A new conversation keeps its bot's routines; a deleted bot takes them along.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn routines_belong_to_the_bot_not_the_conversation() {

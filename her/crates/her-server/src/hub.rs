@@ -2,12 +2,15 @@
 //! operations for that session. It never waits on a connection.
 
 use her_core::Kernel;
+use her_core::kernel::PermissionModeCheckError;
+use her_core::kernel::ReviewedClose;
 use her_core::skills::SkillRef;
 use her_llm::Timestamp;
 use her_protocol::ApprovalDecision;
 use her_protocol::Event;
 use her_protocol::EventMsg;
 use her_protocol::Op;
+use her_protocol::PermissionMode;
 use her_protocol::api::DetachReason;
 use her_protocol::api::EventClass;
 use her_protocol::api::EventFilter;
@@ -16,7 +19,11 @@ use her_protocol::api::SessionInfo;
 use her_protocol::api::SessionSnapshot;
 use her_protocol::api::TranscriptItem;
 use her_protocol::api::TranscriptPage;
+use her_protocol::api::error_code;
+use her_protocol::bot::BotClearReview;
+use her_protocol::card::CardsMobileManualReview;
 use her_rpc::RpcError;
+use ring::{hmac, rand};
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -108,6 +115,17 @@ pub(crate) enum HubCmd {
         require_idle: bool,
         respond: OpResponder,
     },
+    PermissionMode {
+        conn: ConnHandle,
+        expected: Option<PermissionMode>,
+        reply: oneshot::Sender<Result<PermissionMode, RpcError>>,
+    },
+    AgentStopExact {
+        conn: ConnHandle,
+        agent: String,
+        task: String,
+        reply: oneshot::Sender<Result<(), RpcError>>,
+    },
     History {
         before: String,
         limit: usize,
@@ -147,6 +165,10 @@ pub(crate) enum HubCmd {
     ConnGone {
         conn: ConnId,
     },
+    BrowserLiveAttachment {
+        conn: ConnId,
+        reply: oneshot::Sender<Option<tokio_util::sync::CancellationToken>>,
+    },
     /// A metadata operation (title, archive) from the server, which needs no attached connection.
     Meta {
         op: Op,
@@ -160,6 +182,16 @@ pub(crate) enum HubCmd {
     Routines { text: String },
     /// A bot's conversation: its memory changed from outside; the prompt takes it now.
     Memory,
+    HoldMemory { active: Arc<()>, ready: oneshot::Sender<bool>, released: oneshot::Receiver<()> },
+    ReviewClear {
+        bot: String,
+        reply: oneshot::Sender<Result<BotClearReview, RpcError>>,
+    },
+    CommitClear {
+        bot: String,
+        digest: String,
+        reply: oneshot::Sender<Result<SessionInfo, RpcError>>,
+    },
     /// A bot's conversation: starts a routine's run (routine-design §7.2). `None` when the
     /// session is closing, so another attempt can load it again.
     StartRun {
@@ -181,6 +213,13 @@ pub(crate) enum HubCmd {
     Cards {
         card_id: String,
         reply: oneshot::Sender<Option<Arc<her_core::cards::Cards>>>,
+    },
+    /// A read or guarded decline of an already shown web fill card on this attachment.
+    MobileManualCard {
+        conn: ConnHandle,
+        card: String,
+        digest: Option<String>,
+        reply: oneshot::Sender<Result<CardsMobileManualReview, RpcError>>,
     },
     /// The conversation's live bound browser session for a `site_login` card (`own == true` for local Chrome).
     SiteLoginBrowser {
@@ -334,6 +373,8 @@ impl HubHandle {
 struct Subscriber {
     conn: ConnHandle,
     filter: EventFilter,
+    manual_scope: u64,
+    browser_live: Option<tokio_util::sync::DropGuard>,
 }
 
 struct Hub {
@@ -349,6 +390,7 @@ struct Hub {
     idle_after: Option<Duration>,
     idle_deadline: Option<tokio::time::Instant>,
     closing: bool,
+    memory_held: Weak<()>,
     close_reason: DetachReason,
     close_waiters: Vec<oneshot::Sender<()>>,
     /// Called with the session's last summary once it is closed.
@@ -444,6 +486,7 @@ pub(crate) fn spawn(
         idle_after,
         idle_deadline: None,
         closing: false,
+        memory_held: Weak::new(),
         close_reason: DetachReason::Closed,
         close_waiters: Vec::new(),
         on_exit: Some(on_exit),
@@ -493,7 +536,7 @@ impl Hub {
                     None => break,
                 },
                 cmd = self.control.recv(), if self.control_open => match cmd {
-                    Some(cmd) => self.handle(*cmd),
+                    Some(cmd) => self.handle(*cmd).await,
                     None => {
                         self.control_open = false;
                         self.begin_close(None);
@@ -700,15 +743,18 @@ impl Hub {
             }));
         }
         self.subscribers.retain(|s| s.conn.id != req.conn.id);
+        static NEXT_MANUAL_SCOPE: AtomicU64 = AtomicU64::new(1);
         self.subscribers.push(Subscriber {
             conn: req.conn,
             filter: req.filter,
+            manual_scope: NEXT_MANUAL_SCOPE.fetch_add(1, Ordering::Relaxed),
+            browser_live: None,
         });
         self.count_attached();
         self.update_idle();
     }
 
-    fn handle(&mut self, cmd: HubCmd) {
+    async fn handle(&mut self, cmd: HubCmd) {
         match cmd {
             HubCmd::Attach(req) => self.attach(req),
             HubCmd::Detach { conn, respond } => {
@@ -727,6 +773,18 @@ impl Hub {
             } => {
                 let result = self.submit(conn.id, op, require_idle);
                 conn.queue.push_all(respond(result));
+            }
+            HubCmd::PermissionMode { conn, expected, mut reply } => {
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => {},
+                    result = self.permission_mode(&conn, expected) => { let _ = reply.send(result); }
+                }
+            }
+            HubCmd::AgentStopExact { conn, agent, task, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.stop_exact_agent_task(&conn, &agent, &task));
+                }
             }
             // The user asked for it from the extension, which attaches to no session.
             HubCmd::FromExtension { op } => {
@@ -771,6 +829,15 @@ impl Hub {
                 self.count_attached();
                 self.update_idle();
             }
+            HubCmd::BrowserLiveAttachment { conn, reply } => {
+                let attachment = self.subscribers.iter_mut().find(|sub| sub.conn.id == conn && !sub.conn.queue.is_closed());
+                let token = attachment.filter(|_| !self.closing && !reply.is_closed()).map(|sub| {
+                    let token = tokio_util::sync::CancellationToken::new();
+                    sub.browser_live = Some(token.clone().drop_guard());
+                    token
+                });
+                let _ = reply.send(token);
+            }
             HubCmd::System(settings) => {
                 if let Some(kernel) = &self.kernel {
                     kernel.set_system_connectors(*settings);
@@ -791,8 +858,25 @@ impl Hub {
                     kernel.refresh_memory();
                 }
             }
+            HubCmd::HoldMemory { active, ready, released } => {
+                if self.closing || self.working() || self.shared.routine_runs.load(Ordering::Relaxed) != 0 ||
+                    self.memory_held.strong_count() != 0 || self.kernel.is_none()
+                {
+                    let _ = ready.send(false);
+                } else if let Some(kernel) = &self.kernel {
+                    self.memory_held = Arc::downgrade(&active);
+                    kernel.hold_idle_memory(active, ready, released);
+                }
+            }
+            HubCmd::ReviewClear { bot, reply } => {
+                let _ = reply.send(self.clear_review(&bot).map(|(review, _)| review));
+            }
+            HubCmd::CommitClear { bot, digest, reply } => {
+                let _ = reply.send(self.close_reviewed(&bot, &digest).await);
+            }
             HubCmd::StartRun { run, reply } => {
                 let started = match &self.kernel {
+                    Some(_) if self.memory_held.strong_count() != 0 => Some(Err("this bot's memory is being cleared".to_string())),
                     Some(kernel) if !self.closing => Some(kernel.start_run(run)),
                     _ => None,
                 };
@@ -818,6 +902,11 @@ impl Hub {
             }
             HubCmd::Cards { card_id, reply } => {
                 let _ = reply.send(self.kernel.as_ref().and_then(|kernel| kernel.cards(&card_id)));
+            }
+            HubCmd::MobileManualCard { conn, card, digest, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.mobile_manual_card(&conn, &card, digest.as_deref()));
+                }
             }
             HubCmd::SiteLoginBrowser { own, url, reply } => {
                 let result = self
@@ -874,6 +963,119 @@ impl Hub {
         self.apply(op, require_idle)
     }
 
+    async fn permission_mode(&mut self, conn: &ConnHandle, expected: Option<PermissionMode>) -> Result<PermissionMode, RpcError> {
+        let id = &self.shared.session.id;
+        if !matches!(&self.listing, Listing::Bot { .. })
+            || conn.queue.is_closed()
+            || !self.subscribers.iter().any(|s| s.conn.id == conn.id)
+        {
+            return Err(errors::not_attached(id));
+        }
+        if self.closing {
+            return Err(errors::session_closed(id));
+        }
+        let busy = || errors::session_busy("wait for pending conversation changes before reading the permission mode");
+        if self.memory_held.strong_count() != 0 {
+            return Err(busy());
+        }
+        let kernel = self.kernel.as_ref().ok_or_else(|| errors::session_closed(id))?;
+        // Hub ordering keeps other clients' operations behind the check while the kernel
+        // resolves older operations already in its own queue.
+        match kernel.checked_permission_mode(expected).await {
+            Ok(mode) => Ok(mode),
+            Err(PermissionModeCheckError::Closed) => Err(errors::session_closed(id)),
+            Err(PermissionModeCheckError::Busy) => Err(busy()),
+            Err(PermissionModeCheckError::Changed) => Err(RpcError::invalid_params(
+                "the session permission mode changed; read the current mode before trying again",
+            )),
+        }
+    }
+
+    fn stop_exact_agent_task(&self, conn: &ConnHandle, agent: &str, task: &str) -> Result<(), RpcError> {
+        let id = &self.shared.session.id;
+        if !matches!(&self.listing, Listing::Bot { .. }) || conn.queue.is_closed()
+            || !self.subscribers.iter().any(|s| s.conn.id == conn.id) {
+            return Err(errors::not_attached(id));
+        }
+        if self.closing {
+            return Err(errors::session_closed(id));
+        }
+        if self.memory_held.strong_count() != 0 {
+            return Err(errors::session_busy("wait for pending conversation changes before stopping the task"));
+        }
+        let kernel = self.kernel.as_ref().ok_or_else(|| errors::session_closed(id))?;
+        if !kernel.stop_exact_agent_task(agent, task) {
+            return Err(RpcError::invalid_params("the selected sub-agent task is no longer active"));
+        }
+        Ok(())
+    }
+
+    fn mobile_manual_card(&self, conn: &ConnHandle, card: &str, digest: Option<&str>) -> Result<CardsMobileManualReview, RpcError> {
+        let session = &self.shared.session.id;
+        if !matches!(&self.listing, Listing::Bot { .. }) || self.closing || conn.queue.is_closed() {
+            return Err(errors::not_attached(session));
+        }
+        let subscriber = self.subscribers.iter().find(|s| s.conn.id == conn.id).ok_or_else(|| errors::not_attached(session))?;
+        let changed = || RpcError::with_kind(error_code::CARD_ENDED, "card_ended", "the secure web card is no longer open or changed");
+        let cards = self.kernel.as_ref().and_then(|kernel| kernel.session_cards()).ok_or_else(changed)?;
+        match digest {
+            Some(digest) => cards.mobile_manual_decline(session, subscriber.manual_scope, card, digest),
+            None => cards.mobile_manual_review(session, subscriber.manual_scope, card),
+        }
+        .ok_or_else(changed)
+    }
+
+    fn clear_review(&self, bot: &str) -> Result<(BotClearReview, u64), RpcError> {
+        let session = &self.shared.session.id;
+        if !matches!(&self.listing, Listing::Bot { id, main: true, .. } if id == bot) {
+            return Err(errors::session_not_found(session));
+        }
+        let busy = || errors::session_busy("wait for the main conversation to finish before clearing it");
+        if self.closing || self.working() || self.shared.routine_runs.load(Ordering::Relaxed) != 0 ||
+            self.memory_held.strong_count() != 0 || self.ops.capacity() != self.ops.max_capacity()
+        {
+            return Err(busy());
+        }
+        let seq = self.mirror.last_seq();
+        if self.kernel.as_ref().and_then(Kernel::reviewed_idle_seq) != Some(seq) {
+            return Err(busy());
+        }
+        static KEY: OnceLock<Option<hmac::Key>> = OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            let mut secret = [0_u8; 32];
+            rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut secret).ok()?;
+            Some(hmac::Key::new(hmac::HMAC_SHA256, &secret))
+        });
+        let unavailable = || RpcError::internal("cannot review the selected conversation");
+        let bytes = serde_json::to_vec(&(bot, session, &self.resume_epoch, seq)).map_err(|_| unavailable())?;
+        let digest = hmac::sign(key.as_ref().ok_or_else(unavailable)?, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let messages = self.mirror.transcript().iter().filter(|item| matches!(item, TranscriptItem::Message { .. })).count();
+        Ok((BotClearReview { bot_id: bot.to_string(), session_id: session.to_string(), digest,
+            message_count: u32::try_from(messages).unwrap_or(u32::MAX) }, seq))
+    }
+
+    async fn close_reviewed(&mut self, bot: &str, digest: &str) -> Result<SessionInfo, RpcError> {
+        let (review, seq) = self.clear_review(bot)?;
+        let changed = || RpcError::invalid_params("the main conversation changed; review it again");
+        if review.digest != digest {
+            return Err(changed());
+        }
+        let kernel = self.kernel.as_ref().ok_or_else(changed)?;
+        // The hub processes no other operations while the submission loop decides.
+        // If the wait times out, dropping the receiver prevents a later acceptance.
+        match tokio::time::timeout(Duration::from_secs(2), kernel.close_reviewed(seq)).await {
+            Ok(ReviewedClose::Accepted) => {
+                self.closing = true;
+                self.close_reason = DetachReason::Closed;
+                self.idle_deadline = None;
+                self.shared.idle_since.store(0, Ordering::Relaxed);
+                Ok(self.mirror.info().clone())
+            }
+            Ok(ReviewedClose::Changed) => Err(changed()),
+            _ => Err(errors::session_busy("wait for the main conversation to finish before clearing it")),
+        }
+    }
+
     fn apply(&mut self, op: Op, require_idle: bool) -> Result<(), RpcError> {
         let id = &self.shared.session.id;
         if self.closing {
@@ -922,7 +1124,8 @@ impl Hub {
     }
 
     fn unused(&self) -> bool {
-        self.subscribers.is_empty() && !self.working() && self.shared.routine_runs.load(Ordering::Relaxed) == 0 && !self.closing
+        self.subscribers.is_empty() && !self.working() && self.shared.routine_runs.load(Ordering::Relaxed) == 0 &&
+            self.memory_held.strong_count() == 0 && !self.closing
     }
 
     fn update_idle(&mut self) {

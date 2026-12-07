@@ -20,6 +20,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 
 	"github.com/hermeshai/hermesh/internal/sqlitedb"
 	"github.com/hermeshai/hermesh/pkg/identity"
@@ -33,7 +35,7 @@ func main() {
 	root := &cobra.Command{Use: "hermesh-relay", Short: "Hermesh relay (self-hosted, untrusted coordinator)", SilenceUsage: true}
 	var dataDir, listen, domain, certFile, keyFile, debugAddr, publicURL, setupURL string
 	var withMCP bool
-	var apnsKey, apnsKeyID, apnsTeam, apnsTopic, pushSpool string
+	var apnsKey, apnsKeyID, apnsTeam, apnsTopic, fcmProject, pushSpool string
 	var pairingTTL time.Duration
 	var pairingsPerMinute int
 	var turnListen, turnHost, turnPorts string
@@ -48,7 +50,7 @@ func main() {
 			if debugAddr != "" {
 				go func() { log.Warn("debug server stopped", "err", metrics.Serve(debugAddr)) }()
 			}
-			var pusher relay.Pusher
+			var pusher, fcmPusher relay.Pusher
 			var err error
 			switch {
 			case apnsKey != "":
@@ -59,6 +61,20 @@ func main() {
 				pusher = a
 			case pushSpool != "":
 				pusher = relay.Spool{Dir: pushSpool}
+			}
+			switch {
+			case pushSpool != "":
+				fcmPusher = relay.Spool{Dir: pushSpool}
+			case fcmProject != "":
+				authCtx := context.WithValue(cmd.Context(), oauth2.HTTPClient, &http.Client{Timeout: 25 * time.Second})
+				credentials, err := google.FindDefaultCredentials(authCtx, relay.FCMScope)
+				if err != nil {
+					return errors.New("FCM: could not load Google Application Default Credentials")
+				}
+				fcmPusher, err = relay.NewFCM(fcmProject, credentials.TokenSource)
+				if err != nil {
+					return err
+				}
 			}
 			var mcpURL string
 			if withMCP {
@@ -83,7 +99,8 @@ func main() {
 					}
 				}
 			}
-			srv, err := relay.New(relay.Config{DataDir: dataDir, Logger: log, Pusher: pusher, PairingTTL: pairingTTL, PairingsPerMinute: pairingsPerMinute, MCPURL: mcpURL, TURN: turn})
+			srv, err := relay.New(relay.Config{DataDir: dataDir, Logger: log, Pusher: pusher, FCMPusher: fcmPusher,
+				PairingTTL: pairingTTL, PairingsPerMinute: pairingsPerMinute, MCPURL: mcpURL, TURN: turn})
 			if err != nil {
 				return err
 			}
@@ -169,6 +186,7 @@ func main() {
 	serve.Flags().StringVar(&apnsKeyID, "apns-key-id", os.Getenv("HERMESH_APNS_KEY_ID"), "the APNs key's id")
 	serve.Flags().StringVar(&apnsTeam, "apns-team-id", os.Getenv("HERMESH_APNS_TEAM_ID"), "the Apple developer team id the APNs key belongs to")
 	serve.Flags().StringVar(&apnsTopic, "apns-topic", "io.hermesh.ios", "the iPhone app's bundle id")
+	serve.Flags().StringVar(&fcmProject, "fcm-project", os.Getenv("HERMESH_FCM_PROJECT"), "Firebase project ID for Android notifications (requires Google Application Default Credentials)")
 	serve.Flags().StringVar(&pushSpool, "push-spool", "", "write notifications to files in this directory instead of sending them (tests)")
 	serve.Flags().DurationVar(&pairingTTL, "pairing-ttl", 0, "how long a pairing request waits (tests; default 10m)")
 	serve.Flags().IntVar(&pairingsPerMinute, "pairings-per-minute", 0, "pairing requests one address may make a minute (tests; default 10)")

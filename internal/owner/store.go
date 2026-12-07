@@ -34,6 +34,9 @@ CREATE TABLE grants (
 	{Version: 5, Description: "create_her_deliveries", SQL: herDeliveriesMigrations},
 	{Version: 6, Description: "create_delta_cursors", SQL: deltaMigrations},
 	{Version: 7, Description: "create_session_caches_and_files", SQL: sessionStoreMigrations + "\n" + sessionFilesMigrations},
+	{Version: 8, Description: "create_session_start_receipts", SQL: sessionStartMigrations},
+	{Version: 9, Description: "create_mobile_her_attachment_bindings", SQL: mobileHerAttachmentBindingsMigration},
+	{Version: 10, Description: "record_kept_her_main_scope", SQL: herKeptMainMigration},
 }
 
 type store struct {
@@ -240,7 +243,9 @@ func (s *store) clearRemoteAccountData(oldLocalID, newLocalID string) error {
 		`DELETE FROM grants`,
 		`DELETE FROM sessions_cache`,
 		`DELETE FROM sessions_outbox`,
+		`DELETE FROM session_start_receipts`,
 		`DELETE FROM sessions_blobs`,
+		`DELETE FROM mobile_her_attachment_bindings`,
 		`DELETE FROM work_machines`,
 		`DELETE FROM work_keys`,
 		`DELETE FROM work_sessions`,

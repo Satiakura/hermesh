@@ -408,6 +408,10 @@ async fn write_all<W: AsyncWrite + Unpin>(writer: &mut W, bufs: &[Bytes]) -> io:
 }
 
 #[cfg(test)]
+#[path = "conn/manual_card_tests.rs"]
+mod manual_card_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

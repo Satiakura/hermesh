@@ -238,6 +238,10 @@ func (n *Machine) tunnelPrincipal(sub *identity.Subject) *Principal {
 		n.rememberClient(sub.ID, sub.Grant)
 		return &Principal{Kind: PrincipalClient, ClientID: sub.ID, Grant: sub.Grant}
 	}
+	if sub.Kind == identity.SubjectOwnerDevice && sub.PublicKey != nil {
+		return &Principal{Kind: PrincipalOwner, ownerID: sub.ID,
+			ownerDeviceKey: identity.KeyID(sub.PublicKey), ownerRootKey: sub.DeviceSignerKeyID}
+	}
 	return &Principal{Kind: PrincipalOwner}
 }
 
@@ -326,6 +330,8 @@ func (n *Machine) handler() http.Handler {
 	mux := http.NewServeMux()
 	opts := connect.WithHandlerOptions(connect.WithInterceptors(n.authInterceptor()), transport.NoCompression)
 	mux.Handle(sessionv1connect.NewSessionServiceHandler(newMachineSessionService(n), opts))
+	mux.Handle(sessionv1connect.NewMessageRewindServiceHandler(&messageRewindService{n: n}, opts))
+	mux.Handle(sessionv1connect.NewActiveTurnServiceHandler(&activeTurnService{n: n}, opts))
 	mux.Handle(machinev1connect.NewMachineServiceHandler(&machineService{n: n}, opts))
 	mux.Handle(machinev1connect.NewMachineAdminServiceHandler(&adminService{n: n}, opts))
 	mux.Handle(herv1connect.NewHerServiceHandler(&herService{n: n}, opts))
@@ -360,7 +366,8 @@ func (n *Machine) authInterceptor() connect.Interceptor {
 
 func isAdminProcedure(p string) bool {
 	return strings.HasPrefix(p, "/"+machinev1connect.MachineAdminServiceName+"/") || strings.HasPrefix(p, "/"+herv1connect.HerServiceName+"/") ||
-		strings.HasPrefix(p, "/"+screenv1connect.ScreenServiceName+"/")
+		strings.HasPrefix(p, "/"+screenv1connect.ScreenServiceName+"/") || strings.HasPrefix(p, "/"+sessionv1connect.MessageRewindServiceName+"/") ||
+		strings.HasPrefix(p, "/"+sessionv1connect.ActiveTurnServiceName+"/")
 }
 
 type interceptor struct {

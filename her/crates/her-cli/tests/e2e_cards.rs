@@ -480,6 +480,90 @@ async fn a_declined_card_takes_back_what_it_wrote() {
     her.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "Requires working Chromium CDP pipes; the native wire fixture runs without Chromium")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_mobile_manual_login_declines_only_current_attached_fill() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(browser) = her_browser::launch::find_executable() else {
+        eprintln!("no Chromium-family browser installed; skipping loopback card fixture");
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = writes.clone();
+    let http = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let method = request[..n].split(|&b| b == b' ').next();
+                if method == Some(b"POST") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                let body = r#"<!doctype html><title>Private fixture page title</title><h1>Sign in</h1>
+                    <form method="post" action="/submit">
+                        <label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password">
+                        <button>Sign in</button>
+                    </form>
+                    <script>document.querySelector('input').addEventListener('input', () => fetch('/input', {method: 'POST'}));</script>"#;
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let cfg = format!("[browser]\nenabled = true\nheadless = true\nexecutable = {:?}\ndefault = \"builtin\"\n", browser.display().to_string());
+    let env = TestEnv::new("manual", &cfg).await;
+    let mut her = her(&env).await;
+    her.say(&format!("[[mock:builtin_site_login:{origin}/private-login]] prepare a test card")).await;
+    let events = her.approving().await;
+    let card = events.iter().find_map(|e| {
+        (e["type"] == "tool_completed" && e["result"]["tool_name"] == "send_to_user" && e["result"]["is_error"] == false)
+            .then(|| &e["result"]["details"]["card"]).filter(|c| c.is_object())
+    }).unwrap_or_else(|| panic!("no live built-in login card: {events:#?}"));
+    let id = card["id"].as_str().unwrap();
+    let target = json!({"session_id": her.session, "card_id": id});
+    let review = her.client.request("cards/mobile_manual_review", target.clone()).await.unwrap();
+    assert_eq!(review["origin"], origin);
+    assert_eq!(review["host"], origin.strip_prefix("http://").unwrap());
+    assert_eq!(review["card_id"], id);
+    assert_eq!(review["session_id"], her.session);
+    assert_eq!(review["mode"], "fill");
+    assert_eq!(review["state"], "open");
+    assert_eq!(review["verify_only"], false);
+    assert_eq!(review["asked_by"], "owner");
+    chrono::DateTime::parse_from_rfc3339(review["expires_at"].as_str().unwrap()).unwrap();
+    assert_eq!(review.as_object().unwrap().len(), 10);
+    assert!(!review.to_string().contains("private-login") && !review.to_string().contains("Private fixture page title"));
+    let mut declined = json!({"session_id": her.session, "card_id": id, "digest": review["digest"], "fields": {"f1": "injected"}});
+    assert!(her.client.request("cards/mobile_manual_decline", declined.clone()).await.is_err(), "decline cannot carry form values");
+    declined.as_object_mut().unwrap().remove("fields");
+    her.client.request("session/detach", json!({"session_id": her.session})).await.unwrap();
+    assert!(her.client.request("cards/mobile_manual_review", target.clone()).await.is_err());
+    assert!(her.client.request("cards/mobile_manual_decline", declined.clone()).await.is_err());
+    assert_eq!(open(&her.client, &her.bot).await, her.session);
+    let changed = her.client.request("cards/mobile_manual_decline", declined.clone()).await.unwrap_err();
+    assert_eq!(changed.kind(), Some("card_ended"));
+    let reviewed = her.client.request("cards/mobile_manual_review", target.clone()).await.unwrap();
+    assert_ne!(reviewed["digest"], review["digest"], "a fresh native attachment must be reviewed again");
+    declined["digest"] = reviewed["digest"].clone();
+    assert_eq!(her.client.request("cards/mobile_manual_decline", declined.clone()).await.unwrap(),
+        json!({"session_id": her.session, "card_id": id, "digest": reviewed["digest"], "declined": true}));
+    until(&mut her.wire, changed_to(id, "declined")).await;
+    until(&mut her.wire, ended).await;
+    assert!(her.client.request("cards/mobile_manual_decline", declined).await.is_err(), "one live card can only end once");
+    assert!(her.client.request("cards/mobile_manual_review", target).await.is_err());
+    let opened = her.client.request("bots/open", json!({"bot_id": her.bot})).await.unwrap();
+    assert!(opened["snapshot"]["transcript"]["items"].as_array().unwrap().iter().any(|entry|
+        entry["type"] == "card_resolved" && entry["card_id"] == id && entry["outcome"] == "declined"));
+    assert_eq!(writes.load(Ordering::Relaxed), 0, "decline cannot type or submit on the bound page");
+    her.stop().await;
+    http.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_connector_rotates_its_key_and_preserves_working_key_on_refusal_or_cancel() {
     const INITIAL: &str = "tok-initial-9f3a7c";

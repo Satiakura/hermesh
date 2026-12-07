@@ -160,11 +160,13 @@ func TestDeltaMailboxOfflineHerSyncMultiDeviceE2E(t *testing.T) {
 	// Wait until the Machine has received both SyncTargets over WatchUpdates and published the delta.
 	const secretReply = "SECRET_OFFLINE_HER_REPLY_98765"
 	const privateThinking = "PRIVATE_THINKING_DO_NOT_UPLOAD"
-	botJSON := []byte(`{"id":"her","name":"Her","default":true}`)
+	const mainSession = "conv-offline-1"
+	photoItem, photoBytes := keptHerOwnerPhoto(t)
+	botJSON := []byte(`{"id":"her","name":"Her","default":true,"session_id":"` + mainSession + `"}`)
 	openResult := []byte(`{
-		"session_id":"conv-offline-1",
+		"session_id":"` + mainSession + `",
 		"snapshot":{
-			"session":{"session_id":"conv-offline-1","title":"Her"},
+			"session":{"session_id":"` + mainSession + `","title":"Her"},
 			"last_seq":12,
 			"transcript":{"items":[
 				{"type":"message","message_id":"u1","message":{"role":"user","content":[{"type":"text","text":"hi her"}],"ts":1}},
@@ -174,7 +176,8 @@ func TestDeltaMailboxOfflineHerSyncMultiDeviceE2E(t *testing.T) {
 					{"type":"tool_call","id":"c1","name":"send_to_user","arguments":{"text":"` + secretReply + `"}}
 				],"ts":2}},
 				{"type":"tool_result","call_id":"c1","result":{"tool_name":"send_to_user","content":[],"is_error":false}},
-				{"type":"task_end","task_id":"t1","outcome":"completed","ts":3}
+				{"type":"task_end","task_id":"t1","outcome":"completed","ts":3},
+				` + photoItem + `
 			]},
 			"usage":{"per_model":{}}
 		}
@@ -238,6 +241,13 @@ func TestDeltaMailboxOfflineHerSyncMultiDeviceE2E(t *testing.T) {
 		if err := json.Unmarshal(res.Bot, &b); err != nil || b.ID != "her" {
 			t.Fatalf("device %d bot=%s err=%v", i+1, string(res.Bot), err)
 		}
+		scope := MobileKeptHerMainTarget{Owner: ownerID, Device: identity.KeyID(root.Public()), Machine: machID,
+			Bot: "her", Session: mainSession}
+		history, err := tc.d.MobileReadKeptHerMainForDisplay(ctx, scope)
+		if err != nil || history == nil || history.MobileKeptHerMainTarget != scope {
+			t.Fatalf("device %d could not read scoped history from the signed delta while the host was offline: %v", i+1, err)
+		}
+		assertKeptHerOwnerPhoto(t, history.Snapshot, mainSession, photoBytes)
 		// Second pull sees 0 new deltas (cursor persisted).
 		n2, err := tc.o.PullDeltas(ctx)
 		if err != nil || n2 != 0 {

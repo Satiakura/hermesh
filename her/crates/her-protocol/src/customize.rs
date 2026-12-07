@@ -277,6 +277,46 @@ pub struct SkillsInstallResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsPrepareInstallArchiveParams {
+    /// An archive staged in this Her console's uploads directory.
+    pub from: PathBuf,
+    pub archive_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillsPrepareInstallArchiveResult {
+    pub skill: SkillEntry,
+    pub target: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<PathBuf>,
+    pub review_token: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillInstallDecision {
+    Add,
+    Replace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsCommitInstallArchiveParams {
+    pub from: PathBuf,
+    pub archive_sha256: String,
+    pub review_token: String,
+    pub decision: SkillInstallDecision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillsCommitInstallArchiveResult {
+    pub skill: SkillEntry,
+    pub target: PathBuf,
+    pub replaced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkillsRemoveParams {
     pub path: PathBuf,
 }

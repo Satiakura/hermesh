@@ -313,8 +313,15 @@ impl Router {
         self.pinned.load(Ordering::Relaxed) > 0
     }
 
-    pub fn set_screencast(&self, session: String, tx: mpsc::Sender<ScreencastFrame>) {
-        self.screencasts.lock().insert(session, tx);
+    pub fn reserve_screencast(&self, session: String, tx: mpsc::Sender<ScreencastFrame>) -> bool {
+        use std::collections::hash_map::Entry;
+        let mut streams = self.screencasts.lock();
+        if let Entry::Vacant(slot) = streams.entry(session) {
+            slot.insert(tx);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn clear_screencast(&self, session: &str) {
@@ -899,8 +906,8 @@ impl Router {
                 }
                 if let Some(tx) = self.screencasts.lock().get(session).cloned() {
                     let meta = &params["metadata"];
-                    let width = meta["deviceWidth"].as_u64().unwrap_or(0) as u32;
-                    let height = meta["deviceHeight"].as_u64().unwrap_or(0) as u32;
+                    let width = meta["deviceWidth"].as_f64().unwrap_or(0.0).round() as u32;
+                    let height = meta["deviceHeight"].as_f64().unwrap_or(0.0).round() as u32;
                     let (url, title) = {
                         let s = tab.state.lock();
                         (s.url.clone(), s.title.clone())

@@ -407,6 +407,7 @@ pub fn status(settings: &WebSearchSettings, llm: &ModelRegistry) -> WebSearchSta
                 key: found.source,
                 key_env: found.env,
                 key_url: spec.key_url.map(String::from),
+                key_editable: guarded_key_available(settings, spec.id).then_some(true),
                 failure: failures.get(spec.id).copied(),
             }
         })
@@ -419,6 +420,56 @@ pub fn status(settings: &WebSearchSettings, llm: &ModelRegistry) -> WebSearchSta
 /// Whether `id` is a service.
 pub fn known_source(id: &str) -> bool {
     sources::ALL.iter().any(|adapter| adapter.spec().id == id)
+}
+
+fn guarded_adapter(id: &str) -> Option<&'static dyn Adapter> {
+    let expected = match id {
+        "brave" => "https://api.search.brave.com",
+        "tavily" => "https://api.tavily.com",
+        "bocha" => "https://api.bochaai.com",
+        _ => return None,
+    };
+    sources::ALL.iter().copied().find(|adapter| {
+        let spec = adapter.spec();
+        spec.id == id && spec.endpoint == expected && spec.needs == WebSearchNeeds::Key
+    })
+}
+
+/// Only exclusive saved keys on the fixed built-in routes are editable remotely.
+pub fn guarded_key_available(settings: &WebSearchSettings, id: &str) -> bool {
+    let Some(adapter) = guarded_adapter(id) else { return false };
+    !settings.endpoints.contains_key(id)
+        && her_llm::credentials::store_name().is_some()
+        && adapter.spec().env.and_then(std::env::var_os).is_none_or(|value| value.to_str().is_some_and(|s| s.trim().is_empty()))
+}
+
+/// A search key received from a guarded client goes only to the built-in TLS endpoint. The
+/// probe does not use the tool client's configuration, proxies, redirect policy, or tracing.
+pub async fn test_guarded_key(id: &str, key: String) -> WebSearchTestResult {
+    let started = Instant::now();
+    let found = async {
+        let adapter = guarded_adapter(id).ok_or(SearchError::Auth)?;
+        let failed = || SearchError::Unreachable(String::new());
+        let tls = her_llm::tls_client_config().map_err(|_| failed())?;
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| failed())?;
+        let net = Net { http, key: Some(key), endpoint: adapter.spec().endpoint.into(), cancel: CancellationToken::new() };
+        let request = SearchRequest { query: TEST_QUERY.into(), ..SearchRequest::default() };
+        tokio::time::timeout(Duration::from_secs(ATTEMPT_SECS), adapter.search(&request, &net)).await.map_err(|_| failed())?
+    }.await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match found {
+        Ok(found) => {
+            let (hits, _) = pipeline::process(found.hits, &Filters::default());
+            WebSearchTestResult { ok: true, count: hits.len() as u32, elapsed_ms, error: None }
+        }
+        Err(error) => WebSearchTestResult { ok: false, count: 0, elapsed_ms, error: error.kind() },
+    }
 }
 
 /// One real search with one service, through the same pipeline: with `key`, that key instead of

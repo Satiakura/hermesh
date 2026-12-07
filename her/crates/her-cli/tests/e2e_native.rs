@@ -1212,6 +1212,29 @@ async fn initialize_lists_what_it_answers() {
     child.kill().await.ok();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approved_live_view_requires_a_pending_handoff() {
+    let env = TestEnv::new("manual", "").await;
+    let (mut child, client, _incoming) = env.spawn_rpc(&["serve", "--stdio"]);
+    let init = client.request("initialize", json!({"protocol_version": 2})).await.unwrap();
+    assert!(init["methods"].as_array().unwrap().iter().any(|m| m == "browser/live_start_approved"));
+    let (session, _) = new_session(&client, &env.workspace("a")).await;
+
+    let err = client.request("browser/live_start_approved", json!({
+        "session_id": session, "approval_call_id": "stale", "tab": "b1"
+    })).await.unwrap_err();
+    assert!(err.message.contains("no longer pending"), "{err:?}");
+    let err = client.request("browser/live_input", json!({
+        "session_id": session, "tab": "b1", "event": {"type": "mouse_move", "x": 1.0, "y": 1.0}
+    })).await.unwrap_err();
+    assert!(err.message.contains("does not own"), "{err:?}");
+    let err = client.request("browser/live_stop", json!({"session_id": session, "tab": "b1"})).await.unwrap_err();
+    assert!(err.message.contains("does not own"), "{err:?}");
+
+    drop(client);
+    assert_eq!(common::exit_code(&mut child).await, 0);
+}
+
 /// A front end's id is the message's: the prompt joins the history
 /// under it, the same prompt sent again (its answer lost) is answered and changes nothing, also
 /// once the session was loaded again from its log, and an id that can't be one is refused.

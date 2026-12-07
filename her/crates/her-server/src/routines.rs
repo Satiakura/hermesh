@@ -20,6 +20,7 @@ use her_llm::UsageTotals;
 use her_protocol::Event;
 use her_protocol::EventMsg;
 use her_protocol::bot::BotRoutineResult;
+use her_protocol::bot::{BotRoutineDeleteCommitParams, BotRoutineDeleteReceipt, BotRoutineDeleteReview};
 use her_protocol::bot::BotRoutineRunResult;
 use her_protocol::bot::BotRoutineRunsResult;
 use her_protocol::bot::RoutineDetail;
@@ -33,6 +34,7 @@ use jiff::SignedDuration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use parking_lot::Mutex;
+use ring::{hmac, rand};
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::Row;
@@ -162,6 +164,8 @@ struct Routine {
     when: String,
     enabled: bool,
     created_at: String,
+    /// Invalidates an open review even if several edits occur within the same saved second.
+    definition_revision: u64,
     /// Dealt with up to here: nothing at or before it comes due. Moved on to now when the
     /// schedule changes or the routine resumes, so that what passed meanwhile is not made up.
     last_slot: Timestamp,
@@ -336,6 +340,7 @@ fn routine_from(row: &Row<'_>, now: Timestamp) -> rusqlite::Result<Routine> {
         when: row.get("when_text")?,
         enabled: row.get("enabled")?,
         created_at: row.get("created_at")?,
+        definition_revision: 0,
         last_slot: last_slot.unwrap_or(updated_at).parse().unwrap_or(now),
         failures: row.get("failures")?,
         finished: finished_at.is_some(),
@@ -975,6 +980,10 @@ impl Routines {
         self.state.lock().routines.iter().any(Routine::active)
     }
 
+    pub(crate) fn bot_running(&self, bot: &str) -> bool {
+        self.state.lock().routines.iter().any(|routine| routine.bot == bot && routine.running.is_some())
+    }
+
     /// What the bot's row shows of its routines changed.
     fn show(&self, bot: &str) {
         let now = Timestamp::now();
@@ -1097,6 +1106,7 @@ impl Routines {
             when: new.when,
             enabled: true,
             created_at: stamp(now),
+            definition_revision: 0,
             last_slot: now,
             failures: 0,
             finished: false,
@@ -1138,8 +1148,9 @@ impl Routines {
     }
 
     /// Writes a definition, then takes it over; what only the scheduler changes stays.
-    async fn save(&self, routine: Routine, now: Timestamp, local: &TimeZone, bot: &str) -> Result<RoutineSaved, RoutineError> {
+    async fn save(&self, mut routine: Routine, now: Timestamp, local: &TimeZone, bot: &str) -> Result<RoutineSaved, RoutineError> {
         let db = self.db()?;
+        routine.definition_revision += 1;
         let row = routine.clone();
         db.call(move |conn| save_definition(conn, &row, &stamp(now))).await?;
         let saved = routine.saved(now, local);
@@ -1199,6 +1210,38 @@ impl Routines {
         Ok(RoutineSaved { next_run: None, upcoming: String::new(), ..routine.saved(now, &local) })
     }
 
+    async fn delete_prepare(&self, bot: &str, id: &str) -> Result<BotRoutineDeleteReview, RoutineError> {
+        let _changing = self.changing.lock().await;
+        let routine = self.find(bot, id)?;
+        let digest = routine.idle_delete_digest()?;
+        Ok(BotRoutineDeleteReview {
+            bot_id: routine.bot.clone(), routine_id: routine.id.clone(), digest, state: routine.state(),
+            name: routine.name, when: routine.when,
+        })
+    }
+
+    async fn delete_commit(&self, p: BotRoutineDeleteCommitParams, now: Timestamp) -> Result<BotRoutineDeleteReceipt, RoutineError> {
+        // The scheduler, edits and legacy remove all take this same lock.
+        let _changing = self.changing.lock().await;
+        let routine = self.find(&p.bot_id, &p.routine_id)?;
+        if routine.idle_delete_digest()? != p.digest {
+            return Err(RoutineError::Invalid("the scheduled task changed; review it again".into()));
+        }
+        let db = self.db()?;
+        let (bot, id, at) = (routine.bot.clone(), routine.id.clone(), stamp(now));
+        let removed = db.call(move |conn| conn.execute(
+            "UPDATE routines SET deleted_at = ?3 WHERE id = ?1 AND bot_id = ?2 AND deleted_at IS NULL",
+            params![id, bot, at],
+        )).await?;
+        if removed != 1 {
+            return Err(RoutineError::NotFound(p.routine_id));
+        }
+        self.state.lock().routines.retain(|kept| kept.id != routine.id);
+        self.changed(&p.bot_id).await;
+        // Only the schedule was soft deleted; old runs and their logs stay as they were.
+        Ok(BotRoutineDeleteReceipt { bot_id: p.bot_id, routine_id: p.routine_id, digest: p.digest, removed: true })
+    }
+
     async fn detail_at(&self, bot: &str, id: &str, now: Timestamp) -> Result<ToolDetail, RoutineError> {
         let local = TimeZone::system();
         let routine = self.find(bot, id)?;
@@ -1246,6 +1289,24 @@ impl Routines {
 }
 
 impl Routine {
+    fn idle_delete_digest(&self) -> Result<String, RoutineError> {
+        if self.running.is_some() {
+            return Err(RoutineError::Busy);
+        }
+        static KEY: OnceLock<Option<hmac::Key>> = OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            let mut secret = [0_u8; 32];
+            rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut secret).ok()?;
+            Some(hmac::Key::new(hmac::HMAC_SHA256, &secret))
+        });
+        let unavailable = || RoutineError::Unavailable("could not prepare a scheduled task review".into());
+        let exact = serde_json::to_vec(&(
+            &self.bot, &self.id, self.definition_revision, &self.name, &self.when, &self.schedule, &self.prompt,
+            self.state(), self.last_slot.to_string(), self.last_run.as_ref().map(|(id, _)| id),
+        )).map_err(|_| unavailable())?;
+        Ok(hmac::sign(key.as_ref().ok_or_else(unavailable)?, &exact).as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// Whether it would still run once resumed.
     fn upcoming_after_resume(&self, now: Timestamp, local: &TimeZone) -> Option<Timestamp> {
         self.parsed(now, local)?.next_after(now, local)
@@ -1428,6 +1489,16 @@ impl Server {
     pub async fn bots_routine_delete(&self, bot: &str, id: &str) -> Result<(), RpcError> {
         self.bot_exists(bot)?;
         self.routines().delete_at(bot, id, Timestamp::now()).await.map(|_| ()).map_err(RoutineError::for_client)
+    }
+
+    pub async fn bots_routine_delete_prepare(&self, bot: &str, id: &str) -> Result<BotRoutineDeleteReview, RpcError> {
+        self.bot_exists(bot)?;
+        self.routines().delete_prepare(bot, id).await.map_err(RoutineError::for_client)
+    }
+
+    pub async fn bots_routine_delete_commit(&self, p: BotRoutineDeleteCommitParams) -> Result<BotRoutineDeleteReceipt, RpcError> {
+        self.bot_exists(&p.bot_id)?;
+        self.routines().delete_commit(p, Timestamp::now()).await.map_err(RoutineError::for_client)
     }
 }
 

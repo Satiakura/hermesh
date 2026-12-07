@@ -133,6 +133,8 @@ pub(crate) struct SessionState {
     pub(crate) idle: bool,
     /// Cancels a pending warm-cache idle pre-compaction timer when new work arrives.
     pub(crate) idle_compact: Option<CancellationToken>,
+    /// The owner is confirming a guarded change to this idle bot session.
+    pub(crate) maintenance_held: bool,
     /// The name given with `set_title`, and whether the session is archived.
     pub(crate) title: Option<String>,
     pub(crate) archived: bool,
@@ -201,6 +203,7 @@ impl SessionState {
             hold: false,
             idle: false,
             idle_compact: None,
+            maintenance_held: false,
             title: None,
             archived: false,
             bot: None,
@@ -227,6 +230,11 @@ impl SessionState {
             Delivery::Mail(mail) => mail.wake && (!self.hold || mail.info.kind == MailKind::Routine),
             Delivery::Card { wake, .. } => *wake && !self.hold,
         })
+    }
+
+    pub(crate) fn idle_for_maintenance(&self) -> bool {
+        !self.maintenance_held && self.active_task.is_none() && self.pending_resend.is_none() &&
+            self.steer.is_empty() && self.follow_up.is_empty() && !self.has_waking_mail()
     }
 
     /// Whether `id` is a message of the user's on the current branch, which `resend` may name.
@@ -272,6 +280,16 @@ pub(crate) enum Internal {
     Mail(Mail),
     /// How one of its cards ended.
     Card(Box<CardResolvedEntry>),
+    /// Pause input processing at an idle boundary until the selected bot's memory move finishes.
+    HoldMemory { active: Arc<()>, ready: oneshot::Sender<bool>, released: oneshot::Receiver<()> },
+    CloseReviewed {
+        expected_seq: u64,
+        reply: oneshot::Sender<crate::kernel::ReviewedClose>,
+    },
+    PermissionMode {
+        expected: Option<PermissionMode>,
+        reply: oneshot::Sender<Result<PermissionMode, crate::kernel::PermissionModeCheckError>>,
+    },
     /// The main session's permissions changed; a sub-agent takes them over.
     Permissions {
         mode: PermissionMode,
@@ -1000,6 +1018,22 @@ impl Session {
 
     pub(crate) fn set_permission_mode(&self, mode: PermissionMode) {
         let previous = std::mem::replace(&mut self.state.lock().permission_mode, mode);
+        self.permission_mode_changed(previous, mode);
+    }
+
+    pub(crate) fn require_approval(&self, expected: PermissionMode) -> bool {
+        {
+            let mut state = self.state.lock();
+            if expected == PermissionMode::Manual || state.permission_mode != expected {
+                return false;
+            }
+            state.permission_mode = PermissionMode::Manual;
+        }
+        self.permission_mode_changed(expected, PermissionMode::Manual);
+        true
+    }
+
+    fn permission_mode_changed(&self, previous: PermissionMode, mode: PermissionMode) {
         self.record(EntryKind::Settings {
             model: None,
             thinking: None,

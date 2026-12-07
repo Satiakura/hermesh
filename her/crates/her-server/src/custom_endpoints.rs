@@ -117,6 +117,7 @@ impl Server {
                 checked_at: now,
                 source: ListSource::Provider,
                 credential: key.as_deref().map(her_llm::discovery::fingerprint),
+                mobile_verified: false,
                 error: None,
                 models: list.models.clone(),
             };

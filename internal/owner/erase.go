@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 // kErased: what the last erase did (an Erased), kept in the empty profile
 // that replaced the erased one, for its first run to say.
 const kErased = "erased"
+const kEraseRun = "erase_run"
 
 // finishAfter: when the device that erased everything erases itself if the
 // app did not ask it to (FinishErase) by then.
@@ -39,12 +41,25 @@ type eraseRun struct {
 	id       string
 	items    []*localv1.EraseItem
 	subjects []string
+	finishAt time.Time
+	timer    *time.Timer
+}
+
+type storedEraseRun struct {
+	Order    *identityv1.Signed
+	Items    []*localv1.EraseItem
+	Subjects []string
+	FinishAt time.Time
 }
 
 // EraseEverything signs the owner's erase order (Touch ID) and hands it to
 // the relay, which forgets the owner and refuses every device, machine and
 // agent of it from then on.
 func (o *Owner) EraseEverything(ctx context.Context) (string, error) {
+	return o.eraseEverything(ctx, nil)
+}
+
+func (o *Owner) eraseEverything(ctx context.Context, confirmation *string) (string, error) {
 	if err := o.requireInit(); err != nil {
 		return "", err
 	}
@@ -53,6 +68,15 @@ func (o *Owner) EraseEverything(ctx context.Context) (string, error) {
 	o.mu.Unlock()
 	if started {
 		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("this device is already erasing everything"))
+	}
+	if confirmation != nil {
+		text, _, err := o.eraseConfirmation(ctx)
+		if err != nil {
+			return "", err
+		}
+		if !eraseTextMatches(text, *confirmation) {
+			return "", connect.NewError(connect.CodeInvalidArgument, errors.New("the reset confirmation does not match this workspace"))
+		}
 	}
 	run, err := o.eraseItems(ctx)
 	if err != nil {
@@ -63,29 +87,92 @@ func (o *Owner) EraseEverything(ctx context.Context) (string, error) {
 	run.id = hex.EncodeToString(b)
 	o.mu.Lock()
 	ownerID := o.ownerID
+	scope, scoped := ctx.Value(eraseScope{}).(eraseScope)
+	if scoped && !o.matchesEraseScopeLocked(scope) {
+		o.mu.Unlock()
+		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("the trusted workspace changed"))
+	}
+	if o.erasing != nil {
+		o.mu.Unlock()
+		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("this device is already erasing everything"))
+	}
+	o.erasing = run
 	o.mu.Unlock()
-	signed, err := o.signRoot(ctx, &identityv1.EraseOrder{OwnerId: ownerID, EraseId: run.id, IssuedAt: timestamppb.Now()})
+	defer func() {
+		o.mu.Lock()
+		if o.erasing == run && run.finishAt.IsZero() {
+			o.erasing = nil
+		}
+		o.mu.Unlock()
+	}()
+	order := &identityv1.EraseOrder{OwnerId: ownerID, EraseId: run.id, IssuedAt: timestamppb.Now()}
+	signed, err := o.signRoot(ctx, order)
 	if err != nil {
+		if scoped && errors.Is(err, ErrSigningRejected) {
+			return "", connect.NewError(connect.CodePermissionDenied, err)
+		}
 		return "", err
+	}
+	if scoped && !o.matchesEraseScope(scope) {
+		return "", connect.NewError(connect.CodeFailedPrecondition, errors.New("the trusted workspace changed"))
 	}
 	ctl, _, err := o.control(ctx)
 	if err != nil {
 		return "", err
 	}
-	o.mu.Lock()
-	o.erasing = run
-	o.mu.Unlock()
 	if _, err := ctl.EraseOwner(ctx, &relayv1.EraseOwnerRequest{Order: signed[0]}); err != nil {
+		// The relay may have accepted the order before the reply was lost.
+		// Only a verified matching order is enough to treat it as committed.
+		check, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
 		o.mu.Lock()
-		if o.erasing == run {
-			o.erasing = nil
-		}
+		relay, sameOwner := o.relayURL, o.ownerID == ownerID
 		o.mu.Unlock()
-		return "", err
+		if !sameOwner {
+			return "", err
+		}
+		info, checkErr := o.publicClient(relay).GetInfo(check, &relayv1.GetInfoRequest{OwnerId: ownerID})
+		if checkErr != nil || !proto.Equal(info.GetEraseOrder(), signed[0]) || o.eraseOrder(info) == nil {
+			return "", err
+		}
 	}
-	// The app calls FinishErase once the others had their moment; a window
-	// closed meanwhile doesn't leave this device half erased.
-	time.AfterFunc(finishAfter, func() {
+	finishAt := time.Now().Add(finishAfter)
+	kept, err := json.Marshal(storedEraseRun{Order: signed[0], Items: run.items, Subjects: run.subjects, FinishAt: finishAt})
+	if err == nil {
+		err = o.st.set(kEraseRun, kept)
+	}
+	if err != nil {
+		// Acceptance cannot be undone; FinishErase still works in this
+		// process and a reconnect may receive the signed relay tombstone.
+		o.log.Warn("keeping an acknowledged erase for restart", "err", err)
+	}
+	o.mu.Lock()
+	run.finishAt = finishAt
+	o.mu.Unlock()
+	o.resumeErase()
+	return run.id, nil
+}
+
+func (o *Owner) loadEraseRun() {
+	data, _ := o.st.get(kEraseRun)
+	var kept storedEraseRun
+	if len(data) == 0 || json.Unmarshal(data, &kept) != nil || kept.FinishAt.IsZero() ||
+		len(kept.Items) != len(kept.Subjects) || kept.Order.GetSignerKeyId() != identity.KeyID(o.rootPub) {
+		return
+	}
+	if order, err := o.trust.VerifyEraseOrder(kept.Order); err == nil {
+		o.erasing = &eraseRun{id: order.EraseId, items: kept.Items, subjects: kept.Subjects, finishAt: kept.FinishAt}
+	}
+}
+
+func (o *Owner) resumeErase() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	run := o.erasing
+	if run == nil || run.finishAt.IsZero() || run.timer != nil {
+		return
+	}
+	run.timer = time.AfterFunc(time.Until(run.finishAt), func() {
 		o.mu.Lock()
 		still, onErase := o.erasing == run, o.onErase
 		o.mu.Unlock()
@@ -93,7 +180,6 @@ func (o *Owner) EraseEverything(ctx context.Context) (string, error) {
 			onErase(o, run.id, "")
 		}
 	})
-	return run.id, nil
 }
 
 // eraseItems lists what an erase reaches: the trusted devices, machines
@@ -166,14 +252,17 @@ func (o *Owner) EraseStatus(ctx context.Context, eraseID string) (*localv1.Erase
 	}
 	o.mu.Lock()
 	run, relayURL, ownerID := o.erasing, o.relayURL, o.ownerID
+	confirmed := run != nil && !run.finishAt.IsZero()
 	o.mu.Unlock()
-	if run == nil || run.id != eraseID {
+	if !confirmed || run.id != eraseID {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("no erase in progress with this id"))
 	}
 	acked := map[string]bool{}
 	if info, err := o.publicClient(relayURL).GetInfo(ctx, &relayv1.GetInfoRequest{OwnerId: ownerID}); err == nil {
-		for _, a := range info.EraseAcks {
-			acked[a] = true
+		if order := o.eraseOrder(info); order != nil && order.EraseId == run.id {
+			for _, a := range info.EraseAcks {
+				acked[a] = true
+			}
 		}
 	}
 	res := &localv1.EraseStatusResponse{}
@@ -275,10 +364,15 @@ func (d *Device) FinishErase(ctx context.Context) error {
 	d.mu.Lock()
 	id, o := d.current, d.profiles[d.current]
 	d.mu.Unlock()
+	return d.finishErase(ctx, id, o, "")
+}
+
+func (d *Device) finishErase(ctx context.Context, id string, o *Owner, expected string) error {
 	o.mu.Lock()
 	run := o.erasing
+	confirmed := run != nil && !run.finishAt.IsZero()
 	o.mu.Unlock()
-	if run == nil {
+	if !confirmed || (expected != "" && run.id != expected) {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("no erase in progress"))
 	}
 	var pending []string
@@ -319,9 +413,16 @@ func (d *Device) eraseProfile(ctx context.Context, id string, o *Owner, eraseID 
 	o.mu.Lock()
 	again := o.wiping
 	o.wiping = true
+	ownerID := o.ownerID
+	if o.erasing != nil && o.erasing.timer != nil {
+		o.erasing.timer.Stop()
+	}
 	o.mu.Unlock()
 	if again {
 		return nil
+	}
+	if d.cfg.OnWorkspaceErase != nil {
+		d.cfg.OnWorkspaceErase(ownerID)
 	}
 	d.mu.Lock()
 	current := id == d.current
@@ -339,7 +440,7 @@ func (d *Device) eraseProfile(ctx context.Context, id string, o *Owner, eraseID 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.profiles, id)
-	if !current {
+	if d.current != id {
 		return nil
 	}
 	next, err := d.emptyProfile(!d.cfg.NoLocalMachine)

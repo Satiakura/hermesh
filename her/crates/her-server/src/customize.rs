@@ -533,6 +533,22 @@ impl Server {
         Ok(result)
     }
 
+    pub async fn skills_prepare_install_archive(&self, params: SkillsPrepareInstallArchiveParams) -> Result<SkillsPrepareInstallArchiveResult, RpcError> {
+        let home = self.0.home.clone();
+        tokio::task::spawn_blocking(move || install::guarded::prepare(&home, &params).map_err(install_error))
+            .await
+            .map_err(blocking_error)?
+    }
+
+    pub async fn skills_commit_install_archive(&self, params: SkillsCommitInstallArchiveParams) -> Result<SkillsCommitInstallArchiveResult, RpcError> {
+        let home = self.0.home.clone();
+        let result = tokio::task::spawn_blocking(move || install::guarded::commit(&home, &params).map_err(install_error))
+            .await
+            .map_err(blocking_error)??;
+        self.skills_changed();
+        Ok(result)
+    }
+
     pub async fn skills_remove(&self, params: SkillsRemoveParams) -> Result<Empty, RpcError> {
         let server = self.clone();
         tokio::task::spawn_blocking(move || -> Result<(), RpcError> {

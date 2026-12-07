@@ -18,6 +18,7 @@ import (
 	machinev1 "github.com/hermeshai/hermesh/gen/go/hermesh/machine/v1"
 	relayv1 "github.com/hermeshai/hermesh/gen/go/hermesh/relay/v1"
 	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
+	"github.com/hermeshai/hermesh/internal/kernel"
 	rt "github.com/hermeshai/hermesh/internal/runtime"
 	"github.com/hermeshai/hermesh/pkg/identity"
 	"github.com/hermeshai/hermesh/pkg/transport"
@@ -102,6 +103,7 @@ func (n *Machine) sessionNotice(sess *sessionv1.Session, ev *sessionv1.SessionEv
 	nt := &sessionv1.Notice{
 		At:        timestamppb.Now(),
 		SessionId: sess.SessionId,
+		MachineId: n.MachineID(),
 		Title:     sess.Title,
 		Project:   sess.ProjectId,
 		Agent:     agent,
@@ -123,7 +125,7 @@ func (n *Machine) sessionNotice(sess *sessionv1.Session, ev *sessionv1.SessionEv
 			}
 			nt.Kind = "question"
 			nt.Turn = q.GetTurn()
-			nt.Question = trimQuestion(q)
+			nt.Question = codingNoticeQuestion(nt.MachineId, sess, ev, nt.GetAt().AsTime())
 		case sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL:
 			nt.Kind = "session_request"
 			ap := ev.GetRequest().GetApproval()
@@ -323,6 +325,17 @@ func (n *Machine) sendWaitingNotices(conn *transport.RelayConn) {
 
 // trimQuestion keeps a question small enough for a notification (the push
 // service takes 4 KB): the text and options a lock screen can show.
+func codingNoticeQuestion(machine string, sess *sessionv1.Session, ev *sessionv1.SessionEvent, at time.Time) *sessionv1.Question {
+	q := trimQuestion(sess.GetProgress().GetPendingQuestion())
+	if q != nil {
+		// Establish eligibility from the real, untrimmed question: the
+		// push renderer may discard optional details or shorten labels.
+		q.ScopedQuickAnswerAvailable = machine != "" && sess.GetMachineId() == machine &&
+			kernel.QuickCodingNoticeReview(sess, ev.GetRequest(), ev.GetRun(), at) != nil
+	}
+	return q
+}
+
 func trimQuestion(q *sessionv1.Question) *sessionv1.Question {
 	if q == nil {
 		return nil

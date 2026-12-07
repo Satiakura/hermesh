@@ -375,6 +375,7 @@ type Engine struct {
 	sessionLocks     map[string]*sync.Mutex
 	cmdLocks         map[string]*refLock                                            // command_id -> in-flight idempotent command
 	waiters          map[string]chan runtime.ToolGateResult                         // request_id -> waiter
+	quickCodingGates map[string]*quickCodingGate                                    // exact synchronous question gate
 	deliverers       map[string]func(context.Context, runtime.ToolGateResult) error // request_id -> synchronous provider delivery
 	runCancels       map[string]context.CancelFunc                                  // run_id -> cancel
 	runDoneChs       map[string]<-chan struct{}                                     // run_id -> runCtx.Done()
@@ -503,6 +504,7 @@ func (e *Engine) spawnRun(sessionID, runID string, freshContext bool) {
 			e.mu.Lock()
 			delete(e.runCancels, runID)
 			delete(e.runDoneChs, runID)
+			delete(e.runInterruptedBy, runID)
 			e.mu.Unlock()
 		}()
 		e.driveRun(runCtx, sessionID, runID, freshContext)
@@ -1068,6 +1070,9 @@ func (e *Engine) recoverOrphans() error {
 				sess.Progress.PendingQuestion = nil
 			} else if hasPendingResumeReq {
 				sess.Status = sessionv1.SessionStatus_SESSION_STATUS_WAITING_INPUT
+				if question := sess.Progress.PendingQuestion; question != nil {
+					question.ScopedQuickAnswerAvailable = false
+				}
 			} else if crashedRun != nil {
 				sess.Progress.LastFailure = crashedRun.Failure
 				sess.Error = crashedRun.ErrorMessage
@@ -1105,6 +1110,9 @@ func (e *Engine) recoverOrphans() error {
 	for _, s := range sessions {
 		if s.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED && s.GetWorkspaceStrategy().GetArchiveCleanupPending() {
 			rem := DefaultArchiveGrace - time.Since(s.GetArchivedAt().AsTime())
+			if deadline := s.GetWorkspaceStrategy().GetArchiveCleanupNotBefore(); deadline != nil && deadline.IsValid() {
+				rem = time.Until(deadline.AsTime())
+			}
 			if rem < 50*time.Millisecond {
 				rem = 50 * time.Millisecond
 			}
@@ -2635,6 +2643,11 @@ func (e *Engine) StartSession(ctx context.Context, p *Principal, req *sessionv1.
 	if err := e.projectAllowsInstance(projectID, instCfg.InstanceId); err != nil {
 		return nil, err
 	}
+	if instCfg.Driver == "her" {
+		if _, err := e.loadCheckedHerTurnAttachments(req.Attachments); err != nil {
+			return nil, err
+		}
+	}
 	if sel, err = e.completeSelection(ctx, instCfg, ws.Path, sel); err != nil {
 		return nil, err
 	}
@@ -2867,21 +2880,69 @@ func (e *Engine) StartSession(ctx context.Context, p *Principal, req *sessionv1.
 }
 
 func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *sessionv1.DispatchMessageRequest) (*sessionv1.DispatchMessageResponse, error) {
+	if strings.HasPrefix(req.GetCommandId(), androidRecoveryPrefix) || strings.HasPrefix(req.GetCommandId(), guidedCodingAnswerPrefix) ||
+		strings.HasPrefix(req.GetCommandId(), parkedPlanApprovalPrefix) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded coding turns need the dedicated owner action"))
+	}
+	return e.dispatchMessage(ctx, p, req, nil, nil)
+}
+
+// A parked request is resolved alongside one new turn in the existing
+// immediate dispatch transaction, never via a subsequent dispatch or queue.
+type parkedCodingContinuation struct {
+	method      string
+	changed     func() error
+	findReceipt func() (*sessionv1.RespondRuntimeRequestResponse, error)
+	prepare     func(context.Context, *sessionv1.Session, *sessionv1.DispatchMessageRequest) error
+	settle      func(context.Context, *store.Tx, *sessionv1.Session, *sessionv1.ModelSelection,
+		identityv1.RuntimeMode, sessionv1.InteractionMode) (*sessionv1.RuntimeRequest, *sessionv1.TurnItem, error)
+	receipt *sessionv1.RespondRuntimeRequestResponse
+}
+
+func (e *Engine) dispatchMessage(ctx context.Context, p *Principal, req *sessionv1.DispatchMessageRequest,
+	recovery *sessionv1.RecoverCodingTurnRequest, parked *parkedCodingContinuation) (*sessionv1.DispatchMessageResponse, error) {
 	if p == nil {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("missing principal"))
 	}
-	var cached sessionv1.DispatchMessageResponse
+	retryRun, err := androidRetryRun(req, p)
+	if err != nil {
+		return nil, err
+	}
 	defer e.lockCommand(req.CommandId)()
-	if ok, err := e.st.GetReceipt(req.CommandId, "DispatchMessage", &cached); err != nil {
+	putReceipt := func(tx *store.Tx, response *sessionv1.DispatchMessageResponse) error {
+		return tx.PutReceipt(req.CommandId, "DispatchMessage", response)
+	}
+	var cached sessionv1.DispatchMessageResponse
+	if parked != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		receipt, err := parked.findReceipt()
+		if err != nil || receipt != nil {
+			parked.receipt = receipt
+			return nil, err
+		}
+	} else if recovery != nil {
+		response, save, err := e.androidRecoveryReceipt(p, recovery, req.CommandId)
+		if err != nil || response != nil {
+			return response, err
+		}
+		putReceipt = save
+	} else if ok, err := e.st.GetReceipt(req.CommandId, "DispatchMessage", &cached); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	} else if ok {
+		if retryRun != "" && (cached.GetSession().GetSessionId() != req.SessionId ||
+			cached.GetSession().GetMachineId() != req.MachineId || cached.GetRun().GetSessionId() != req.SessionId ||
+			cached.GetRun().GetRunId() == "" || cached.GetRun().GetRunId() == retryRun) {
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("the retry receipt is not on the selected execution machine"))
+		}
 		return &cached, nil
 	}
 	quotes, err := e.checkQuotes(req.SessionId, req.Quotes)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(req.Text) == "" && len(req.Attachments) == 0 && !hasMark(quotes) {
+	if parked == nil && strings.TrimSpace(req.Text) == "" && len(req.Attachments) == 0 && !hasMark(quotes) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("message text or attachment is required"))
 	}
 
@@ -2906,6 +2967,35 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 	if e.cfg.IsPaused != nil && e.cfg.IsPaused() {
 		unlock()
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("machine is paused"))
+	}
+	if parked != nil {
+		if err := parked.prepare(ctx, sess, req); err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+	var recoveryProvider *sessionv1.ProviderInstanceConfig
+	if recovery != nil {
+		recoveryProvider, err = e.prepareAndroidCodingRecovery(ctx, p, sess, recovery)
+		if err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+	if retryRun != "" {
+		if req.MachineId != sess.MachineId {
+			unlock()
+			return nil, connect.NewError(connect.CodeNotFound, errors.New("the session is not on the selected execution machine"))
+		}
+		runs, err := e.st.Runs(req.SessionId)
+		if err == nil {
+			effective := policy.EffectiveMode(e.machineMax(), p.GrantCeiling, sess.RuntimeMode)
+			err = androidCodingRetryTarget(sess, runs, p.Actor, retryRun, effective)
+		}
+		if err != nil {
+			unlock()
+			return nil, err
+		}
 	}
 
 	intent := req.Intent
@@ -2997,11 +3087,20 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 	// Mid-turn STEER path when an active run is running! (Shell shortcuts run in their own turn.)
 	if isActive && !isShellShortcut && intent != sessionv1.DispatchIntent_DISPATCH_INTENT_QUEUE && intent != sessionv1.DispatchIntent_DISPATCH_INTENT_FRESH_CONTEXT {
 		lease := e.sup.Get(sess.ActiveProviderSessionId)
-		canLiveSteer := sess.Status == sessionv1.SessionStatus_SESSION_STATUS_RUNNING &&
+		canLiveSteer := !sess.QueueHeld && sess.Status == sessionv1.SessionStatus_SESSION_STATUS_RUNNING &&
 			sess.PendingRequestId == "" &&
 			lease != nil && SelectionsEqual(lease.Selection, sel)
 		if canLiveSteer {
-			atts := e.loadTurnAttachments(req.Attachments)
+			var atts []runtime.TurnAttachment
+			if lease.DriverKind == "her" {
+				atts, err = e.loadCheckedHerTurnAttachments(req.Attachments)
+				if err != nil {
+					unlock()
+					return nil, err
+				}
+			} else {
+				atts = e.loadTurnAttachments(req.Attachments)
+			}
 			if sErr := lease.Session.Steer(ctx, agentPrompt(req.Text, quotes), atts); sErr == nil {
 				e.notePumpActivity(lease.ProviderSessionID)
 				var res *sessionv1.DispatchMessageResponse
@@ -3045,7 +3144,7 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 						Run:              proto.Clone(activeRun).(*sessionv1.Run),
 						SteeredActiveRun: true,
 					}
-					return tx.PutReceipt(req.CommandId, "DispatchMessage", res)
+					return putReceipt(tx, res)
 				})
 				unlock()
 				if mErr != nil {
@@ -3070,8 +3169,28 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 		if err != nil {
 			return err
 		}
+		if recovery != nil {
+			if err := e.checkAndroidCodingRecoveryCommit(ctx, tx, sess, sNow, recoveryProvider); err != nil {
+				return err
+			}
+		}
 		if sNow.Progress == nil {
 			sNow.Progress = &sessionv1.SessionProgress{}
+		}
+		queued, err := tx.QueuedRuns(sNow.SessionId)
+		if err != nil {
+			return err
+		}
+		var answered *sessionv1.RuntimeRequest
+		var answerAnchor *sessionv1.TurnItem
+		if parked != nil {
+			if len(queued) != 0 {
+				return parked.changed()
+			}
+			answered, answerAnchor, err = parked.settle(ctx, tx, sNow, sel, effMode, imode)
+			if err != nil {
+				return err
+			}
 		}
 		if !sNow.TitleRenamed && sNow.TitleState == sessionv1.TitleState_TITLE_STATE_SEED && !sNow.TitleGenerating && sNow.GetLineage().GetRelationship() != "subagent" {
 			loc := runtime.ResolveLocale(req.Locale, sNow.TitleLocale)
@@ -3102,10 +3221,6 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 			sNow.InteractionMode = imode
 		}
 
-		queued, err := tx.QueuedRuns(sNow.SessionId)
-		if err != nil {
-			return err
-		}
 		queueIntent := intent == sessionv1.DispatchIntent_DISPATCH_INTENT_QUEUE
 		waitingGateSteer := sNow.ActiveRunId != "" &&
 			sNow.Status == sessionv1.SessionStatus_SESSION_STATUS_WAITING_INPUT &&
@@ -3119,7 +3234,7 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 			targetCaps = targetDrv.Capabilities(targetInstCfg.GetAcpFlavor())
 		}
 		sameSel := SelectionsEqual(sNow.ModelSelection, sel)
-		steerInterrupt := sNow.ActiveRunId != "" && !isShellShortcut && (waitingGateSteer ||
+		steerInterrupt := !sNow.QueueHeld && sNow.ActiveRunId != "" && !isShellShortcut && (waitingGateSteer ||
 			(intent == sessionv1.DispatchIntent_DISPATCH_INTENT_STEER && (!targetCaps.GetMidTurnSteer() || !sameSel)))
 		if steerInterrupt {
 			sNow.QueueHeld = false
@@ -3132,6 +3247,9 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 			(queueIntent && len(queued) > 0)
 
 		if shouldQueue {
+			if parked != nil {
+				return parked.changed()
+			}
 			qOrder := 1000.0
 			if len(queued) > 0 {
 				if steerInterrupt || intent == sessionv1.DispatchIntent_DISPATCH_INTENT_STEER {
@@ -3185,12 +3303,14 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 			if !steerInterrupt && intent == sessionv1.DispatchIntent_DISPATCH_INTENT_STEER {
 				e.wakeRetryWait(sNow.SessionId)
 			}
-			return tx.PutReceipt(req.CommandId, "DispatchMessage", res)
+			return putReceipt(tx, res)
 		}
 
-		supersededReq, supersededItem, err := dismissPendingRequestTx(tx, sNow, p.Actor)
-		if err != nil {
-			return err
+		if parked == nil {
+			answered, answerAnchor, err = dismissPendingRequestTx(tx, sNow, p.Actor)
+			if err != nil {
+				return err
+			}
 		}
 
 		now := timestamppb.Now()
@@ -3217,6 +3337,7 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 			InteractionMode:        imode,
 			QuestionTimeoutSeconds: req.QuestionTimeoutSeconds,
 			StartedAt:              now,
+			RecoveryOfRunId:        recovery.GetFailedRunId(),
 		}
 		sNow.ActiveRunId = startedRun.RunId
 		sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_RUNNING
@@ -3247,13 +3368,13 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 		if err := putSessionSynced(tx, sNow); err != nil {
 			return err
 		}
-		if supersededReq != nil {
+		if answered != nil {
 			if err := tx.AppendEvent(&sessionv1.SessionEvent{
 				SessionId: sNow.SessionId,
 				Type:      "request.resolved",
 				Session:   sNow,
-				Item:      supersededItem,
-				Request:   supersededReq,
+				Item:      answerAnchor,
+				Request:   answered,
 			}); err != nil {
 				return err
 			}
@@ -3282,7 +3403,14 @@ func (e *Engine) DispatchMessage(ctx context.Context, p *Principal, req *session
 			Session: proto.Clone(sNow).(*sessionv1.Session),
 			Run:     proto.Clone(startedRun).(*sessionv1.Run),
 		}
-		return tx.PutReceipt(req.CommandId, "DispatchMessage", res)
+		if parked != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			parked.receipt = &sessionv1.RespondRuntimeRequestResponse{Session: res.Session, Request: answered}
+			return tx.PutReceipt(req.CommandId, parked.method, parked.receipt)
+		}
+		return putReceipt(tx, res)
 	})
 	unlock()
 	if err != nil {
@@ -4287,6 +4415,10 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 				var historyItems []*sessionv1.TurnItem
 				for _, it := range priorItems {
 					if it.RunId != runID {
+						if curRun.GetRecoveryOfRunId() != "" && len(it.GetAttachments()) != 0 {
+							it = proto.Clone(it).(*sessionv1.TurnItem)
+							it.Attachments = nil
+						}
 						historyItems = append(historyItems, it)
 					}
 				}
@@ -4310,7 +4442,7 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 			resumeAtItemID := ""
 			forkOnResume := false
 			var unstartedPrompts []string
-			if currentPS == nil && !freshContext {
+			if currentPS == nil && !freshContext && curRun.GetRecoveryOfRunId() == "" {
 				for _, pr := range runs {
 					if isPriorUnstarted(pr) {
 						unstartedPrompts = append(unstartedPrompts, pr.Prompt)
@@ -4550,15 +4682,25 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 			}
 			return
 		}
-		if err := activeLease.Session.StartTurn(runCtx, runtime.TurnInput{
-			RunID:           runID,
-			Prompt:          promptToSend,
-			HandoffPrefix:   handoffPrefix,
-			Attachments:     e.loadTurnAttachments(curRun.Attachments),
-			Selection:       curRun.ModelSelection,
-			EffectiveMode:   curRun.RuntimeMode,
-			InteractionMode: curRun.InteractionMode,
-		}); err != nil {
+		var atts []runtime.TurnAttachment
+		var startErr error
+		if instCfg.Driver == "her" {
+			atts, startErr = e.loadCheckedHerTurnAttachments(curRun.Attachments)
+		} else {
+			atts = e.loadTurnAttachments(curRun.Attachments)
+		}
+		if startErr == nil {
+			startErr = activeLease.Session.StartTurn(runCtx, runtime.TurnInput{
+				RunID:           runID,
+				Prompt:          promptToSend,
+				HandoffPrefix:   handoffPrefix,
+				Attachments:     atts,
+				Selection:       curRun.ModelSelection,
+				EffectiveMode:   curRun.RuntimeMode,
+				InteractionMode: curRun.InteractionMode,
+			})
+		}
+		if err := startErr; err != nil {
 			pump.clearActiveIf(runID)
 			activeLease.SetInTurn(false)
 			e.stopLeasePump(activePS.ProviderSessionId, activeLease)
@@ -4580,6 +4722,7 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 			e.finishRunFailed(sessionID, runID, "turn_start_failed", err.Error(), f)
 			return
 		}
+		turn.sent.Store(true)
 		tl.Mark("turn_send")
 		e.drainPendingSteerRuns(runCtx, sessionID, runID, activeLease)
 
@@ -4690,7 +4833,8 @@ func (e *Engine) drainPendingSteerRuns(ctx context.Context, sessionID, activeRun
 	for {
 		unlock := e.lockSession(sessionID)
 		sess, err := e.st.Session(sessionID)
-		if err != nil || sess.ActiveRunId != activeRunID || sess.Status != sessionv1.SessionStatus_SESSION_STATUS_RUNNING || sess.PendingRequestId != "" {
+		if err != nil || ctx.Err() != nil || sess.ActiveRunId != activeRunID || sess.QueueHeld ||
+			sess.Status != sessionv1.SessionStatus_SESSION_STATUS_RUNNING || sess.PendingRequestId != "" {
 			unlock()
 			return
 		}
@@ -5007,6 +5151,7 @@ type activeTurnHandle struct {
 	attemptStartedAt time.Time
 	startKind        string                           // how the run's agent was started: new, resume, warm
 	timeline         atomic.Pointer[runtime.Timeline] // until the turn's first output
+	sent             atomic.Bool                      // StartTurn accepted this foreground run
 	hadActivity      atomic.Bool
 	retryFreshLease  atomic.Bool
 	retryAuto        atomic.Bool
@@ -5292,13 +5437,18 @@ func (e *Engine) ensureContinuationTurn(pump *leasePump) *activeTurnHandle {
 	}
 	sessionID := pump.lease.SessionID
 	unlock := e.lockSession(sessionID)
+	if e.getLeasePump(pump.lease.ProviderSessionID) != pump {
+		unlock()
+		return nil
+	}
 
 	if cur := pump.resumeActiveWakeup(); cur != nil {
 		unlock()
 		return cur
 	}
 	sess, err := e.st.Session(sessionID)
-	if err != nil || sess.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED {
+	if err != nil || sess.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED ||
+		sess.QueueHeld && sess.ActiveRunId == "" {
 		unlock()
 		return nil
 	}
@@ -7981,16 +8131,33 @@ func (e *Engine) makeGate(sessionID, workdir string) runtime.GateFunc {
 
 		reqID := newID("req")
 		waitCh := make(chan runtime.ToolGateResult, 1)
+		var quick *quickCodingGate
+		var quickCalls <-chan quickCodingCall
+		if req.Kind == sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_USER_INPUT &&
+			runID != "" && !req.Background && !req.Delegated && req.Deliver == nil {
+			quick = &quickCodingGate{calls: make(chan quickCodingCall), done: make(chan struct{})}
+			quickCalls = quick.calls
+		}
 		e.mu.Lock()
 		e.waiters[reqID] = waitCh
 		if req.Deliver != nil {
 			e.deliverers[reqID] = req.Deliver
+		}
+		if quick != nil {
+			if e.quickCodingGates == nil {
+				e.quickCodingGates = make(map[string]*quickCodingGate)
+			}
+			e.quickCodingGates[reqID] = quick
 		}
 		e.mu.Unlock()
 		defer func() {
 			e.mu.Lock()
 			delete(e.waiters, reqID)
 			delete(e.deliverers, reqID)
+			if quick != nil {
+				delete(e.quickCodingGates, reqID)
+				close(quick.done)
+			}
 			e.mu.Unlock()
 		}()
 
@@ -8043,6 +8210,8 @@ func (e *Engine) makeGate(sessionID, workdir string) runtime.GateFunc {
 					AskedAt:              timestamppb.New(now),
 					ExpiresAt:            expiresAt,
 					LocalAnswerAvailable: true,
+					ScopedQuickAnswerAvailable: quick != nil && sNow.GetActiveRunId() == runID &&
+						!isHerConversation(sNow),
 				}
 			}
 			if err := tx.PutRuntimeRequest(rr); err != nil {
@@ -8139,71 +8308,109 @@ func (e *Engine) makeGate(sessionID, workdir string) runtime.GateFunc {
 			}
 		}
 
-		select {
-		case res := <-waitCh:
-			if res.CancelTurn {
-				expirePending()
-			}
-			return res, nil
-		case <-timerC:
-			expEvs, _ := e.st.Mutate(func(tx *store.Tx) error {
-				cur, err := tx.GetRuntimeRequest(reqID)
-				if err != nil || cur.Status != sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_PENDING {
-					return nil
+		for {
+			select {
+			case call := <-quickCalls:
+				// Settle while this exact waiter owns its gate. The timeout and
+				// run cancellation branches cannot award a second outcome.
+				if ctx.Err() != nil || !rewindRunContextLive(runDoneCh) {
+					call.response <- quickCodingResult{err: quickCodingChanged()}
+					continue
 				}
-				cur.Status = sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_EXPIRED
-				cur.QuestionResolution = sessionv1.QuestionResolution_QUESTION_RESOLUTION_TIMED_OUT
-				cur.ResolvedAt = timestamppb.Now()
-				_ = tx.PutRuntimeRequest(cur)
-				reqItem := &sessionv1.TurnItem{
-					ItemId:    "reqitm_" + reqID,
-					SessionId: sessionID,
-					RunId:     runID,
-					Kind:      sessionv1.TurnItemKind_TURN_ITEM_KIND_RUNTIME_REQUEST,
-					Status:    "expired",
-					RequestId: reqID,
-				}
-				_ = tx.PutTurnItem(reqItem)
-				sNow, sErr := tx.GetSession(sessionID)
-				if sErr != nil {
-					return nil
-				}
-				if rNow, rErr := tx.GetRun(runID); rErr == nil {
-					rNow.Status = sessionv1.RunStatus_RUN_STATUS_RUNNING
-					_ = tx.PutRun(rNow)
-				}
-				if sNow.ActiveRunId != "" {
-					sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_RUNNING
+				answerCtx, cancel := context.WithCancel(call.ctx)
+				stop := context.AfterFunc(ctx, cancel)
+				var reply *sessionv1.RespondRuntimeRequestRequest
+				if call.guided != nil {
+					reply = guidedCodingResponse(call.guided)
 				} else {
-					sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_IDLE
+					target := call.request.GetTarget()
+					reply = &sessionv1.RespondRuntimeRequestRequest{
+						CommandId: quickCodingCommand(target), MachineId: target.GetMachineId(), SessionId: target.GetSessionId(),
+						RequestId: target.GetRequestId(), Answers: map[string]*sessionv1.QuestionAnswer{
+							target.GetItemId(): {SelectedOptions: []string{call.request.GetOptionLabel()}},
+						},
+					}
 				}
-				if sNow.PendingRequestId == reqID {
-					sNow.PendingRequestId = ""
+				response, err := e.respondRuntimeRequest(answerCtx, call.p, reply, call.request, call.guided)
+				stop()
+				cancel()
+				if err == nil {
+					// The shared settlement queued the answer to this waiter.
+					// Read it before returning our response to the phone.
+					select {
+					case result := <-waitCh:
+						call.response <- quickCodingResult{response: response}
+						return result, nil
+					default:
+						err = quickCodingChanged()
+					}
 				}
-				if sNow.Progress != nil {
-					sNow.Progress.PendingQuestion = nil
+				call.response <- quickCodingResult{err: err}
+			case res := <-waitCh:
+				if res.CancelTurn {
+					expirePending()
 				}
-				_ = putSessionSynced(tx, sNow)
-				return tx.AppendEvent(&sessionv1.SessionEvent{
-					SessionId: sessionID,
-					Type:      "request.resolved",
-					Session:   sNow,
-					Item:      reqItem,
-					Request:   cur,
+				return res, nil
+			case <-timerC:
+				expEvs, _ := e.st.Mutate(func(tx *store.Tx) error {
+					cur, err := tx.GetRuntimeRequest(reqID)
+					if err != nil || cur.Status != sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_PENDING {
+						return nil
+					}
+					cur.Status = sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_EXPIRED
+					cur.QuestionResolution = sessionv1.QuestionResolution_QUESTION_RESOLUTION_TIMED_OUT
+					cur.ResolvedAt = timestamppb.Now()
+					_ = tx.PutRuntimeRequest(cur)
+					reqItem := &sessionv1.TurnItem{
+						ItemId:    "reqitm_" + reqID,
+						SessionId: sessionID,
+						RunId:     runID,
+						Kind:      sessionv1.TurnItemKind_TURN_ITEM_KIND_RUNTIME_REQUEST,
+						Status:    "expired",
+						RequestId: reqID,
+					}
+					_ = tx.PutTurnItem(reqItem)
+					sNow, sErr := tx.GetSession(sessionID)
+					if sErr != nil {
+						return nil
+					}
+					if rNow, rErr := tx.GetRun(runID); rErr == nil {
+						rNow.Status = sessionv1.RunStatus_RUN_STATUS_RUNNING
+						_ = tx.PutRun(rNow)
+					}
+					if sNow.ActiveRunId != "" {
+						sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_RUNNING
+					} else {
+						sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_IDLE
+					}
+					if sNow.PendingRequestId == reqID {
+						sNow.PendingRequestId = ""
+					}
+					if sNow.Progress != nil {
+						sNow.Progress.PendingQuestion = nil
+					}
+					_ = putSessionSynced(tx, sNow)
+					return tx.AppendEvent(&sessionv1.SessionEvent{
+						SessionId: sessionID,
+						Type:      "request.resolved",
+						Session:   sNow,
+						Item:      reqItem,
+						Request:   cur,
+					})
 				})
-			})
-			e.publish(expEvs, nil)
-			return runtime.ToolGateResult{Allowed: false, Feedback: fmt.Sprintf(noAnswerQuestionFormat, qTimeout)}, nil
-		case <-runDoneCh:
-			expirePending()
-			return runtime.ToolGateResult{CancelTurn: true}, context.Canceled
-		case <-ctx.Done():
-			expirePending()
-			if req.Delegated {
-				// Answered where the agent itself asked (Her's chat): the turn goes on.
-				e.resumeAfterRequest(sessionID, runID, reqID)
+				e.publish(expEvs, nil)
+				return runtime.ToolGateResult{Allowed: false, Feedback: fmt.Sprintf(noAnswerQuestionFormat, qTimeout)}, nil
+			case <-runDoneCh:
+				expirePending()
+				return runtime.ToolGateResult{CancelTurn: true}, context.Canceled
+			case <-ctx.Done():
+				expirePending()
+				if req.Delegated {
+					// Answered where the agent itself asked (Her's chat): the turn goes on.
+					e.resumeAfterRequest(sessionID, runID, reqID)
+				}
+				return runtime.ToolGateResult{CancelTurn: true}, ctx.Err()
 			}
-			return runtime.ToolGateResult{CancelTurn: true}, ctx.Err()
 		}
 	}
 }
@@ -8277,6 +8484,16 @@ func (e *Engine) canAnswerQuestion(p *Principal, sess *sessionv1.Session, run *s
 }
 
 func (e *Engine) RespondRuntimeRequest(ctx context.Context, p *Principal, req *sessionv1.RespondRuntimeRequestRequest) (*sessionv1.RespondRuntimeRequestResponse, error) {
+	if strings.HasPrefix(req.GetCommandId(), quickCodingAnswerPrefix) || strings.HasPrefix(req.GetCommandId(), guidedCodingAnswerPrefix) ||
+		strings.HasPrefix(req.GetCommandId(), parkedPlanApprovalPrefix) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded coding answers require the dedicated owner action"))
+	}
+	return e.respondRuntimeRequest(ctx, p, req, nil, nil)
+}
+
+func (e *Engine) respondRuntimeRequest(ctx context.Context, p *Principal, req *sessionv1.RespondRuntimeRequestRequest,
+	quick *sessionv1.AnswerQuickCodingQuestionRequest, guided *sessionv1.AnswerCodingQuestionRequest,
+) (*sessionv1.RespondRuntimeRequestResponse, error) {
 	if p == nil {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("missing principal"))
 	}
@@ -8285,7 +8502,17 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, p *Principal, req *s
 	}
 	var cached sessionv1.RespondRuntimeRequestResponse
 	defer e.lockCommand(req.CommandId)()
-	if ok, err := e.st.GetReceipt(req.CommandId, "RespondRuntimeRequest", &cached); err != nil {
+	method := "RespondRuntimeRequest"
+	if quick != nil || guided != nil {
+		if guided != nil {
+			method = guidedCodingAnswerMethod
+		} else {
+			method = quickCodingAnswerMethod
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	} else if ok, err := e.st.GetReceipt(req.CommandId, method, &cached); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	} else if ok {
 		return &cached, nil
@@ -8351,6 +8578,23 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, p *Principal, req *s
 	waitCh := e.waiters[target.RequestId]
 	deliver := e.deliverers[target.RequestId]
 	e.mu.Unlock()
+
+	if quick != nil {
+		run, _ := e.st.Run(target.GetRunId())
+		if waitCh == nil || deliver != nil || !quickCodingAnswerLive(sess, target, run, quick, time.Now()) ||
+			(e.cfg.IsPaused != nil && e.cfg.IsPaused()) {
+			unlock()
+			return nil, quickCodingChanged()
+		}
+	}
+	if guided != nil {
+		run, _ := e.st.Run(guided.GetRunId())
+		if waitCh == nil || deliver != nil || !guidedQuestionIsLive(sess, target, run, guided, time.Now()) ||
+			(e.cfg.IsPaused != nil && e.cfg.IsPaused()) {
+			unlock()
+			return nil, quickCodingChanged()
+		}
+	}
 
 	var gateRes runtime.ToolGateResult
 	var resumePrompt string
@@ -8442,6 +8686,28 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, p *Principal, req *s
 		if err != nil {
 			return err
 		}
+		if quick != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pending, _ := tx.GetRuntimeRequest(req.RequestId)
+			run, _ := tx.GetRun(quick.GetTarget().GetRunId())
+			if !quickCodingAnswerLive(sNow, pending, run, quick, time.Now()) ||
+				(e.cfg.IsPaused != nil && e.cfg.IsPaused()) {
+				return quickCodingChanged()
+			}
+		}
+		if guided != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pending, _ := tx.GetRuntimeRequest(guided.GetRequestId())
+			run, _ := tx.GetRun(guided.GetRunId())
+			if !guidedQuestionIsLive(sNow, pending, run, guided, time.Now()) ||
+				(e.cfg.IsPaused != nil && e.cfg.IsPaused()) {
+				return quickCodingChanged()
+			}
+		}
 		if sNow.Progress == nil {
 			sNow.Progress = &sessionv1.SessionProgress{}
 		}
@@ -8512,7 +8778,7 @@ func (e *Engine) RespondRuntimeRequest(ctx context.Context, p *Principal, req *s
 			Session: proto.Clone(sNow).(*sessionv1.Session),
 			Request: proto.Clone(target).(*sessionv1.RuntimeRequest),
 		}
-		return tx.PutReceipt(req.CommandId, "RespondRuntimeRequest", res)
+		return tx.PutReceipt(req.CommandId, method, res)
 	})
 	unlock()
 	if err != nil {
@@ -9310,9 +9576,14 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 	if p == nil {
 		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("missing principal"))
 	}
+	receiptMethod, err := e.reviewedArchiveMethod(p, req)
+	if err != nil {
+		return nil, err
+	}
+	reviewed := req.GetArchiveReview() != ""
 	var cached sessionv1.UpdateSessionResponse
 	defer e.lockCommand(req.CommandId)()
-	if ok, err := e.st.GetReceipt(req.CommandId, "UpdateSession", &cached); err != nil {
+	if ok, err := e.st.GetReceipt(req.CommandId, receiptMethod, &cached); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	} else if ok {
 		return &cached, nil
@@ -9327,6 +9598,11 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 	}
 	if !p.canViewSession(sess) {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
+	}
+	if reviewed {
+		if err := checkReviewedArchive(req, sess); err != nil {
+			return nil, err
+		}
 	}
 
 	nextSel := proto.Clone(sess.ModelSelection).(*sessionv1.ModelSelection)
@@ -9437,7 +9713,7 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 	deferCleanup := archivingNow && grace > 0
 	immediateCleanup := (archivingNow && grace == 0) ||
 		(req.HasArchived && req.Archived && sess.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED && grace == 0 && wasCleanupPending)
-	if immediateCleanup || unarchivingNow {
+	if immediateCleanup || unarchivingNow && !reviewed {
 		e.cancelArchiveCleanup(req.SessionId)
 	}
 	if immediateCleanup && sess.ActiveDaemonCount > 0 && lease != nil {
@@ -9454,6 +9730,19 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 		sNow, err := tx.GetSession(req.SessionId)
 		if err != nil {
 			return err
+		}
+		if reviewed {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if req.GetArchived() {
+				if _, _, err := tx.RefreshSessionBackgroundCounts(sNow); err != nil {
+					return err
+				}
+			}
+			if err := checkReviewedArchive(req, sNow); err != nil {
+				return err
+			}
 		}
 		if prev := sNow.GetModelSelection().GetInstanceId(); prev != "" && nextSel.GetInstanceId() != "" && prev != nextSel.GetInstanceId() {
 			sNow.ContextUsage = nil
@@ -9523,6 +9812,10 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 					}
 					sNow.WorkspaceStrategy.ArchiveCleanupPending = deferCleanup
 					sNow.WorkspaceStrategy.WorktreeKept = false
+					sNow.WorkspaceStrategy.ArchiveCleanupNotBefore = nil
+					if reviewed && deferCleanup {
+						sNow.WorkspaceStrategy.ArchiveCleanupNotBefore = timestamppb.New(sNow.ArchivedAt.AsTime().Add(grace))
+					}
 				}
 			} else if sNow.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED {
 				wasCleanupPending = sNow.GetWorkspaceStrategy().GetArchiveCleanupPending()
@@ -9530,6 +9823,7 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 				sNow.ArchivedAt = nil
 				if sNow.WorkspaceStrategy != nil {
 					sNow.WorkspaceStrategy.ArchiveCleanupPending = false
+					sNow.WorkspaceStrategy.ArchiveCleanupNotBefore = nil
 					sNow.WorkspaceStrategy.WorktreeKept = false
 				}
 			}
@@ -9581,10 +9875,13 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 			Session:           proto.Clone(sNow).(*sessionv1.Session),
 			TransitionApplied: string(plan.Action),
 		}
-		return tx.PutReceipt(req.CommandId, "UpdateSession", res)
+		return tx.PutReceipt(req.CommandId, receiptMethod, res)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if reviewed && unarchivingNow {
+		e.cancelArchiveCleanup(req.SessionId)
 	}
 	if refreshedArchiveBg && lease != nil {
 		lease.SetBackgroundCounts(int(archiveAwaitedCnt), int(archiveDaemonCnt))
@@ -9613,7 +9910,7 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 					res.Session = proto.Clone(sNow).(*sessionv1.Session)
 				}
 				if req.CommandId != "" {
-					return tx.PutReceipt(req.CommandId, "UpdateSession", res)
+					return tx.PutReceipt(req.CommandId, receiptMethod, res)
 				}
 				return nil
 			})
@@ -9754,6 +10051,12 @@ func (e *Engine) runArchiveCleanup(sessionID string) {
 	if err != nil || sess.Status != sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED || !sess.GetWorkspaceStrategy().GetArchiveCleanupPending() {
 		return
 	}
+	if deadline := sess.GetWorkspaceStrategy().GetArchiveCleanupNotBefore(); deadline != nil && deadline.IsValid() {
+		if rem := time.Until(deadline.AsTime()); rem > 0 {
+			e.scheduleArchiveCleanup(sessionID, rem)
+			return
+		}
+	}
 	_, drv, _ := e.resolveInstanceConfig(nil, sess.ProjectId, sess.GetModelSelection().GetInstanceId())
 	var currentPS *sessionv1.ProviderSession
 	if sess.ActiveProviderSessionId != "" {
@@ -9796,6 +10099,7 @@ func (e *Engine) runArchiveCleanup(sessionID string) {
 			sNow.WorkspaceStrategy = &sessionv1.WorkspaceStrategy{}
 		}
 		sNow.WorkspaceStrategy.ArchiveCleanupPending = false
+		sNow.WorkspaceStrategy.ArchiveCleanupNotBefore = nil
 		sNow.WorkspaceStrategy.WorktreeKept = kept
 		syncSessionSummary(sNow)
 		if err := tx.PutSessionPreserveUpdatedAt(sNow); err != nil {
@@ -10048,7 +10352,23 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 	if sess.ActiveRunId != "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot rollback while a run is active; stop it first"))
 	}
+	return e.rollbackCheckpointLocked(ctx, p, req, sess, nil, func(tx *store.Tx, res *sessionv1.RollbackCheckpointResponse) error {
+		return tx.PutReceipt(req.CommandId, "RollbackCheckpoint", res)
+	})
+}
 
+// A guarded message rewind changes no provider state before commit. Its
+// transaction hook can do a separately verified, compensatable file restore.
+type checkpointRewindGuard struct {
+	restoreFiles   bool
+	beforeMutation func(*sessionv1.Session) error
+}
+
+// rollbackCheckpointLocked runs only while the caller owns the session lock.
+func (e *Engine) rollbackCheckpointLocked(ctx context.Context, p *Principal, req *sessionv1.RollbackCheckpointRequest,
+	sess *sessionv1.Session, guard *checkpointRewindGuard,
+	writeReceipt func(*store.Tx, *sessionv1.RollbackCheckpointResponse) error,
+) (*sessionv1.RollbackCheckpointResponse, error) {
 	mode := req.Mode
 	if mode == sessionv1.RewindMode_REWIND_MODE_UNSPECIFIED {
 		if req.RestoreFiles {
@@ -10059,9 +10379,19 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 	}
 	restoreCode := mode == sessionv1.RewindMode_REWIND_MODE_CONVERSATION_AND_CODE || mode == sessionv1.RewindMode_REWIND_MODE_CODE_ONLY
 	rewindConv := mode == sessionv1.RewindMode_REWIND_MODE_CONVERSATION_AND_CODE || mode == sessionv1.RewindMode_REWIND_MODE_CONVERSATION_ONLY
+	if guard != nil && (mode != sessionv1.RewindMode_REWIND_MODE_CONVERSATION_ONLY || req.InterruptActive ||
+		req.RestoreFiles || req.BeforeRunOrdinal == 0 || req.CheckpointId != "") {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("guarded rewind cannot invoke legacy file restore or interruption"))
+	}
 
-	runs, _ := e.st.Runs(req.SessionId)
-	ckpts, _ := e.st.Checkpoints(req.SessionId)
+	runs, err := e.st.Runs(req.SessionId)
+	if err != nil {
+		return nil, err
+	}
+	ckpts, err := e.st.Checkpoints(req.SessionId)
+	if err != nil {
+		return nil, err
+	}
 	var target *sessionv1.Checkpoint
 	var maxOrdinal uint32
 
@@ -10188,7 +10518,7 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 				Session:    proto.Clone(sNow).(*sessionv1.Session),
 				Checkpoint: target,
 			}
-			return tx.PutReceipt(req.CommandId, "RollbackCheckpoint", res)
+			return writeReceipt(tx, res)
 		})
 		if err != nil {
 			return nil, err
@@ -10198,7 +10528,7 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 	}
 
 	// Conversation rewind (CONVERSATION_AND_CODE or CONVERSATION_ONLY):
-	if sess.ActiveProviderSessionId != "" {
+	if guard == nil && sess.ActiveProviderSessionId != "" {
 		if lease := e.sup.Get(sess.ActiveProviderSessionId); lease != nil {
 			if bc, ok := lease.Session.(runtime.BackgroundController); ok {
 				_ = bc.StopBackgroundTask(ctx, "")
@@ -10221,7 +10551,10 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 		}
 	}
 
-	pss, _ := e.st.ProviderSessions(req.SessionId)
+	pss, err := e.st.ProviderSessions(req.SessionId)
+	if err != nil {
+		return nil, err
+	}
 	psByID := map[string]*sessionv1.ProviderSession{}
 	for _, ps := range pss {
 		psByID[ps.ProviderSessionId] = ps
@@ -10233,7 +10566,7 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 
 	if maxOrdinal > 0 && keptRun != nil && keptRun.ProviderSessionId != "" {
 		if keptPS := psByID[keptRun.ProviderSessionId]; keptPS != nil {
-			if keptPS.ProviderSessionId == sess.ActiveProviderSessionId &&
+			if guard == nil && keptPS.ProviderSessionId == sess.ActiveProviderSessionId &&
 				targetRun != nil && targetRun.ProviderSessionId == keptPS.ProviderSessionId &&
 				targetRun.NativeUserItemId != "" {
 				if liveLease := e.sup.Get(keptPS.ProviderSessionId); liveLease != nil && liveLease.Session != nil && liveLease.Session.Alive() {
@@ -10268,7 +10601,7 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 		}
 	}
 
-	if !hotRewound && sess.ActiveProviderSessionId != "" {
+	if guard == nil && !hotRewound && sess.ActiveProviderSessionId != "" {
 		e.stopLeasePump(sess.ActiveProviderSessionId, nil)
 		e.sup.Detach(sess.ActiveProviderSessionId, false)
 	}
@@ -10277,7 +10610,10 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 	if restoreCode {
 		rbCp = target
 	}
-	gitStatus := e.inspectSessionGitStatus(ctx, sess, rbCp, restoredCumStat)
+	var gitStatus *sessionv1.GitStatus
+	if guard == nil || !guard.restoreFiles {
+		gitStatus = e.inspectSessionGitStatus(ctx, sess, rbCp, restoredCumStat)
+	}
 
 	var res *sessionv1.RollbackCheckpointResponse
 	events, err := e.st.Mutate(func(tx *store.Tx) error {
@@ -10285,29 +10621,59 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 		if err != nil {
 			return err
 		}
+		if guard != nil {
+			queued, err := tx.QueuedRuns(req.SessionId)
+			if err != nil {
+				return err
+			}
+			awaited, daemon, err := tx.RefreshSessionBackgroundCounts(sNow)
+			if err != nil {
+				return err
+			}
+			if len(queued) != 0 || awaited != 0 || daemon != 0 {
+				return rewindReviewChanged()
+			}
+			if err := guard.beforeMutation(sNow); err != nil {
+				return err
+			}
+			if guard.restoreFiles {
+				gitStatus = e.inspectSessionGitStatus(ctx, sNow, target, nil)
+			}
+		}
 		if sNow.Progress == nil {
 			sNow.Progress = &sessionv1.SessionProgress{}
 		}
-		supReq, supItem, dErr := dismissPendingRequestTx(tx, sNow, p.Actor)
-		if dErr != nil {
-			return dErr
+		var supReq *sessionv1.RuntimeRequest
+		var supItem *sessionv1.TurnItem
+		if guard == nil {
+			supReq, supItem, err = dismissPendingRequestTx(tx, sNow, p.Actor)
+			if err != nil {
+				return err
+			}
 		}
 		removedRuns := map[string]bool{}
 		var cancelledQueued []*sessionv1.Run
 		now := timestamppb.Now()
 		for _, r := range runs {
 			if r.Status == sessionv1.RunStatus_RUN_STATUS_QUEUED {
+				if guard != nil {
+					return rewindReviewChanged()
+				}
 				if req.BeforeRunOrdinal > 0 {
 					r.Status = sessionv1.RunStatus_RUN_STATUS_CANCELLED
 					r.CompletedAt = now
-					_ = tx.PutRun(r)
+					if err := tx.PutRun(r); err != nil {
+						return err
+					}
 					cancelledQueued = append(cancelledQueued, r)
 				}
 				continue
 			}
 			if r.Ordinal > maxOrdinal && r.Status != sessionv1.RunStatus_RUN_STATUS_ROLLED_BACK && r.Status != sessionv1.RunStatus_RUN_STATUS_CANCELLED {
 				r.Status = sessionv1.RunStatus_RUN_STATUS_ROLLED_BACK
-				_ = tx.PutRun(r)
+				if err := tx.PutRun(r); err != nil {
+					return err
+				}
 				removedRuns[r.RunId] = true
 			}
 		}
@@ -10317,14 +10683,20 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 		if err := tx.DeleteCheckpointsAfterOrdinal(req.SessionId, maxOrdinal); err != nil {
 			return err
 		}
-		_, _, _ = tx.StopRunningBackgroundTasks(req.SessionId, "", "rewound to earlier turn")
-		_, _, _ = tx.RefreshSessionBackgroundCounts(sNow)
+		if guard == nil {
+			_, _, _ = tx.StopRunningBackgroundTasks(req.SessionId, "", "rewound to earlier turn")
+			_, _, _ = tx.RefreshSessionBackgroundCounts(sNow)
+		}
 
 		if !hotRewound && sNow.ActiveProviderSessionId != "" && (updatedColdPS == nil || updatedColdPS.ProviderSessionId != sNow.ActiveProviderSessionId) {
 			if prevPS, psErr := tx.GetProviderSession(sNow.ActiveProviderSessionId); psErr == nil {
 				prevPS.ProcessAlive = false
 				prevPS.PostRewindNotice = ""
-				_ = tx.PutProviderSession(prevPS)
+				if err := tx.PutProviderSession(prevPS); err != nil {
+					return err
+				}
+			} else if !errors.Is(psErr, store.ErrNotFound) {
+				return psErr
 			}
 		}
 		if updatedColdPS != nil {
@@ -10334,7 +10706,9 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 		} else if hotRewound && nextActivePSID != "" {
 			if hotPS, psErr := tx.GetProviderSession(nextActivePSID); psErr == nil && hotPS.PostRewindNotice != "" {
 				hotPS.PostRewindNotice = ""
-				_ = tx.PutProviderSession(hotPS)
+				if err := tx.PutProviderSession(hotPS); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -10350,24 +10724,28 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 			sNow.ContextUsage = nil
 			sNow.ProviderSessionRef = ""
 		}
-		remQueued, _ := tx.QueuedRuns(req.SessionId)
+		remQueued, err := tx.QueuedRuns(req.SessionId)
+		if err != nil {
+			return err
+		}
 		sNow.ActiveProviderSessionId = nextActivePSID
 		sNow.ActiveRunId = ""
 		sNow.PendingRequestId = ""
 		sNow.QueuedRunCount = uint32(len(remQueued))
-		if len(remQueued) == 0 {
+		if len(remQueued) == 0 && guard == nil {
 			sNow.QueueHeld = false
 		}
 		sNow.Error = ""
 		sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_IDLE
 		sNow.GitStatus = gitStatus
 
-		noticeText := fmt.Sprintf("Rewound session to checkpoint #%d (restore_files=%v)", maxOrdinal, restoreCode)
+		filesRestored := restoreCode || guard != nil && guard.restoreFiles
+		noticeText := fmt.Sprintf("Rewound session to checkpoint #%d (restore_files=%v)", maxOrdinal, filesRestored)
 		if req.BeforeRunOrdinal > 0 {
 			if maxOrdinal == 0 {
-				noticeText = fmt.Sprintf("Rewound session to start (restore_files=%v)", restoreCode)
+				noticeText = fmt.Sprintf("Rewound session to start (restore_files=%v)", filesRestored)
 			} else {
-				noticeText = fmt.Sprintf("Rewound session before turn #%d (restore_files=%v)", req.BeforeRunOrdinal, restoreCode)
+				noticeText = fmt.Sprintf("Rewound session before turn #%d (restore_files=%v)", req.BeforeRunOrdinal, filesRestored)
 			}
 		}
 		var notice *sessionv1.TurnItem
@@ -10380,7 +10758,9 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 				CheckpointId: target.GetCheckpointId(),
 				Text:         noticeText,
 			}
-			_ = tx.PutTurnItem(notice)
+			if err := tx.PutTurnItem(notice); err != nil {
+				return err
+			}
 		}
 		if err := putSessionSynced(tx, sNow); err != nil {
 			return err
@@ -10426,10 +10806,14 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 			Session:    proto.Clone(sNow).(*sessionv1.Session),
 			Checkpoint: target,
 		}
-		return tx.PutReceipt(req.CommandId, "RollbackCheckpoint", res)
+		return writeReceipt(tx, res)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if guard != nil && sess.ActiveProviderSessionId != "" {
+		e.stopLeasePump(sess.ActiveProviderSessionId, nil)
+		e.sup.Detach(sess.ActiveProviderSessionId, false)
 	}
 	e.publish(events, nil)
 	return res, nil

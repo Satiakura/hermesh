@@ -54,6 +54,7 @@ mod desktop_status;
 mod docs;
 mod docx_host;
 mod mesh_host;
+mod model_key;
 mod words;
 mod files;
 mod models;

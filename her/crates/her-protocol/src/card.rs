@@ -273,3 +273,45 @@ pub struct CardsAnswerResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
+
+/// Reviews one open web fill card on the caller's already attached Her conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardsMobileManualReviewParams {
+    pub session_id: String,
+    pub card_id: String,
+}
+
+/// Nonsecret details of a live card. No form fields, page address, or browser commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardsMobileManualReview {
+    pub session_id: String,
+    pub card_id: String,
+    pub mode: SiteLoginMode,
+    pub state: CardState,
+    pub origin: String,
+    pub host: String,
+    pub expires_at: String,
+    pub verify_only: bool,
+    pub asked_by: AskedBy,
+    /// Opaque proof of the reviewed card on this attachment.
+    pub digest: String,
+}
+
+/// Declines the exact reviewed web fill card; other answers are not accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardsMobileManualDeclineParams {
+    pub session_id: String,
+    pub card_id: String,
+    pub digest: String,
+}
+
+/// Receipt of the transition from open to declined on the attached conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardsMobileManualDeclined {
+    pub session_id: String,
+    pub card_id: String,
+    pub digest: String,
+    pub declined: bool,
+}

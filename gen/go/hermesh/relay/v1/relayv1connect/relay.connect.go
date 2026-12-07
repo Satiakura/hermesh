@@ -140,9 +140,15 @@ const (
 	// OwnerControlServiceCheckWakeProcedure is the fully-qualified name of the OwnerControlService's
 	// CheckWake RPC.
 	OwnerControlServiceCheckWakeProcedure = "/hermesh.relay.v1.OwnerControlService/CheckWake"
+	// OwnerControlServiceCheckWakeExactProcedure is the fully-qualified name of the
+	// OwnerControlService's CheckWakeExact RPC.
+	OwnerControlServiceCheckWakeExactProcedure = "/hermesh.relay.v1.OwnerControlService/CheckWakeExact"
 	// OwnerControlServiceClearWakeProcedure is the fully-qualified name of the OwnerControlService's
 	// ClearWake RPC.
 	OwnerControlServiceClearWakeProcedure = "/hermesh.relay.v1.OwnerControlService/ClearWake"
+	// OwnerControlServiceClearWakeExactProcedure is the fully-qualified name of the
+	// OwnerControlService's ClearWakeExact RPC.
+	OwnerControlServiceClearWakeExactProcedure = "/hermesh.relay.v1.OwnerControlService/ClearWakeExact"
 	// OwnerControlServiceOpenWakeLinkProcedure is the fully-qualified name of the OwnerControlService's
 	// OpenWakeLink RPC.
 	OwnerControlServiceOpenWakeLinkProcedure = "/hermesh.relay.v1.OwnerControlService/OpenWakeLink"
@@ -800,7 +806,11 @@ type OwnerControlServiceClient interface {
 	// if asked to anyway.
 	SetWake(context.Context, *v1.SetWakeRequest) (*v1.SetWakeResponse, error)
 	CheckWake(context.Context, *v1.CheckWakeRequest) (*v1.CheckWakeResponse, error)
+	// Rings only the reviewed configuration and current grant, once.
+	CheckWakeExact(context.Context, *v1.CheckWakeExactRequest) (*v1.CheckWakeResponse, error)
 	ClearWake(context.Context, *v1.ClearWakeRequest) (*v1.ClearWakeResponse, error)
+	// Removes only the reviewed configuration and grant revision.
+	ClearWakeExact(context.Context, *v1.ClearWakeExactRequest) (*v1.ClearWakeExactResponse, error)
 	// What a wake link (an agent's `message wake`) is for.
 	OpenWakeLink(context.Context, *v1.OpenWakeLinkRequest) (*v1.OpenWakeLinkResponse, error)
 	// Where Computer Control looks for a path to a machine
@@ -939,10 +949,22 @@ func NewOwnerControlServiceClient(httpClient connect.HTTPClient, baseURL string,
 			connect.WithSchema(ownerControlServiceMethods.ByName("CheckWake")),
 			connect.WithClientOptions(opts...),
 		),
+		checkWakeExact: connect.NewClient[v1.CheckWakeExactRequest, v1.CheckWakeResponse](
+			httpClient,
+			baseURL+OwnerControlServiceCheckWakeExactProcedure,
+			connect.WithSchema(ownerControlServiceMethods.ByName("CheckWakeExact")),
+			connect.WithClientOptions(opts...),
+		),
 		clearWake: connect.NewClient[v1.ClearWakeRequest, v1.ClearWakeResponse](
 			httpClient,
 			baseURL+OwnerControlServiceClearWakeProcedure,
 			connect.WithSchema(ownerControlServiceMethods.ByName("ClearWake")),
+			connect.WithClientOptions(opts...),
+		),
+		clearWakeExact: connect.NewClient[v1.ClearWakeExactRequest, v1.ClearWakeExactResponse](
+			httpClient,
+			baseURL+OwnerControlServiceClearWakeExactProcedure,
+			connect.WithSchema(ownerControlServiceMethods.ByName("ClearWakeExact")),
 			connect.WithClientOptions(opts...),
 		),
 		openWakeLink: connect.NewClient[v1.OpenWakeLinkRequest, v1.OpenWakeLinkResponse](
@@ -993,7 +1015,9 @@ type ownerControlServiceClient struct {
 	listWakes           *connect.Client[v1.ListWakesRequest, v1.ListWakesResponse]
 	setWake             *connect.Client[v1.SetWakeRequest, v1.SetWakeResponse]
 	checkWake           *connect.Client[v1.CheckWakeRequest, v1.CheckWakeResponse]
+	checkWakeExact      *connect.Client[v1.CheckWakeExactRequest, v1.CheckWakeResponse]
 	clearWake           *connect.Client[v1.ClearWakeRequest, v1.ClearWakeResponse]
+	clearWakeExact      *connect.Client[v1.ClearWakeExactRequest, v1.ClearWakeExactResponse]
 	openWakeLink        *connect.Client[v1.OpenWakeLinkRequest, v1.OpenWakeLinkResponse]
 	getScreenServers    *connect.Client[v1.GetScreenServersRequest, v1.GetScreenServersResponse]
 	registerSync        *connect.Client[v1.RegisterSyncRequest, v1.RegisterSyncResponse]
@@ -1167,9 +1191,27 @@ func (c *ownerControlServiceClient) CheckWake(ctx context.Context, req *v1.Check
 	return nil, err
 }
 
+// CheckWakeExact calls hermesh.relay.v1.OwnerControlService.CheckWakeExact.
+func (c *ownerControlServiceClient) CheckWakeExact(ctx context.Context, req *v1.CheckWakeExactRequest) (*v1.CheckWakeResponse, error) {
+	response, err := c.checkWakeExact.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
 // ClearWake calls hermesh.relay.v1.OwnerControlService.ClearWake.
 func (c *ownerControlServiceClient) ClearWake(ctx context.Context, req *v1.ClearWakeRequest) (*v1.ClearWakeResponse, error) {
 	response, err := c.clearWake.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
+// ClearWakeExact calls hermesh.relay.v1.OwnerControlService.ClearWakeExact.
+func (c *ownerControlServiceClient) ClearWakeExact(ctx context.Context, req *v1.ClearWakeExactRequest) (*v1.ClearWakeExactResponse, error) {
+	response, err := c.clearWakeExact.CallUnary(ctx, connect.NewRequest(req))
 	if response != nil {
 		return response.Msg, err
 	}
@@ -1263,7 +1305,11 @@ type OwnerControlServiceHandler interface {
 	// if asked to anyway.
 	SetWake(context.Context, *v1.SetWakeRequest) (*v1.SetWakeResponse, error)
 	CheckWake(context.Context, *v1.CheckWakeRequest) (*v1.CheckWakeResponse, error)
+	// Rings only the reviewed configuration and current grant, once.
+	CheckWakeExact(context.Context, *v1.CheckWakeExactRequest) (*v1.CheckWakeResponse, error)
 	ClearWake(context.Context, *v1.ClearWakeRequest) (*v1.ClearWakeResponse, error)
+	// Removes only the reviewed configuration and grant revision.
+	ClearWakeExact(context.Context, *v1.ClearWakeExactRequest) (*v1.ClearWakeExactResponse, error)
 	// What a wake link (an agent's `message wake`) is for.
 	OpenWakeLink(context.Context, *v1.OpenWakeLinkRequest) (*v1.OpenWakeLinkResponse, error)
 	// Where Computer Control looks for a path to a machine
@@ -1398,10 +1444,22 @@ func NewOwnerControlServiceHandler(svc OwnerControlServiceHandler, opts ...conne
 		connect.WithSchema(ownerControlServiceMethods.ByName("CheckWake")),
 		connect.WithHandlerOptions(opts...),
 	)
+	ownerControlServiceCheckWakeExactHandler := connect.NewUnaryHandlerSimple(
+		OwnerControlServiceCheckWakeExactProcedure,
+		svc.CheckWakeExact,
+		connect.WithSchema(ownerControlServiceMethods.ByName("CheckWakeExact")),
+		connect.WithHandlerOptions(opts...),
+	)
 	ownerControlServiceClearWakeHandler := connect.NewUnaryHandlerSimple(
 		OwnerControlServiceClearWakeProcedure,
 		svc.ClearWake,
 		connect.WithSchema(ownerControlServiceMethods.ByName("ClearWake")),
+		connect.WithHandlerOptions(opts...),
+	)
+	ownerControlServiceClearWakeExactHandler := connect.NewUnaryHandlerSimple(
+		OwnerControlServiceClearWakeExactProcedure,
+		svc.ClearWakeExact,
+		connect.WithSchema(ownerControlServiceMethods.ByName("ClearWakeExact")),
 		connect.WithHandlerOptions(opts...),
 	)
 	ownerControlServiceOpenWakeLinkHandler := connect.NewUnaryHandlerSimple(
@@ -1468,8 +1526,12 @@ func NewOwnerControlServiceHandler(svc OwnerControlServiceHandler, opts ...conne
 			ownerControlServiceSetWakeHandler.ServeHTTP(w, r)
 		case OwnerControlServiceCheckWakeProcedure:
 			ownerControlServiceCheckWakeHandler.ServeHTTP(w, r)
+		case OwnerControlServiceCheckWakeExactProcedure:
+			ownerControlServiceCheckWakeExactHandler.ServeHTTP(w, r)
 		case OwnerControlServiceClearWakeProcedure:
 			ownerControlServiceClearWakeHandler.ServeHTTP(w, r)
+		case OwnerControlServiceClearWakeExactProcedure:
+			ownerControlServiceClearWakeExactHandler.ServeHTTP(w, r)
 		case OwnerControlServiceOpenWakeLinkProcedure:
 			ownerControlServiceOpenWakeLinkHandler.ServeHTTP(w, r)
 		case OwnerControlServiceGetScreenServersProcedure:
@@ -1563,8 +1625,16 @@ func (UnimplementedOwnerControlServiceHandler) CheckWake(context.Context, *v1.Ch
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.relay.v1.OwnerControlService.CheckWake is not implemented"))
 }
 
+func (UnimplementedOwnerControlServiceHandler) CheckWakeExact(context.Context, *v1.CheckWakeExactRequest) (*v1.CheckWakeResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.relay.v1.OwnerControlService.CheckWakeExact is not implemented"))
+}
+
 func (UnimplementedOwnerControlServiceHandler) ClearWake(context.Context, *v1.ClearWakeRequest) (*v1.ClearWakeResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.relay.v1.OwnerControlService.ClearWake is not implemented"))
+}
+
+func (UnimplementedOwnerControlServiceHandler) ClearWakeExact(context.Context, *v1.ClearWakeExactRequest) (*v1.ClearWakeExactResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.relay.v1.OwnerControlService.ClearWakeExact is not implemented"))
 }
 
 func (UnimplementedOwnerControlServiceHandler) OpenWakeLink(context.Context, *v1.OpenWakeLinkRequest) (*v1.OpenWakeLinkResponse, error) {

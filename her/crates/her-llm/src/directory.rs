@@ -234,6 +234,16 @@ impl ModelDirectory {
         crate::discovery::read_list(&self.lists_dir()?, provider)
     }
 
+    /// Whether this list was obtained for the currently used phone-installed key.
+    fn mobile_verified(provider: &ProviderConfig, list: Option<&ModelList>) -> bool {
+        list.is_some_and(|list| {
+            list.mobile_verified && matches!(provider.auth.status(&provider.id), crate::AuthStatus::Stored)
+                && crate::credentials::get(&provider.id).is_some_and(|key| {
+                    list.credential.as_deref() == Some(crate::discovery::fingerprint(&key).as_str())
+                })
+        })
+    }
+
     pub fn public(&self, catalog_id: &str) -> Option<Arc<PublicProvider>> {
         if let Some(found) = self.public.read().get(catalog_id) {
             return found.clone();
@@ -413,9 +423,13 @@ impl ModelDirectory {
     fn merge(&self, provider: &ProviderConfig) -> ProviderModels {
         let listing = &provider.listing;
         let list = self.list(listing.from.as_deref().unwrap_or(&provider.id));
+        let guarded = Self::mobile_verified(provider, list.as_ref());
         let public = listing.catalog_id.as_deref().and_then(|id| self.public(id));
         let listed: Option<&[ListedModel]> = list
             .as_ref()
+            // A phone-verified list for a removed/replaced key isn't evidence for
+            // that provider's current key. Shared legacy lists retain their behavior.
+            .filter(|l| listing.from.is_some() || !l.mobile_verified || guarded)
             .filter(|l| l.source == ListSource::Provider && (provider.plan.is_some() || !l.models.is_empty()))
             .map(|l| l.models.as_slice());
         let (source, mut ids): (IdSource, Vec<String>) = match (listed, &public) {
@@ -425,7 +439,7 @@ impl ModelDirectory {
         };
         for entry in &listing.entries {
             // A plan list is authoritative; seeds only cover a missing list endpoint.
-            if !(provider.plan.is_some() && listed.is_some()) && !ids.contains(&entry.id) {
+            if !guarded && !(provider.plan.is_some() && listed.is_some()) && !ids.contains(&entry.id) {
                 ids.push(entry.id.clone());
             }
         }
@@ -1044,6 +1058,7 @@ mod tests {
             checked_at: crate::discovery::now(),
             source: ListSource::Provider,
             credential: None,
+            mobile_verified: false,
             error: None,
             models,
         };
@@ -1181,6 +1196,7 @@ mod tests {
             checked_at: crate::discovery::now(),
             source: ListSource::Provider,
             credential: None,
+            mobile_verified: false,
             error: None,
             models: vec![ListedModel { id: "deepseek-flash".into(), ..Default::default() }, ListedModel { id: "brand-new".into(), ..Default::default() }],
         };
@@ -1217,7 +1233,7 @@ mod tests {
 
         let mut list = ModelList {
             version: 1, fetched_at: Some(crate::discovery::now()), checked_at: crate::discovery::now(),
-            source: ListSource::Provider, credential: None, error: None,
+            source: ListSource::Provider, credential: None, mobile_verified: false, error: None,
             models: vec![ListedModel { id: "new-plan-model".into(), ..Default::default() }],
         };
         crate::discovery::write_json(&dir.path().join("lists/p.json"), &list).unwrap();

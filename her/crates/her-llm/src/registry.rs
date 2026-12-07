@@ -306,33 +306,67 @@ impl ModelRegistry {
         let provider = self
             .provider(provider_id)
             .ok_or_else(|| LlmError::new(ErrorKind::InvalidRequest, format!("unknown provider '{provider_id}'")))?;
+        self.refresh_provider_list(provider_id, &provider, key).await
+    }
+
+    /// Refresh the exact currently configured provider. Validate and use the same
+    /// copy so concurrent config changes cannot turn this into a shared or command-backed refresh.
+    pub async fn refresh_list_exact(&self, provider_id: &str) -> Result<ListRefresh, LlmError> {
+        let provider = self
+            .provider(provider_id)
+            .filter(ProviderConfig::supports_exact_list)
+            .ok_or_else(|| LlmError::new(ErrorKind::InvalidRequest, "the selected provider no longer has its own model list"))?;
+        self.refresh_provider_list(provider_id, &provider, None).await
+    }
+
+    async fn refresh_provider_list(
+        &self,
+        provider_id: &str,
+        provider: &ProviderConfig,
+        key: Option<String>,
+    ) -> Result<ListRefresh, LlmError> {
         let checking = key.is_some();
         let credentials = match key {
             Some(key) => crate::Credentials::with_key(key),
             None => provider.auth.resolve(provider_id).await?,
         };
         let http = self.http_client()?;
-        let fetched = crate::discovery::fetch(&http, &provider, &credentials).await;
+        let fetched = crate::discovery::fetch(&http, provider, &credentials).await;
         let lists = self.directory.lists_dir();
         let previous = self.directory.list(provider_id);
         let now = crate::discovery::now();
         let credential = credentials.api_key.as_deref().map(crate::discovery::fingerprint);
+        let mobile_verified = previous.as_ref().is_some_and(|p|
+            p.mobile_verified && p.credential == credential && credential.is_some());
+        let fetched = match (fetched, credentials.api_key.as_deref().filter(|_| mobile_verified)) {
+            (Ok(Listed::Models(models)), Some(key)) =>
+                Ok(Listed::Models(crate::guarded_model_key::sanitized_models(models, key))),
+            (Err(error), Some(_)) =>
+                Err(LlmError::new(error.kind, "the verified provider could not refresh its models")),
+            (other, _) => other,
+        };
         let list = match fetched {
+            Ok(Listed::Models(models)) if mobile_verified && models.is_empty() =>
+                return Err(LlmError::new(ErrorKind::Protocol, "the verified provider no longer advertises its models")),
             Ok(Listed::Models(models)) => ModelList {
                 version: 1,
                 fetched_at: Some(now.clone()),
                 checked_at: now,
                 source: ListSource::Provider,
                 credential,
+                mobile_verified,
                 error: None,
                 models,
             },
+            Ok(Listed::Unsupported) if mobile_verified => return Err(LlmError::new(
+                ErrorKind::Protocol, "the verified provider no longer advertises its models")),
             Ok(Listed::Unsupported) => ModelList {
                 version: 1,
                 fetched_at: Some(now.clone()),
                 checked_at: now,
                 source: ListSource::Unsupported,
                 credential,
+                mobile_verified: false,
                 error: None,
                 models: Vec::new(),
             },
@@ -344,11 +378,13 @@ impl ModelRegistry {
                     checked_at: now.clone(),
                     source: ListSource::Provider,
                     credential: None,
+                    mobile_verified: false,
                     error: None,
                     models: Vec::new(),
                 });
                 kept.checked_at = now;
                 kept.credential = credential;
+                kept.mobile_verified = mobile_verified;
                 kept.error = Some(ListError { kind: error.kind.as_str().to_string(), message: error.message.clone() });
                 if let Some(dir) = &lists {
                     crate::discovery::write_json(&dir.join(format!("{provider_id}.json")), &kept)?;

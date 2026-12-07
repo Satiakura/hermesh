@@ -255,40 +255,39 @@ func (o *Owner) applyHerDelta(machineID string, plain []byte) bool {
 	if json.Unmarshal(plain, &p) != nil {
 		return false
 	}
-	changed := false
-	if len(p.Bot) > 0 {
-		if _, err := o.st.db.Exec(`INSERT INTO her_bots(machine_id,bot) VALUES(?,?) ON CONFLICT(machine_id) DO UPDATE SET bot=excluded.bot WHERE bot<>excluded.bot`, machineID, []byte(p.Bot)); err == nil {
-			changed = true
+	bot := decodeKeptHerBot(p.Bot)
+	if !bot.Default || bot.ID == "" {
+		return false
+	}
+	var incoming herSnapshot
+	var session string
+	if len(p.Snapshot) > 0 {
+		if json.Unmarshal(p.Snapshot, &incoming) != nil {
+			return false
+		}
+		session = incoming.sessionID()
+		if session == "" || bot.SessionID != "" && bot.SessionID != session {
+			return false
 		}
 	}
-	if len(p.Snapshot) > 0 {
-		var incoming herSnapshot
-		if json.Unmarshal(p.Snapshot, &incoming) != nil || len(incoming.Session) == 0 {
-			return changed
-		}
-		var inHdr struct {
-			SessionID string `json:"session_id"`
-		}
-		if json.Unmarshal(incoming.Session, &inHdr) != nil || inHdr.SessionID == "" {
-			return changed
-		}
+	changed := false
+	if res, err := o.st.db.Exec(`INSERT INTO her_bots(machine_id,bot) VALUES(?,?) ON CONFLICT(machine_id) DO UPDATE SET bot=excluded.bot WHERE bot<>excluded.bot`, machineID, []byte(p.Bot)); err == nil {
+		n, _ := res.RowsAffected()
+		changed = n != 0
+	}
+	if session != "" {
 		ids := map[string]bool{}
 		collectSnapshotInputIDs(incoming.Transcript.Items, nil, ids)
-		o.settleHerWaitingIDs(machineID, ids)
+		o.settleHerWaitingIDs(machineID, herWaitingRoute{bot: bot.ID, session: session, main: true}, ids)
 		// Monotonic guard: never roll back a newer snapshot for the same session.
 		_, curRaw, err := o.st.herKept(machineID)
 		if err == nil && len(curRaw) > 0 {
 			var cur herSnapshot
-			if json.Unmarshal(curRaw, &cur) == nil {
-				var curHdr struct {
-					SessionID string `json:"session_id"`
-				}
-				if json.Unmarshal(cur.Session, &curHdr) == nil && curHdr.SessionID == inHdr.SessionID && cur.LastSeq >= incoming.LastSeq {
-					return changed
-				}
+			if json.Unmarshal(curRaw, &cur) == nil && cur.sessionID() == session && cur.LastSeq >= incoming.LastSeq {
+				return changed
 			}
 		}
-		if _, err := o.st.db.Exec(`INSERT INTO her_conversations(machine_id,snapshot) VALUES(?,?) ON CONFLICT(machine_id) DO UPDATE SET snapshot=excluded.snapshot`, machineID, []byte(p.Snapshot)); err == nil {
+		if kept, err := o.st.keepHerMain(machineID, bot.ID, session, p.Snapshot, true); err == nil && kept {
 			changed = true
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -24,11 +25,14 @@ import (
 	"github.com/hermeshai/hermesh/pkg/relay"
 )
 
-// End-to-end verification matching mobile's in-process binary Protobuf FFI path
-// (Connect application/proto -> ownerSessionService.DeleteSession -> relay -> remote machine):
-// deleting a worktree session with checkpoints, blobs, and a session directory succeeds
-// promptly without context deadline exceeded and cleans up local cache + remote resources.
+// Exercise the mobile Connect handlers through a real relay and machine.
 func TestRemoteMobileDeleteSessionWithWorktreeCheckpointsAndBlobs(t *testing.T) {
+	t.Run("iOS binary FFI", func(t *testing.T) { remoteMobileSessionActions(t, false) })
+	t.Run("Android JSON FFI", func(t *testing.T) { remoteMobileSessionActions(t, true) })
+}
+
+func remoteMobileSessionActions(t *testing.T, android bool) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := relay.OpenStore(filepath.Join(dir, "relay.db"))
 	if err != nil {
@@ -219,27 +223,87 @@ func TestRemoteMobileDeleteSessionWithWorktreeCheckpointsAndBlobs(t *testing.T) 
 		Checkpoints: cps,
 	})
 
-	// Invoke DeleteSession via the exact Connect binary Protobuf handler used by mobile FFI.
-	reqBytes, err := proto.Marshal(&sessionv1.DeleteSessionRequest{
-		CommandId: "cmd_del_1",
-		SessionId: sid,
-	})
-	if err != nil {
-		t.Fatal(err)
+	contentType, encode := "application/proto", proto.Marshal
+	if android {
+		contentType, encode = "application/json", protojson.Marshal
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://inproc/hermesh.session.v1.SessionService/DeleteSession", bytes.NewReader(reqBytes))
-	if err != nil {
-		t.Fatal(err)
+	call := func(method string, message proto.Message) []byte {
+		t.Helper()
+		data, err := encode(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://inproc/hermesh.session.v1.SessionService/"+method, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Connect-Protocol-Version", "1")
+		req.Header.Set("Accept-Encoding", "identity")
+		rec := httptest.NewRecorder()
+		d.LocalHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s HTTP %d: %s", method, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
 	}
-	req.Header.Set("Content-Type", "application/proto")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	req.Header.Set("Accept-Encoding", "identity")
+	if android {
+		title := "Android 会话"
+		var updated sessionv1.UpdateSessionResponse
+		data := call("UpdateSession", &sessionv1.UpdateSessionRequest{
+			CommandId: "cmd_rename", MachineId: machID, SessionId: sid, Title: title,
+		})
+		if err := protojson.Unmarshal(data, &updated); err != nil || updated.GetSession().GetTitle() != title {
+			t.Fatalf("Android rename response %s: %v", data, err)
+		}
+		for i, pin := range []bool{true, false} {
+			command := []string{"cmd_pin", "cmd_unpin"}[i]
+			data = call("UpdateSession", &sessionv1.UpdateSessionRequest{
+				CommandId: command, MachineId: machID, SessionId: sid, HasPinned: true, Pinned: pin,
+			})
+			if err := protojson.Unmarshal(data, &updated); err != nil || updated.GetSession().GetPinned() != pin {
+				t.Fatalf("Android setPinned(%t) response %s: %v", pin, data, err)
+			}
+		}
 
-	rec := httptest.NewRecorder()
-	d.LocalHandler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("DeleteSession HTTP %d: %s", rec.Code, rec.Body.String())
+		if err := os.WriteFile(filepath.Join(wtPath, "README.md"), []byte("# Android diff\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		data = call("GetDiff", &sessionv1.GetDiffRequest{MachineId: machID, SessionId: sid})
+		var diff sessionv1.GetDiffResponse
+		if err := protojson.Unmarshal(data, &diff); err != nil ||
+			!strings.Contains(diff.Diff, "+# Android diff") || diff.GetStat().GetFilesChanged() != 1 {
+			t.Fatalf("Android diff response %s: %v", data, err)
+		}
+		var files sessionv1.ListFilesResponse
+		data = call("ListFiles", &sessionv1.ListFilesRequest{MachineId: machID, SessionId: sid})
+		if err := protojson.Unmarshal(data, &files); err != nil || len(files.GetEntries()) != 1 ||
+			files.GetEntries()[0].GetName() != "README.md" || files.GetTurn() != 0 {
+			t.Fatalf("Android workspace listing %s: %v", data, err)
+		}
+		for _, example := range []struct{ run, text string }{
+			{"", "# Android diff\n"},
+			{"run_1", "# demo\n"},
+		} {
+			var preview sessionv1.ReadFileResponse
+			data = call("ReadFile", &sessionv1.ReadFileRequest{
+				MachineId: machID, SessionId: sid, RunId: example.run, Path: "README.md",
+			})
+			if err := protojson.Unmarshal(data, &preview); err != nil || preview.GetText() != example.text ||
+				(example.run != "" && preview.GetNow() != sessionv1.FileNow_FILE_NOW_CHANGED) {
+				t.Fatalf("Android preview (%q) %s: %v", example.run, data, err)
+			}
+			var part sessionv1.ReadFileBytesResponse
+			data = call("ReadFileBytes", &sessionv1.ReadFileBytesRequest{
+				MachineId: machID, SessionId: sid, RunId: example.run, Path: "README.md", Offset: 2, Length: 4,
+			})
+			if err := protojson.Unmarshal(data, &part); err != nil || string(part.GetData()) != example.text[2:6] ||
+				part.GetSize() != uint64(len(example.text)) || part.GetTurn() != preview.GetTurn() {
+				t.Fatalf("Android export chunk (%q) %s: %v", example.run, data, err)
+			}
+		}
 	}
+	call("DeleteSession", &sessionv1.DeleteSessionRequest{CommandId: "cmd_del_1", MachineId: machID, SessionId: sid})
 
 	// Remote DB record, local owner cache, checkpoints, and blobs are gone immediately.
 	if o.cachedProjection(sid) != nil {
@@ -271,5 +335,8 @@ func TestRemoteMobileDeleteSessionWithWorktreeCheckpointsAndBlobs(t *testing.T) 
 			t.Fatalf("expected remote worktree and session dir removed: wtErr=%v dirErr=%v", wtErr, dirErr)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if out, err := exec.Command("git", "-C", repo, "show-ref", "--verify", "refs/heads/"+branch).CombinedOutput(); err != nil {
+		t.Fatalf("session branch should survive deletion: %v\n%s", err, out)
 	}
 }

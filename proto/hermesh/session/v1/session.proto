@@ -337,6 +337,7 @@ message WorkspaceStrategy {
   bool from_remote = 5;
   bool archive_cleanup_pending = 6;
   bool worktree_kept = 7;
+  google.protobuf.Timestamp archive_cleanup_not_before = 8;
 }
 
 message SessionLineage {
@@ -404,6 +405,8 @@ message Question {
   google.protobuf.Timestamp asked_at = 4;
   google.protobuf.Timestamp expires_at = 5;
   bool local_answer_available = 6;
+  // An attached host gate can settle this coding choice atomically.
+  bool scoped_quick_answer_available = 7;
 }
 
 message QuestionItem {
@@ -668,6 +671,8 @@ message Run {
   string native_last_item_id = 27;
   // What its prompt quotes or marks, written after it for the agent.
   repeated MessageQuote quotes = 28;
+  // The failed turn explicitly continued with a different provider or model.
+  string recovery_of_run_id = 29;
 }
 
 enum RuntimeRequestKind {
@@ -1229,6 +1234,9 @@ message UpdateSessionRequest {
   // For in_place sessions, adopt a new tracked branch (e.g. stay on the
   // working tree's current branch after a failed branch switch).
   string workspace_branch = 15;
+  // Compare the reviewed archive state before changing it. Only for an
+  // owner-only archive/restore and on hosts advertising session_archive_review_v1.
+  string archive_review = 16;
 }
 
 message UpdateSessionResponse {

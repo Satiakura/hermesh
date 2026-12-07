@@ -13,8 +13,17 @@ import (
 // Her (docs/her-server.md): LocalService's calls for Her on the owner's
 // machines (her.go).
 
+type herPowerOnlyKey struct{}
+
+// WithHerPowerOnly permits changing whether Her runs, without erasing her
+// data or issuing a new mesh grant. The in-process Android bridge sets it.
+func WithHerPowerOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, herPowerOnlyKey{}, true)
+}
+
 func (l *localService) SetHer(ctx context.Context, req *localv1.SetHerRequest) (*localv1.SetHerResponse, error) {
-	err := l.o().SetHer(ctx, req.MachineId, req.Enabled, req.Erase)
+	powerOnly, _ := ctx.Value(herPowerOnlyKey{}).(bool)
+	err := l.o().setHer(ctx, req.MachineId, req.Enabled, req.Erase, powerOnly)
 	l.o().wrote(ctx, err, false, req.MachineId)
 	if err != nil {
 		return nil, err

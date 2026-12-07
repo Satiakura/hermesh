@@ -128,7 +128,11 @@ func (s Spool) Push(_ context.Context, p Push) error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(map[string]any{"token": p.Token, "environment": p.Environment, "payload": json.RawMessage(p.Payload), "urgent": p.Urgent})
+	payload := p.Payload
+	if p.Data != nil {
+		payload, _ = json.Marshal(p.Data)
+	}
+	b, _ := json.Marshal(map[string]any{"token": p.Token, "environment": p.Environment, "payload": json.RawMessage(payload), "urgent": p.Urgent})
 	name := fmt.Sprintf("%d-%s.json", time.Now().UnixNano(), spoolSafe.ReplaceAllString(p.Thread, ""))
 	tmp := filepath.Join(s.Dir, "."+name+".tmp")
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {

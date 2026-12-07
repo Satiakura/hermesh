@@ -1,0 +1,92 @@
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:9.0.1'
+        if (project.file('google-services.json').isFile()) {
+            classpath 'com.google.gms:google-services:4.4.4'
+        }
+    }
+}
+
+apply plugin: 'com.android.application'
+if (file('google-services.json').isFile()) {
+    apply plugin: 'com.google.gms.google-services'
+}
+
+def accountDeletionOrigins = providers.gradleProperty('HERMESH_ACCOUNT_DELETION_ORIGINS')
+        .orElse(providers.environmentVariable('HERMESH_ACCOUNT_DELETION_ORIGINS')).orElse('')
+
+android {
+    namespace = 'ai.hermesh.android'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = 'ai.hermesh.android'
+        minSdk = 31
+        targetSdk = 36
+        versionCode = 1
+        versionName = '0.1.0'
+        testInstrumentationRunner = 'ai.hermesh.android.StartupInstrumentation'
+        buildConfigField 'String', 'ACCOUNT_DELETION_ORIGINS', groovy.json.JsonOutput.toJson(accountDeletionOrigins.get())
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+def goRoot = rootProject.projectDir.parentFile
+def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).startsWith('windows')
+def coreScript = rootProject.file(windows ? 'build-core.ps1' : 'build-core.sh')
+def mobileAar = layout.buildDirectory.file('generated/core/hermesh-mobile.aar')
+def androidSdk = androidComponents.sdkComponents.sdkDirectory
+
+def buildMobileAar = tasks.register('buildMobileAar', Exec) {
+    description = 'Build the Hermesh Go core and Android JNI bridge for arm64-v8a.'
+    group = 'build'
+    workingDir goRoot
+    inputs.file coreScript
+    inputs.files fileTree(goRoot) {
+        include 'go.mod', 'go.sum', 'cmd/hermesh-android/**', 'cmd/hermesh-mobile/**',
+                'gen/**', 'internal/**', 'pkg/**', 'third_party/pion-ice/**', 'android/corepack/**'
+    }
+    inputs.property('ndkHome', providers.environmentVariable('ANDROID_NDK_HOME').orElse(''))
+    inputs.property('ndkRoot', providers.environmentVariable('ANDROID_NDK_ROOT').orElse(''))
+    inputs.property('androidSdk', androidSdk.map { it.asFile.absolutePath })
+    outputs.file mobileAar
+
+    def args = [coreScript.absolutePath, mobileAar.get().asFile.absolutePath]
+    commandLine((windows ? ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File'] : ['sh']) + args)
+    doFirst {
+        def sdkPath = androidSdk.get().asFile.absolutePath
+        environment 'ANDROID_HOME', sdkPath
+        environment 'ANDROID_SDK_ROOT', sdkPath
+    }
+}
+
+tasks.named('preBuild') {
+    dependsOn buildMobileAar
+}
+
+dependencies {
+    implementation files(mobileAar).builtBy(buildMobileAar)
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'com.google.zxing:core:3.5.4'
+    implementation 'com.google.firebase:firebase-messaging:26.0.2'
+    implementation 'org.commonmark:commonmark:0.33.0'
+    implementation 'org.commonmark:commonmark-ext-gfm-tables:0.33.0'
+    implementation 'org.commonmark:commonmark-ext-gfm-strikethrough:0.33.0'
+    implementation 'org.commonmark:commonmark-ext-task-list-items:0.33.0'
+}

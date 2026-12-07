@@ -1,6 +1,7 @@
 package herhost
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -8,7 +9,9 @@ import (
 	"fmt"
 	"slices"
 
+	herv1 "github.com/hermeshai/hermesh/gen/go/hermesh/her/v1"
 	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
+	"github.com/hermeshai/hermesh/internal/runtime"
 	"github.com/hermeshai/hermesh/internal/runtime/her"
 )
 
@@ -211,26 +214,45 @@ func (c conversations) NewConversation(ctx context.Context, model, thinking stri
 }
 
 // open attaches conn to the conversation, loading it and returning bots/open's reply.
-func (c conversations) open(ctx context.Context, conn *conn, id string) (json.RawMessage, error) {
+func (c conversations) open(ctx context.Context, conn *conn, bot, id string) (json.RawMessage, error) {
+	if id == "" {
+		return nil, errors.New("an exact Her conversation is required")
+	}
+	opened, err := callOn(ctx, conn, "bots/open", map[string]any{"bot_id": bot, "conversation": id, "history_limit": 0, "events": convEvents})
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Session  string `json:"session_id"`
+		Snapshot struct {
+			Session struct {
+				ID string `json:"session_id"`
+			} `json:"session"`
+		} `json:"snapshot"`
+	}
+	if json.Unmarshal(opened, &reply) != nil || reply.Session != id ||
+		(reply.Snapshot.Session.ID != "" && reply.Snapshot.Session.ID != id) {
+		return nil, errors.New("Her returned a different conversation")
+	}
+	return opened, nil
+}
+
+func (c conversations) Attach(ctx context.Context, id string) (her.Conversation, error) {
 	bot, err := c.bot()
 	if err != nil {
 		return nil, err
 	}
-	return callOn(ctx, conn, "bots/open", map[string]any{"bot_id": bot, "conversation": id, "history_limit": 0, "events": convEvents})
-}
-
-func (c conversations) Attach(ctx context.Context, id string) (her.Conversation, error) {
 	conn, err := c.h.dial(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	opened, err := c.open(ctx, conn, id)
+	opened, err := c.open(ctx, conn, bot, id)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 	seed := snapshotEvents(opened)
-	f := &followed{id: id, conn: conn, events: make(chan json.RawMessage, max(64, len(seed)+64))}
+	f := &followed{id: id, bot: bot, host: c.h, conn: conn, events: make(chan json.RawMessage, max(64, len(seed)+64))}
 	for _, ev := range seed {
 		f.events <- ev
 	}
@@ -311,12 +333,16 @@ func snapshotEvents(raw json.RawMessage) []json.RawMessage {
 }
 
 func (c conversations) Op(ctx context.Context, id string, op any) error {
+	bot, err := c.bot()
+	if err != nil {
+		return err
+	}
 	conn, err := c.h.dial(ctx, false)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if _, err := c.open(ctx, conn, id); err != nil {
+	if _, err := c.open(ctx, conn, bot, id); err != nil {
 		return err
 	}
 	_, err = callOn(ctx, conn, "session/op", map[string]any{"session_id": id, "op": op})
@@ -335,11 +361,29 @@ func (c conversations) DeleteConversation(ctx context.Context, id string) error 
 // followed is one conversation on a connection of its own.
 type followed struct {
 	id     string
+	bot    string
+	host   *Host
 	conn   *conn
 	events chan json.RawMessage
 }
 
 func (f *followed) Events() <-chan json.RawMessage { return f.events }
+
+func (f *followed) StageAttachment(ctx context.Context, name string, data []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case <-f.conn.done:
+		return "", runtime.ErrSessionClosed
+	default:
+	}
+	uploaded, err := f.host.Upload(ctx, &herv1.UploadStart{BotId: f.bot, Name: name, Size: uint64(len(data))}, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	return uploaded.GetPath(), ctx.Err()
+}
 
 func (f *followed) Op(ctx context.Context, op any) error {
 	_, err := callOn(ctx, f.conn, "session/op", map[string]any{"session_id": f.id, "op": op})

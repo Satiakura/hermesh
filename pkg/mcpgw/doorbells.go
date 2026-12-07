@@ -96,6 +96,13 @@ type DoorbellBackend interface {
 	DeleteWakeLink(ctx context.Context, codeHash string) error
 }
 
+// exactDoorbellBackend only changes a row while its sealed configuration
+// identity still matches; status and its ring record land together.
+type exactDoorbellBackend interface {
+	DeleteDoorbellExact(ctx context.Context, d *Doorbell) (bool, error)
+	RecordDoorbellRing(ctx context.Context, d *Doorbell, r WakeRing) (bool, error)
+}
+
 const doorbellSchema = `CREATE TABLE IF NOT EXISTS mcp_doorbells (
   owner_id TEXT NOT NULL,
   inbox TEXT NOT NULL,
@@ -186,23 +193,79 @@ broken=excluded.broken, last_ring_at=excluded.last_ring_at, last_status=excluded
 }
 
 func (b *SQLBackend) DeleteDoorbell(ctx context.Context, ownerID, inbox, name string) error {
-	if _, err := b.DB.ExecContext(ctx, b.q(`DELETE FROM mcp_doorbell_rings WHERE owner_id=? AND inbox=? AND name=?`), ownerID, inbox, name); err != nil {
-		return err
-	}
-	_, err := b.DB.ExecContext(ctx, b.q(`DELETE FROM mcp_doorbells WHERE owner_id=? AND inbox=? AND name=?`), ownerID, inbox, name)
+	_, err := b.deleteDoorbell(ctx, &Doorbell{OwnerID: ownerID, Inbox: inbox, Name: name}, false)
 	return err
 }
 
+func (b *SQLBackend) DeleteDoorbellExact(ctx context.Context, d *Doorbell) (bool, error) {
+	return b.deleteDoorbell(ctx, d, true)
+}
+
+func (b *SQLBackend) deleteDoorbell(ctx context.Context, d *Doorbell, exact bool) (bool, error) {
+	tx, err := b.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	query := `DELETE FROM mcp_doorbells WHERE owner_id=? AND inbox=? AND name=?`
+	args := []any{d.OwnerID, d.Inbox, d.Name}
+	if exact {
+		query += ` AND sealed_secret=?`
+		args = append(args, d.SealedSecret)
+	}
+	result, err := tx.ExecContext(ctx, b.q(query), args...)
+	if err != nil {
+		return false, err
+	}
+	if exact {
+		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+			return false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, b.q(`DELETE FROM mcp_doorbell_rings WHERE owner_id=? AND inbox=? AND name=?`),
+		d.OwnerID, d.Inbox, d.Name); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (b *SQLBackend) RecordDoorbellRing(ctx context.Context, d *Doorbell, r WakeRing) (bool, error) {
+	tx, err := b.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, b.q(`UPDATE mcp_doorbells SET broken=?, last_ring_at=?, last_status=?, updated_at=?
+WHERE owner_id=? AND inbox=? AND name=? AND sealed_secret=?`),
+		d.Broken, ms(d.LastRingAt), d.LastStatus, ms(d.UpdatedAt), d.OwnerID, d.Inbox, d.Name, d.SealedSecret)
+	if err != nil {
+		return false, err
+	}
+	if changed, err := res.RowsAffected(); err != nil || changed != 1 {
+		return false, err
+	}
+	if err := b.addRing(ctx, tx, d, r); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 func (b *SQLBackend) AddRing(ctx context.Context, d *Doorbell, r WakeRing) error {
+	return b.addRing(ctx, b.DB, d, r)
+}
+
+func (b *SQLBackend) addRing(ctx context.Context, exec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, d *Doorbell, r WakeRing) error {
 	check := 0
 	if r.Check {
 		check = 1
 	}
-	if _, err := b.DB.ExecContext(ctx, b.q(`INSERT INTO mcp_doorbell_rings(owner_id, inbox, name, at, is_check, as_name, status) VALUES(?,?,?,?,?,?,?)
+	if _, err := exec.ExecContext(ctx, b.q(`INSERT INTO mcp_doorbell_rings(owner_id, inbox, name, at, is_check, as_name, status) VALUES(?,?,?,?,?,?,?)
 ON CONFLICT(owner_id, inbox, name, at) DO NOTHING`), d.OwnerID, d.Inbox, d.Name, ms(r.At), check, r.As, r.Status); err != nil {
 		return err
 	}
-	_, err := b.DB.ExecContext(ctx, b.q(`DELETE FROM mcp_doorbell_rings WHERE owner_id=? AND inbox=? AND name=? AND at < (
+	_, err := exec.ExecContext(ctx, b.q(`DELETE FROM mcp_doorbell_rings WHERE owner_id=? AND inbox=? AND name=? AND at < (
 SELECT at FROM mcp_doorbell_rings WHERE owner_id=? AND inbox=? AND name=? ORDER BY at DESC LIMIT 1 OFFSET ?)`),
 		d.OwnerID, d.Inbox, d.Name, d.OwnerID, d.Inbox, d.Name, keptRings-1)
 	return err
@@ -307,16 +370,44 @@ func (m *memoryDoorbells) DeleteDoorbell(_ context.Context, ownerID, inbox, name
 	return nil
 }
 
+func (m *memoryDoorbells) DeleteDoorbellExact(_ context.Context, d *Doorbell) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := bellKey(d.OwnerID, d.Inbox, d.Name)
+	if current := m.bells[key]; current == nil || !bytes.Equal(current.SealedSecret, d.SealedSecret) {
+		return false, nil
+	}
+	delete(m.bells, key)
+	delete(m.rings, key)
+	return true, nil
+}
+
+func (m *memoryDoorbells) RecordDoorbellRing(_ context.Context, d *Doorbell, r WakeRing) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := bellKey(d.OwnerID, d.Inbox, d.Name)
+	current := m.bells[key]
+	if current == nil || !bytes.Equal(current.SealedSecret, d.SealedSecret) {
+		return false, nil
+	}
+	current.Broken, current.LastRingAt, current.LastStatus, current.UpdatedAt = d.Broken, d.LastRingAt, d.LastStatus, d.UpdatedAt
+	m.addRing(key, r)
+	return true, nil
+}
+
 func (m *memoryDoorbells) AddRing(_ context.Context, d *Doorbell, r WakeRing) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.addRing(bellKey(d.OwnerID, d.Inbox, d.Name), r)
+	return nil
+}
+
+func (m *memoryDoorbells) addRing(key string, r WakeRing) {
 	if m.rings == nil {
 		m.rings = map[string][]WakeRing{}
 	}
-	key := bellKey(d.OwnerID, d.Inbox, d.Name)
 	rs := append([]WakeRing{r}, m.rings[key]...)
 	m.rings[key] = rs[:min(len(rs), keptRings)]
-	return nil
 }
 
 func (m *memoryDoorbells) ListRings(_ context.Context, ownerID, inbox, name string) ([]WakeRing, error) {
@@ -571,7 +662,9 @@ func (g *Gateway) ring(key string) {
 	}
 	body, _ := json.Marshal(ringBody{Type: "hermesh.message", As: name, Waiting: waiting, Text: ringText(name)})
 	status, err := g.deliver(ctx, d, body, 3)
-	g.rang(ctx, d, name, status, err)
+	if !errors.Is(err, errDoorbellChanged) {
+		g.rang(ctx, d, name, status, err)
+	}
 }
 
 // deliver posts body to a doorbell's webhook, trying again on 429, 5xx and
@@ -589,6 +682,15 @@ func (g *Gateway) deliver(ctx context.Context, d *Doorbell, body []byte, attempt
 	}
 	var status int
 	for attempt := range attempts {
+		if attempt > 0 {
+			current, err := g.doorbells.GetDoorbell(ctx, d.OwnerID, d.Inbox, d.Name)
+			if err != nil {
+				return status, err
+			}
+			if current == nil || !bytes.Equal(current.SealedSecret, d.SealedSecret) {
+				return status, errDoorbellChanged
+			}
+		}
 		status, err = g.post(ctx, d.URL, body, secret, auth)
 		if err == nil && (status < 300 || (status >= 400 && status < 500 && status != http.StatusTooManyRequests)) {
 			return status, nil
@@ -608,14 +710,15 @@ func (g *Gateway) deliver(ctx context.Context, d *Doorbell, body []byte, attempt
 // doorbell.
 func (g *Gateway) rang(ctx context.Context, d *Doorbell, name string, status int, err error) {
 	d.LastRingAt, d.LastStatus, d.UpdatedAt = g.cfg.Now(), status, g.cfg.Now()
-	g.addRing(ctx, d, false, name, status, err)
 	if err == nil && stops(status) {
 		d.Broken = wakeReason(status, nil)
 		g.log.Info("mcp: a doorbell stopped", "owner", d.OwnerID, "inbox", d.Inbox, "name", d.Name, "status", status)
 	} else if err != nil || status >= 300 {
 		g.log.Warn("mcp: a doorbell's webhook did not answer", "owner", d.OwnerID, "inbox", d.Inbox, "name", d.Name, "status", status, "err", err)
 	}
-	g.doorbells.PutDoorbell(ctx, d)
+	if _, err := g.recordRing(ctx, d, false, name, status, err); err != nil {
+		g.log.Warn("mcp: a ring was not recorded", "err", err)
+	}
 }
 
 func stops(status int) bool {
@@ -643,13 +746,20 @@ func wakeReason(status int, err error) string {
 	return ""
 }
 
-func (g *Gateway) addRing(ctx context.Context, d *Doorbell, check bool, name string, status int, err error) {
+func (g *Gateway) recordRing(ctx context.Context, d *Doorbell, check bool, name string, status int, err error) (bool, error) {
 	if err != nil {
 		status = 0
 	}
-	if err := g.doorbells.AddRing(ctx, d, WakeRing{At: g.cfg.Now(), Check: check, As: name, Status: status}); err != nil {
-		g.log.Warn("mcp: a ring was not recorded", "err", err)
+	ring := WakeRing{At: g.cfg.Now(), Check: check, As: name, Status: status}
+	if backend, ok := g.doorbells.(exactDoorbellBackend); ok {
+		return backend.RecordDoorbellRing(ctx, d, ring)
 	}
+	// Backends without conditional changes keep the legacy workflow and
+	// never advertise revisions to exact-stop clients.
+	if err := g.doorbells.PutDoorbell(ctx, d); err != nil {
+		return false, err
+	}
+	return true, g.doorbells.AddRing(ctx, d, ring)
 }
 
 // check tries a doorbell once, for the owner: the first ring, which says to
@@ -790,6 +900,9 @@ func (g *Gateway) wakeProto(ctx context.Context, d *Doorbell) *relayv1.Wake {
 		waiting += n
 	}
 	w := &relayv1.Wake{ClientId: d.Inbox, Name: d.Name, Url: d.URL, State: "on", Reason: d.Broken, LastStatus: int32(d.LastStatus), Waiting: uint32(waiting)}
+	if _, ok := g.doorbells.(exactDoorbellBackend); ok {
+		w.Revision = doorbellRevision(d)
+	}
 	if d.Broken != "" {
 		w.State = "broken"
 	}
@@ -860,7 +973,15 @@ func (g *Gateway) SetWake(ctx context.Context, ownerID string, req *relayv1.SetW
 	if err := g.doorbells.PutDoorbell(ctx, d); err != nil {
 		return nil, err
 	}
-	g.addRing(ctx, d, true, name, int(check.Status), nil)
+	// A concurrently removed or replaced setup cannot leave a late ring.
+	if _, ok := g.doorbells.(exactDoorbellBackend); ok {
+		_, err = g.recordRing(ctx, d, true, name, int(check.Status), nil)
+	} else {
+		err = g.doorbells.AddRing(ctx, d, WakeRing{At: g.cfg.Now(), Check: true, As: name, Status: int(check.Status)})
+	}
+	if err != nil {
+		g.log.Warn("mcp: a ring was not recorded", "err", err)
+	}
 	if req.Code != "" {
 		g.doorbells.DeleteWakeLink(ctx, hashCode(req.Code))
 	}
@@ -878,6 +999,40 @@ func (g *Gateway) CheckWake(ctx context.Context, ownerID, inbox, name string) (*
 	if d == nil {
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("no such doorbell"))
 	}
+	return g.checkStoredWake(ctx, d)
+}
+
+func (g *Gateway) SupportsCheckWakeExact() bool {
+	_, ok := g.doorbells.(exactDoorbellBackend)
+	return ok
+}
+
+func (g *Gateway) CheckWakeExact(ctx context.Context, ownerID, inbox, name, revision string, verify func() error) (*relayv1.CheckWakeResponse, error) {
+	if !g.SupportsCheckWakeExact() {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("this gateway cannot check an exact wake configuration"))
+	}
+	if revision == "" || verify == nil {
+		return nil, errDoorbellChanged
+	}
+	d, err := g.doorbells.GetDoorbell(ctx, ownerID, inbox, name)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil || d.OwnerID != ownerID || d.Inbox != inbox || d.Name != name || doorbellRevision(d) != revision {
+		return nil, errDoorbellChanged
+	}
+	// Check uses this matching snapshot for its single request. It does not
+	// look up the name again or fall back to the agent's default doorbell.
+	if err := verify(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return g.checkStoredWake(ctx, d)
+}
+
+func (g *Gateway) checkStoredWake(ctx context.Context, d *Doorbell) (*relayv1.CheckWakeResponse, error) {
 	check := g.check(ctx, d)
 	d.LastRingAt, d.LastStatus, d.UpdatedAt = g.cfg.Now(), int(check.Status), g.cfg.Now()
 	switch {
@@ -886,10 +1041,13 @@ func (g *Gateway) CheckWake(ctx context.Context, ownerID, inbox, name string) (*
 	case stops(int(check.Status)):
 		d.Broken = check.Reason
 	}
-	if err := g.doorbells.PutDoorbell(ctx, d); err != nil {
+	current, err := g.recordRing(ctx, d, true, d.Name, int(check.Status), nil)
+	if err != nil {
 		return nil, err
 	}
-	g.addRing(ctx, d, true, name, int(check.Status), nil)
+	if !current {
+		return nil, errDoorbellChanged
+	}
 	if check.Ok {
 		g.tried(ctx, d)
 	}
@@ -899,6 +1057,42 @@ func (g *Gateway) CheckWake(ctx context.Context, ownerID, inbox, name string) (*
 func (g *Gateway) ClearWake(ctx context.Context, ownerID, inbox, name string) error {
 	g.quiet(bellKey(ownerID, inbox, name))
 	return g.doorbells.DeleteDoorbell(ctx, ownerID, inbox, name)
+}
+
+var errDoorbellChanged = connect.NewError(connect.CodeFailedPrecondition, errors.New("the wake configuration changed"))
+
+func doorbellRevision(d *Doorbell) string {
+	if d == nil || len(d.SealedSecret) == 0 {
+		return ""
+	}
+	// New setups always generate a fresh secret and seal it with a fresh
+	// nonce. Ring bookkeeping changes neither.
+	id := sha256.Sum256(d.SealedSecret)
+	return hex.EncodeToString(id[:])
+}
+
+func (g *Gateway) ClearWakeExact(ctx context.Context, ownerID, inbox, name, revision string) error {
+	backend, ok := g.doorbells.(exactDoorbellBackend)
+	if !ok {
+		return connect.NewError(connect.CodeUnimplemented, errors.New("this gateway cannot stop an exact wake configuration"))
+	}
+	d, err := g.doorbells.GetDoorbell(ctx, ownerID, inbox, name)
+	if err != nil {
+		return err
+	}
+	if revision == "" || doorbellRevision(d) != revision {
+		return errDoorbellChanged
+	}
+	changed, err := backend.DeleteDoorbellExact(ctx, d)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return errDoorbellChanged
+	}
+	// Pending timers find the current configuration when they run. Keep them
+	// so they can still reach a matching replacement or the default wake.
+	return nil
 }
 
 func (g *Gateway) Forget(ctx context.Context, ownerID, inbox string) {

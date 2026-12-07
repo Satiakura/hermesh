@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	herv1 "github.com/hermeshai/hermesh/gen/go/hermesh/her/v1"
@@ -49,6 +50,7 @@ type conn struct {
 	notes   chan note // nil: notifications are dropped
 	version string    // her's, as initialize gave it
 	methods []string  // what her answers, as initialize listed it; nil from a her too old to list them
+	memory  atomic.Pointer[memoryPageScope]
 
 	wmu     sync.Mutex // one write at a time
 	mu      sync.Mutex
@@ -139,7 +141,13 @@ func (c *conn) call(ctx context.Context, method string, params json.RawMessage) 
 		return nil, err
 	}
 	mHerCalls.Inc()
-	if err := c.write(append(line, '\n')); err != nil {
+	packet := append(line, '\n')
+	err = c.write(packet)
+	if method == HerModelKeyAddMethod || method == HerModelKeyUpdateMethod {
+		clear(line)
+		clear(packet)
+	}
+	if err != nil {
 		return nil, err
 	}
 	select {
@@ -188,6 +196,9 @@ func (c *conn) read() {
 		}
 		if m.Method != "" {
 			mHerNotes.Inc()
+			if m.Method == "session/detached" {
+				c.forgetMemoryPageScope(m.Params)
+			}
 			if c.notes == nil {
 				continue
 			}

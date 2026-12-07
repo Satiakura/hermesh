@@ -36,6 +36,9 @@ pub mod method {
     pub const SESSION_ATTACH: &str = "session/attach";
     pub const SESSION_DETACH: &str = "session/detach";
     pub const SESSION_OP: &str = "session/op";
+    pub const SESSION_PERMISSION_MODE: &str = "session/permission_mode";
+    pub const SESSION_PERMISSION_MODE_ASK: &str = "session/permission_mode_ask";
+    pub const SESSION_AGENT_STOP_EXACT: &str = "session/agent_stop_exact";
     pub const SESSION_HISTORY: &str = "session/history";
     /// What fills a loaded session's context window (`ContextReport`).
     pub const SESSION_CONTEXT: &str = "session/context";
@@ -49,6 +52,7 @@ pub mod method {
     pub const CHATGPT_STATUS: &str = "chatgpt/status";
     pub const CHATGPT_CANCEL: &str = "chatgpt/cancel";
     pub const CHATGPT_LOGOUT: &str = "chatgpt/logout";
+    pub const CHATGPT_DISCONNECT_EXACT: &str = "chatgpt/disconnect_exact";
     pub const CONNECTIONS_LIST: &str = "connections/list";
     pub const CONNECTIONS_DISCOVER: &str = "connections/discover";
     pub const CONNECTIONS_CONNECT: &str = "connections/connect";
@@ -100,6 +104,9 @@ pub mod method {
     pub const TOOLS_LIST: &str = "tools/list";
     /// Stores a provider's API key in the credential store.
     pub const AUTH_SET: &str = "auth/set";
+    pub const AUTH_KEY_OFFER: &str = "auth/keyOffer";
+    pub const AUTH_ADD_KEY: &str = "auth/addKey";
+    pub const AUTH_UPDATE_KEY: &str = "auth/updateKey";
     pub const AUTH_DELETE: &str = "auth/delete";
     pub const CANCEL_REQUEST: &str = "$/cancel_request";
     /// Server notification carrying one event.
@@ -119,6 +126,8 @@ pub mod method {
     pub const WEB_SEARCH_STATUS: &str = "web_search/status";
     pub const WEB_SEARCH_TEST: &str = "web_search/test";
     pub const WEB_SEARCH_SET_KEY: &str = "web_search/set_key";
+    pub const WEB_SEARCH_KEY_OFFER: &str = "web_search/key_offer";
+    pub const WEB_SEARCH_UPDATE_KEY: &str = "web_search/update_key";
     // The file panel (docs/desktop/file-panel-design.md §9).
     pub const FILES_LIST: &str = "files/list";
     pub const FILES_READ: &str = "files/read";
@@ -168,6 +177,8 @@ pub mod method {
     pub const SKILLS_FILES: &str = "skills/files";
     pub const SKILLS_READ: &str = "skills/read";
     pub const SKILLS_INSTALL: &str = "skills/install";
+    pub const SKILLS_PREPARE_INSTALL_ARCHIVE: &str = "skills/prepare_install_archive";
+    pub const SKILLS_COMMIT_INSTALL_ARCHIVE: &str = "skills/commit_install_archive";
     pub const SKILLS_REMOVE: &str = "skills/remove";
     pub const SKILLS_SET_ENABLED: &str = "skills/set_enabled";
     /// Server notification to connections that called `skills/list`.
@@ -245,11 +256,15 @@ pub mod method {
     pub const BOTS_UNREAD: &str = "bots/unread";
     /// Starts the bot's conversation over.
     pub const BOTS_CLEAR: &str = "bots/clear";
+    pub const BOTS_CLEAR_PREPARE: &str = "bots/clear_prepare";
+    pub const BOTS_CLEAR_COMMIT: &str = "bots/clear_commit";
     pub const BOTS_DELETE: &str = "bots/delete";
     /// What a bot keeps in its memory (docs/her-memory.md).
     pub const BOTS_MEMORY: &str = "bots/memory";
     /// Moves a bot's memory to the trash; its conversation stays.
     pub const BOTS_MEMORY_CLEAR: &str = "bots/memory_clear";
+    pub const BOTS_MEMORY_CLEAR_PREPARE: &str = "bots/memory_clear_prepare";
+    pub const BOTS_MEMORY_CLEAR_COMMIT: &str = "bots/memory_clear_commit";
     /// Starts another conversation of a bot besides its main one, as able and as remembering
     /// as it. The bot's row stays its main conversation's.
     pub const BOTS_CONVERSATION_NEW: &str = "bots/conversation_new";
@@ -274,8 +289,12 @@ pub mod method {
     pub const BOTS_ROUTINE_RUN_NOW: &str = "bots/routine_run_now";
     pub const BOTS_ROUTINE_STOP: &str = "bots/routine_stop";
     pub const BOTS_ROUTINE_DELETE: &str = "bots/routine_delete";
+    pub const BOTS_ROUTINE_DELETE_PREPARE: &str = "bots/routine_delete_prepare";
+    pub const BOTS_ROUTINE_DELETE_COMMIT: &str = "bots/routine_delete_commit";
     /// The owner's answer to a secure card (docs/her-secure-cards.md §3.3).
     pub const CARDS_ANSWER: &str = "cards/answer";
+    pub const CARDS_MOBILE_MANUAL_REVIEW: &str = "cards/mobile_manual_review";
+    pub const CARDS_MOBILE_MANUAL_DECLINE: &str = "cards/mobile_manual_decline";
     /// Brings a session's tab in the user's own browser to the front (browser-design §8.4.7).
     pub const BROWSER_REVEAL: &str = "browser/reveal";
     /// Closes a session's tabs in the user's own browser, or one of them.
@@ -301,6 +320,7 @@ pub mod method {
     pub const BROWSER_REQUEST: &str = "browser/request";
     /// Start streaming JPEG frames of a headless built-in browser tab for remote interactive takeover.
     pub const BROWSER_LIVE_START: &str = "browser/live_start";
+    pub const BROWSER_LIVE_START_APPROVED: &str = "browser/live_start_approved";
     /// Stop an active remote Live View stream on this connection.
     pub const BROWSER_LIVE_STOP: &str = "browser/live_stop";
     /// Forward a remote user mouse/wheel/keyboard event into an active Live View tab.
@@ -759,6 +779,31 @@ pub struct BrowserLiveStartResult {
     pub tab: String,
     pub url: String,
     pub title: String,
+}
+
+/// Starts a Live View for the exact managed browser handoff on this attachment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserLiveStartApprovedParams {
+    pub session_id: String,
+    pub approval_call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserLiveStartApprovedResult {
+    pub tab: String,
+    pub url: String,
+    pub title: String,
+    pub approval_call_id: String,
 }
 
 /// Parameters of `browser/live_stop`.
@@ -1271,6 +1316,50 @@ pub struct SessionOpParams {
     pub op: Op,
 }
 
+/// Read the current setting of an attached Her conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPermissionModeParams {
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPermissionModeResult {
+    pub session_id: String,
+    pub mode: PermissionMode,
+}
+
+/// Require approval before acting, only if the attached conversation still has the reviewed mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPermissionModeAskParams {
+    pub session_id: String,
+    pub expected_mode: PermissionMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPermissionModeAskResult {
+    pub session_id: String,
+    pub previous_mode: PermissionMode,
+    pub mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAgentStopParams {
+    pub session_id: String,
+    pub agent_id: String,
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionAgentStopResult {
+    pub session_id: String,
+    pub agent_id: String,
+    pub task_id: String,
+    pub stop_requested: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionHistoryParams {
     pub session_id: String,
@@ -1658,6 +1747,12 @@ pub struct ProviderSummary {
     pub names: std::collections::BTreeMap<String, String>,
     pub auth: AuthKind,
     pub credential: CredentialState,
+    /// This host can verify and save the first API key using its built-in endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mobile_key_add: bool,
+    /// Supported changes to this provider's currently stored key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mobile_key_actions: Vec<ModelKeyAction>,
     /// The environment variable the key comes from, when `credential` is `env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<String>,
@@ -1832,6 +1927,9 @@ pub struct TokenPlanSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderListing {
     pub source: ListingSource,
+    /// The provider itself owns a configured list that supports an exact refresh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_refresh: bool,
     /// The last successful answer (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<String>,
@@ -1887,6 +1985,9 @@ pub struct ModelsRefreshParams {
     /// Refresh the public model catalog too.
     #[serde(default)]
     pub catalog: bool,
+    /// Require one provider's own configured list; never follow a shared list.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 /// Result of `models/refresh`.
@@ -1946,6 +2047,74 @@ impl std::fmt::Debug for AuthSetParams {
             .field("provider", &self.provider)
             .finish_non_exhaustive()
     }
+}
+
+/// Review a change to an API key for a supported provider at its built-in endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthKeyOfferParams {
+    pub provider: String,
+    /// Absent in the original request for adding a first key.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_model_key_field")]
+    pub action: Option<ModelKeyAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthKeyOfferResult {
+    pub provider: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ModelKeyAction>,
+}
+
+/// Verify a key with the reviewed provider and save it only if none has been added.
+#[derive(PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthAddKeyParams {
+    pub provider: String,
+    pub token: String,
+    pub key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthAddKeyResult {
+    pub provider: String,
+    pub saved: bool,
+    pub verified: bool,
+    pub models: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKeyAction {
+    Replace,
+    Remove,
+}
+
+fn some_model_key_field<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Submit a reviewed change to a stored key. Only replacement includes a new key.
+#[derive(PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuthUpdateKeyParams {
+    pub provider: String,
+    pub action: ModelKeyAction,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_model_key_field")]
+    pub key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuthUpdateKeyResult {
+    pub provider: String,
+    pub action: ModelKeyAction,
+    pub updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<u32>,
 }
 
 /// Parameters of `auth/delete`.
@@ -2313,7 +2482,15 @@ pub struct ChatGptStatus {
     pub account: Option<String>,
     pub message: Option<String>,
     pub connection: Option<ConnectionView>,
+    /// Identifies this ready connection's authorization without exposing account or token data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnect_ref: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGptDisconnectParams { pub disconnect_ref: String }
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChatGptDisconnectResult { pub disconnected: bool, pub revocation_confirmed: bool }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChatGptCancelParams { pub login_id: String }

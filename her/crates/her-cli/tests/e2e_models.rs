@@ -71,6 +71,7 @@ async fn a_new_key_brings_the_providers_models_and_the_menu_follows_the_user() {
     let deepseek = provider(&models, "deepseek");
     assert_eq!(deepseek["credential"], "stored");
     assert_eq!(deepseek["listing"]["source"], "provider");
+    assert_eq!(deepseek["listing"]["can_refresh"], true);
     assert!(deepseek["listing"]["fetched_at"].is_string());
     // Listed and described by the catalog: shown, with the catalog's window.
     let flash = model(&models, "deepseek/deepseek-flash");
@@ -100,6 +101,23 @@ async fn a_new_key_brings_the_providers_models_and_the_menu_follows_the_user() {
     assert_eq!(selection["hide"], json!(["deepseek/deepseek-flash"]));
     let err = client.request("models/show", json!({"model": "nope/x", "shown": true})).await.unwrap_err();
     assert_eq!(err.code, her_rpc::code::INVALID_PARAMS);
+
+    // Exact Android refresh uses the selected provider's own list. The Anthropic
+    // listing borrows DeepSeek's list, so selecting it must not contact DeepSeek.
+    let before = env.mock.stats().model_lists.load(Ordering::Relaxed);
+    for params in [
+        json!({"exact": true}),
+        json!({"provider": "deepseek", "exact": true, "catalog": true}),
+        json!({"provider": "deepseek-anthropic", "exact": true}),
+    ] {
+        let err = client.request("models/refresh", params).await.unwrap_err();
+        assert_eq!(err.code, her_rpc::code::INVALID_PARAMS);
+    }
+    assert_eq!(env.mock.stats().model_lists.load(Ordering::Relaxed), before);
+    let exact = client.request("models/refresh", json!({"provider": "deepseek", "exact": true})).await.unwrap();
+    schema.check("ModelsRefreshResult", &exact);
+    assert_eq!(provider(&exact, "deepseek")["listing"]["can_refresh"], true);
+    assert!(env.mock.stats().model_lists.load(Ordering::Relaxed) > before);
 
     // A manual refresh asks again and takes the catalog's newer details.
     let refreshed = client.request("models/refresh", json!({"provider": "deepseek", "catalog": true})).await.unwrap();

@@ -44,6 +44,13 @@ type herFollower struct {
 	machine string
 	setup   []*herv1.Request
 	conv    *herConversation // Her's, once the stream opened it (bots/open)
+	mainBot string
+	routes  map[string]herWaitingRoute
+}
+
+type herWaitingRoute struct {
+	bot, session string
+	main         bool
 }
 
 // see keeps what e says of Her.
@@ -57,7 +64,7 @@ func (f *herFollower) see(e *herv1.OpenEvent) {
 
 func (f *herFollower) opened(op *herv1.Opened) {
 	for i, r := range f.setup {
-		if i >= len(op.Responses) || op.Responses[i].Error != nil {
+		if r == nil || i >= len(op.Responses) || op.Responses[i] == nil || op.Responses[i].Error != nil {
 			continue
 		}
 		result := op.Responses[i].Result
@@ -71,14 +78,14 @@ func (f *herFollower) opened(op *herv1.Opened) {
 			}
 		case "bots/open":
 			var p struct {
-				BotID string `json:"bot_id"`
+				BotID        string `json:"bot_id"`
+				Conversation string `json:"conversation"`
+				SessionID    string `json:"session_id"`
+				ResumeEpoch  string `json:"resume_epoch"`
+				AfterSeq     int64  `json:"after_seq"`
 			}
 			if json.Unmarshal(r.Params, &p) != nil || p.BotID == "" {
 				continue
-			}
-			f.o.settleHerWaitingOpen(f.machine, result)
-			if p.BotID != f.o.st.herBotID(f.machine) {
-				continue // not Her's
 			}
 			var inc struct {
 				SessionID   string            `json:"session_id"`
@@ -87,36 +94,49 @@ func (f *herFollower) opened(op *herv1.Opened) {
 				LastSeq     int64             `json:"last_seq"`
 				Events      []json.RawMessage `json:"events"`
 			}
-			if json.Unmarshal(result, &inc) == nil && inc.Incremental && inc.SessionID != "" {
-				if f.conv == nil || f.conv.session != inc.SessionID {
-					_, keptSnap, err := f.o.st.herKept(f.machine)
-					if err == nil && len(keptSnap) > 0 {
-						f.conv = keptConversation(inc.SessionID, keptSnap)
-					}
-				}
-				if f.conv != nil {
-					changed := false
-					if inc.ResumeEpoch != "" && inc.ResumeEpoch != f.conv.snap.ResumeEpoch {
-						f.conv.snap.ResumeEpoch = inc.ResumeEpoch
-						changed = true
-					}
-					for _, ev := range inc.Events {
-						if f.conv.apply(ev) {
-							changed = true
-						}
-					}
-					if inc.LastSeq > f.conv.snap.LastSeq {
-						f.conv.snap.LastSeq = inc.LastSeq
-						changed = true
-					}
-					if changed {
-						f.keep()
-					}
-				}
+			if json.Unmarshal(result, &inc) != nil || inc.SessionID == "" ||
+				(p.Conversation != "" && p.Conversation != inc.SessionID) {
 				continue
 			}
+			route := herWaitingRoute{p.BotID, inc.SessionID, p.Conversation == ""}
+			if f.routes == nil {
+				f.routes = make(map[string]herWaitingRoute)
+			}
+			f.routes[inc.SessionID] = route
+			f.o.settleHerWaitingOpen(f.machine, route, result)
+			// SessionID is only a resume hint; Conversation chooses a route.
+			// A named open for the default bot can settle that route's pending
+			// prompts, but cannot establish or overwrite the main cache.
+			if !route.main || p.BotID != f.o.st.herBotID(f.machine) {
+				continue
+			}
+			if inc.Incremental {
+				f.conv, f.mainBot = nil, ""
+				if p.SessionID != inc.SessionID || p.ResumeEpoch == "" || p.ResumeEpoch != inc.ResumeEpoch ||
+					p.AfterSeq < 0 || inc.LastSeq < p.AfterSeq {
+					continue
+				}
+				_, raw, err := f.o.st.herKept(f.machine)
+				if err != nil {
+					continue
+				}
+				base := keptConversation(inc.SessionID, raw)
+				if base == nil || base.snap.ResumeEpoch != inc.ResumeEpoch || base.snap.LastSeq < p.AfterSeq {
+					continue
+				}
+				f.conv, f.mainBot = base, p.BotID
+				for _, ev := range inc.Events {
+					f.conv.apply(ev)
+				}
+				if inc.LastSeq > f.conv.snap.LastSeq {
+					f.conv.snap.LastSeq = inc.LastSeq
+				}
+				f.keep(false)
+				continue
+			}
+			f.mainBot = p.BotID
 			if f.conv = openedConversation(result); f.conv != nil {
-				f.keep()
+				f.keep(true)
 			}
 		}
 	}
@@ -126,9 +146,15 @@ func (f *herFollower) notified(n *herv1.Notification) {
 	switch {
 	case n.Method == "bots/changed":
 		var changed struct {
-			Bots []json.RawMessage `json:"bots"`
+			Bots    []json.RawMessage `json:"bots"`
+			Deleted []string          `json:"deleted"`
 		}
 		if json.Unmarshal(n.Params, &changed) == nil {
+			for _, bot := range changed.Deleted {
+				if validHerManualID(bot) && len(bot) <= 64 {
+					f.o.forgetMobileHerAttachment(f.machine, bot, "")
+				}
+			}
 			f.keepBot(changed.Bots)
 		}
 	case n.Method == "session/event":
@@ -137,32 +163,38 @@ func (f *herFollower) notified(n *herv1.Notification) {
 			Event     json.RawMessage `json:"event"`
 		}
 		if json.Unmarshal(n.Params, &p) == nil {
-			f.o.settleHerWaitingEvents(f.machine, []json.RawMessage{p.Event})
+			if route, ok := f.routes[p.SessionID]; ok {
+				ids := make(map[string]bool)
+				collectEventInputIDs([]json.RawMessage{p.Event}, ids)
+				f.o.settleHerWaitingIDs(f.machine, route, ids)
+			}
 			if f.conv != nil && p.SessionID == f.conv.session && f.conv.apply(p.Event) {
-				f.keep()
+				f.keep(false)
 			}
 		}
 	}
 }
 
-// settleHerWaitingIDs removes any waiting outbox messages on machineID whose
+// settleHerWaitingIDs removes waiting messages for the proven conversation whose
 // prompt IDs are already present in Her's transcript or input queue (for
 // example, when HerSend's reply timed out on a slow relay after her already
 // accepted the prompt).
-func (o *Owner) settleHerWaitingIDs(machineID string, ids map[string]bool) {
-	if o == nil || o.st == nil || len(ids) == 0 {
+func (o *Owner) settleHerWaitingIDs(machineID string, route herWaitingRoute, ids map[string]bool) {
+	if o == nil || o.st == nil || route.bot == "" || route.session == "" || len(ids) == 0 {
 		return
 	}
-	list, err := o.st.herWaiting(machineID, "")
+	list, err := o.st.herWaiting(machineID, route.bot)
 	if err != nil || len(list) == 0 {
 		return
 	}
 	for _, w := range list {
-		if !ids[w.Id] {
+		if !ids[w.Id] || heldHerWaiting(w.Error) ||
+			(w.Conversation == "" && !route.main) || (w.Conversation != "" && w.Conversation != route.session) {
 			continue
 		}
 		if _, err := o.st.deleteHerWaiting(machineID, w.Id); err == nil {
 			o.dropPictures(w.Id)
+			o.dropMobileHerWaitingFiles(w)
 		}
 	}
 }
@@ -221,7 +253,7 @@ func collectEventInputIDs(events []json.RawMessage, ids map[string]bool) {
 	}
 }
 
-func (o *Owner) settleHerWaitingOpen(machineID string, result []byte) {
+func (o *Owner) settleHerWaitingOpen(machineID string, route herWaitingRoute, result []byte) {
 	var parsed struct {
 		Incremental bool              `json:"incremental"`
 		Events      []json.RawMessage `json:"events"`
@@ -241,13 +273,7 @@ func (o *Owner) settleHerWaitingOpen(machineID string, result []byte) {
 	} else {
 		collectSnapshotInputIDs(parsed.Snapshot.Transcript.Items, parsed.Snapshot.Queued, ids)
 	}
-	o.settleHerWaitingIDs(machineID, ids)
-}
-
-func (o *Owner) settleHerWaitingEvents(machineID string, events []json.RawMessage) {
-	ids := map[string]bool{}
-	collectEventInputIDs(events, ids)
-	o.settleHerWaitingIDs(machineID, ids)
+	o.settleHerWaitingIDs(machineID, route, ids)
 }
 
 // keepBot keeps Her, the default assistant, when bots holds Her.
@@ -266,8 +292,11 @@ func (f *herFollower) keepBot(bots []json.RawMessage) {
 }
 
 // keep keeps Her's conversation as it is now.
-func (f *herFollower) keep() {
-	if _, err := f.o.st.db.Exec(`INSERT INTO her_conversations(machine_id,snapshot) VALUES(?,?) ON CONFLICT(machine_id) DO UPDATE SET snapshot=excluded.snapshot`, f.machine, f.conv.snapshot()); err != nil {
+func (f *herFollower) keep(replace bool) {
+	if f.mainBot == "" || f.mainBot != f.o.st.herBotID(f.machine) {
+		return
+	}
+	if _, err := f.o.st.keepHerMain(f.machine, f.mainBot, f.conv.session, f.conv.snapshot(), replace); err != nil {
 		f.o.log.Warn("Her's conversation not kept", "machine", f.machine, "err", err)
 	}
 }
@@ -305,7 +334,7 @@ func openedConversation(result []byte) *herConversation {
 		ResumeEpoch string      `json:"resume_epoch"`
 		Snapshot    herSnapshot `json:"snapshot"`
 	}
-	if json.Unmarshal(result, &r) != nil || r.SessionID == "" {
+	if json.Unmarshal(result, &r) != nil || r.SessionID == "" || r.Snapshot.sessionID() != r.SessionID {
 		return nil
 	}
 	if r.ResumeEpoch != "" {
@@ -323,13 +352,7 @@ func openedConversation(result []byte) *herConversation {
 // incremental bots/open reply can append missed events on top of it.
 func keptConversation(sessionID string, raw []byte) *herConversation {
 	var snap herSnapshot
-	if json.Unmarshal(raw, &snap) != nil {
-		return nil
-	}
-	var hdr struct {
-		SessionID string `json:"session_id"`
-	}
-	if json.Unmarshal(snap.Session, &hdr) != nil || hdr.SessionID != sessionID {
+	if json.Unmarshal(raw, &snap) != nil || snap.sessionID() != sessionID {
 		return nil
 	}
 	c := &herConversation{session: sessionID, snap: snap, calls: map[string]bool{}}
@@ -338,6 +361,14 @@ func keptConversation(sessionID string, raw []byte) *herConversation {
 	}
 	c.trim()
 	return c
+}
+
+func (s *herSnapshot) sessionID() string {
+	var h struct {
+		ID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(s.Session, &h)
+	return h.ID
 }
 
 // apply adds to the conversation what a session event added to its history,
@@ -508,32 +539,78 @@ CREATE TABLE her_conversations (
 );
 `
 
+// Old rows were also written by named conversations. Retain their bytes on
+// disk, but do not project them as main until an exact main source replaces them.
+const herKeptMainMigration = `
+ALTER TABLE her_conversations ADD COLUMN main_bot_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE her_conversations ADD COLUMN main_session_id TEXT NOT NULL DEFAULT '';
+`
+
+type keptHerBot struct {
+	ID        string `json:"id"`
+	Default   bool   `json:"default"`
+	SessionID string `json:"session_id"`
+}
+
+func decodeKeptHerBot(raw []byte) keptHerBot {
+	var bot keptHerBot
+	if json.Unmarshal(raw, &bot) != nil {
+		return keptHerBot{}
+	}
+	return bot
+}
+
 // herBotID is the id of the machine's Her as kept here, or empty.
 func (s *store) herBotID(machineID string) string {
 	var b []byte
 	if s.db.QueryRow(`SELECT bot FROM her_bots WHERE machine_id=?`, machineID).Scan(&b) != nil {
 		return ""
 	}
-	var bot struct {
-		ID string `json:"id"`
+	return decodeKeptHerBot(b).ID
+}
+
+func (s *store) keepHerMain(machine, bot, session string, raw []byte, replace bool) (bool, error) {
+	var res sql.Result
+	var err error
+	if replace {
+		res, err = s.db.Exec(`INSERT INTO her_conversations(machine_id,snapshot,main_bot_id,main_session_id) VALUES(?,?,?,?)
+ON CONFLICT(machine_id) DO UPDATE SET snapshot=excluded.snapshot,main_bot_id=excluded.main_bot_id,main_session_id=excluded.main_session_id`,
+			machine, raw, bot, session)
+	} else {
+		// A trailing event on a previous main stream cannot revive or replace
+		// the cache after the current main has been cleared or rotated.
+		res, err = s.db.Exec(`UPDATE her_conversations SET snapshot=? WHERE machine_id=? AND main_bot_id=? AND main_session_id=?`,
+			raw, machine, bot, session)
 	}
-	json.Unmarshal(b, &bot)
-	return bot.ID
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
 }
 
 // herKept is what is kept of the machine's Her: Her (her's BotSummary) and
 // Her's conversation (her's SessionSnapshot), each empty when none is.
 func (s *store) herKept(machineID string) (bot, snapshot []byte, err error) {
-	err = s.db.QueryRow(`SELECT b.bot, c.snapshot FROM her_bots b LEFT JOIN her_conversations c USING(machine_id) WHERE b.machine_id=?`, machineID).Scan(&bot, &snapshot)
+	var mainBot, session sql.NullString
+	err = s.db.QueryRow(`SELECT b.bot,c.snapshot,c.main_bot_id,c.main_session_id
+FROM her_bots b LEFT JOIN her_conversations c USING(machine_id) WHERE b.machine_id=?`, machineID).Scan(&bot, &snapshot, &mainBot, &session)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
+	}
+	b := decodeKeptHerBot(bot)
+	if mainBot.String == "" || session.String == "" || !b.Default || b.ID != mainBot.String ||
+		b.SessionID != "" && b.SessionID != session.String {
+		snapshot = nil
 	}
 	return bot, snapshot, err
 }
 
 // dropHerKept forgets what is kept of the machine's Her.
 func (s *store) dropHerKept(machineID string) error {
-	for _, q := range []string{`DELETE FROM her_bots WHERE machine_id=?`, `DELETE FROM her_conversations WHERE machine_id=?`, `DELETE FROM her_deliveries WHERE machine_id=?`} {
+	for _, q := range []string{`DELETE FROM mobile_her_attachment_bindings WHERE machine_id=?`,
+		`DELETE FROM her_bots WHERE machine_id=?`, `DELETE FROM her_conversations WHERE machine_id=?`,
+		`DELETE FROM her_deliveries WHERE machine_id=?`} {
 		if _, err := s.db.Exec(q, machineID); err != nil {
 			return err
 		}

@@ -550,7 +550,8 @@ func (l *localService) SetWorkspacePolicy(ctx context.Context, req *localv1.SetW
 
 func (l *localService) SetScreenPolicy(ctx context.Context, req *localv1.SetScreenPolicyRequest) (*localv1.SetScreenPolicyResponse, error) {
 	policy := &identityv1.SetScreenPolicy{Enabled: req.Enabled}
-	if m, ok, err := l.o().onlyMachine(); ok {
+	o := l.o()
+	if m, ok, err := o.onlyMachine(); ok {
 		if err == nil {
 			err = onlyMachineSettings(ctx, m, req.MachineId, func(c *identityv1.AdminCommand) {
 				c.Command = &identityv1.AdminCommand_SetScreenPolicy{SetScreenPolicy: policy}
@@ -558,7 +559,9 @@ func (l *localService) SetScreenPolicy(ctx context.Context, req *localv1.SetScre
 		}
 		return &localv1.SetScreenPolicyResponse{}, err
 	}
-	return &localv1.SetScreenPolicyResponse{}, l.o().SetScreenPolicy(ctx, req.MachineId, req.Enabled)
+	err := o.SetScreenPolicy(ctx, req.MachineId, req.Enabled)
+	o.wrote(ctx, err, false, req.MachineId)
+	return &localv1.SetScreenPolicyResponse{}, err
 }
 
 func (l *localService) PromptScreenPermission(ctx context.Context, req *localv1.PromptScreenPermissionRequest) (*localv1.PromptScreenPermissionResponse, error) {

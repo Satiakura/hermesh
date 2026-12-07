@@ -212,6 +212,9 @@ pub fn list(llm: &ModelRegistry, defaults: &SessionDefaults, refreshing: &dyn Fn
     let mut models = Vec::new();
     for provider in llm.providers() {
         let (credential, credential_source) = credential_of(&provider.auth.status(&provider.id));
+        let mobile_key = matches!(credential, CredentialState::Missing | CredentialState::Stored)
+            && her_llm::credentials::store_name().is_some()
+            && her_llm::guarded_model_key::verified_provider(llm, &provider.id).is_some();
         let mut summary = ProviderSummary {
             plan: provider.plan.as_ref().map(|plan| her_protocol::api::TokenPlanSummary {
                 key_url: plan.key_url.clone(),
@@ -229,6 +232,13 @@ pub fn list(llm: &ModelRegistry, defaults: &SessionDefaults, refreshing: &dyn Fn
                 AuthConfig::Command { .. } => AuthKind::Command,
             },
             credential,
+            mobile_key_add: mobile_key && credential == CredentialState::Missing,
+            mobile_key_actions: if mobile_key && credential == CredentialState::Stored {
+                use her_protocol::api::ModelKeyAction::{Remove, Replace};
+                vec![Replace, Remove]
+            } else {
+                Vec::new()
+            },
             credential_source,
             key_env: provider.auth.env_vars().to_vec(),
             listing: None,
@@ -252,6 +262,7 @@ pub fn list(llm: &ModelRegistry, defaults: &SessionDefaults, refreshing: &dyn Fn
                 models.push(summary_of(llm, &m.model, &m.meta, true, is_shown));
             }
             summary.listing = provider.listing.is_dynamic().then(|| ProviderListing {
+                can_refresh: provider.supports_exact_list() && list.is_none_or(|l| l.source != ListSource::Unsupported),
                 source: match merged.source {
                     IdSource::Provider => ListingSource::Provider,
                     IdSource::Catalog => ListingSource::Catalog,
@@ -270,6 +281,7 @@ pub fn list(llm: &ModelRegistry, defaults: &SessionDefaults, refreshing: &dyn Fn
             });
         } else {
             summary.listing = Some(ProviderListing {
+                can_refresh: provider.supports_exact_list(),
                 source: ListingSource::Provider,
                 fetched_at: list.and_then(|l| l.fetched_at.clone()),
                 refreshing: false,

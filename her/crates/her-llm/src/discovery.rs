@@ -97,6 +97,10 @@ pub struct ModelList {
     /// Fingerprint of the key the list was fetched with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// For a first-time guarded addition, only models advertised with this exact key
+    /// are eligible for automatic selection. Older and manually populated lists are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mobile_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ListError>,
     #[serde(default)]
