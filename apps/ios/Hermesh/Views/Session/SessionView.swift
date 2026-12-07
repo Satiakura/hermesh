@@ -81,7 +81,7 @@ struct SessionQuoteFlash: Equatable {
 /// One row of the conversation, as on the Mac: the owner on the right in a
 /// blue bubble, the agent's words across the page, its tool calls as quiet
 /// grey lines folded until opened.
-struct StepView: View {
+struct StepView: View, Equatable {
     @Environment(AppModel.self) private var model
     @Environment(\.openBackgroundTasks) private var openBackgroundTasks
     @Environment(\.promptTurnActions) private var promptTurnActions
@@ -89,6 +89,20 @@ struct StepView: View {
     let session: Session
     let previousTurn: Date?
     var live = false
+    var copyText: String?
+    var replyEnd = false
+    var checkpoint: Hermesh_Session_V1_Checkpoint?
+
+    /// The same row while its step is, and what it reads of the session: the session itself is another value at
+    /// every event (its last event's number), and every row was drawn again at each word that streamed in.
+    nonisolated static func == (a: StepView, b: StepView) -> Bool {
+        let (s, t) = (a.session, b.session)
+        return a.step == b.step && a.previousTurn == b.previousTurn && a.live == b.live && a.copyText == b.copyText
+            && a.replyEnd == b.replyEnd && a.checkpoint == b.checkpoint
+            && s.sessionID == t.sessionID && s.machineID == t.machineID && s.status == t.status && s.createdBy == t.createdBy
+            && s.offlineQueued == t.offlineQueued && s.isHerConversation == t.isHerConversation
+            && s.progress.hasLastFailure == t.progress.hasLastFailure && s.progress.lastFailure == t.progress.lastFailure
+    }
 
     var body: some View {
         switch step {
@@ -155,10 +169,41 @@ struct StepView: View {
             WorkspaceLine(row: row)
         case .modelSwitch(let row):
             ModelSwitchLine(row: row, machineID: session.machineID)
+        case .migration(let row):
+            EnvironmentMigrationDivider(row: row, sessionID: session.sessionID)
         case .agent(let seq, let text, let runID):
-            AgentWords(seq: seq, text: text, live: live)
-                .environment(\.filesRun, runID)
-                .padding(.bottom, 8)
+            let settled = replyEnd && !live && !session.isHerConversation
+            let changedPaths = settled ? checkpoint.map { $0.files.filter { $0.status != "D" }.map(\.path) } : nil
+            let deliverables = settled ? scanReplyDeliverables(text, changedPaths: changedPaths) : []
+            let hasDeletedFiles = checkpoint?.files.contains(where: { $0.status == "D" }) ?? false
+            let showChanges = settled
+                && checkpoint != nil
+                && (checkpoint?.runOrdinal ?? 0) > 0
+                && (hasDeletedFiles || !shouldHideChangeFootnote(
+                    changedPaths: checkpoint?.files.map(\.path) ?? [],
+                    deliverablePaths: deliverables.map(\.path)
+                ))
+            let hasExtraRows = (settled && !deliverables.isEmpty) || showChanges
+            VStack(alignment: .leading, spacing: hasExtraRows ? 6 : 2) {
+                AgentWords(seq: seq, text: text, live: live)
+                if settled, !deliverables.isEmpty {
+                    ReplyDeliverablesStack(
+                        sessionID: session.sessionID,
+                        machineID: session.machineID,
+                        runID: runID,
+                        items: deliverables,
+                        changedPaths: changedPaths
+                    )
+                }
+                if showChanges, let cp = checkpoint {
+                    ReplyChangesFootnote(sessionID: session.sessionID, checkpoint: cp)
+                }
+                if let copyText, !copyText.isEmpty, !live {
+                    ReplyCopyButton(text: copyText)
+                }
+            }
+            .environment(\.filesRun, runID)
+            .padding(.bottom, copyText != nil && !live ? 2 : 8)
         case .message(_, let incoming, let name, let text, let queued):
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -170,7 +215,7 @@ struct StepView: View {
                     }
                 }
                 .font(.caption)
-                MarkdownText(text: text, style: .small)
+                MarkdownText(text: text, style: .small, selecting: MessageSelecting(message: [.copy(text)]))
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -526,19 +571,10 @@ struct PromptBubble<Sender: View>: View {
     @State private var opening: String?
     @State private var lightbox: SessionLightboxPresentation?
     @Environment(\.sessionQuoting) private var quoting
-    /// Where it was last pressed, and whether its words are being selected in.
-    @State private var press: CGPoint?
-    @State private var selecting = false
-    @State private var textFrame: CGRect = .zero
-    /// Taller than half the page: touch and hold selects in it, with no menu over a shrunk preview of it.
-    @State private var long = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     @ViewBuilder private var bubbleMenu: some View {
         CopyMenu(text: text, sent: sent, from: from?.name)
-        if seq > 0, quoting != nil, !text.isEmpty {
-            Button("Select Text", systemImage: "character.cursor.ibeam") { selecting = true }
-                .accessibilityIdentifier("message-select-text")
-        }
         if let actions = turnActions, turn > 0 {
             Divider()
             Button {
@@ -573,7 +609,7 @@ struct PromptBubble<Sender: View>: View {
                 }
                 if hasText || !quotes.isEmpty {
                     let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    let bubble = VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 7) {
                         if !quotes.isEmpty, let quoting {
                             QuotedInBubble(quotes: quotes.map(QuoteDraft.init), name: quoting.name, wholeAsReply: false, onBlue: from == nil, show: quoting.show)
                         }
@@ -582,21 +618,7 @@ struct PromptBubble<Sender: View>: View {
                     .foregroundStyle(from == nil ? Palette.bubbleText : Color.primary)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(from == nil ? Palette.bubble : Palette.fill2, in: shape)
-                    .contentShape(.contextMenuPreview, shape)
                     .overlay(alignment: .topLeading) { if let from { badge(from).offset(x: -10, y: -10) } }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { long = isLongMessage($0) }
-                    let hold = long && seq > 0 && quoting != nil && !text.isEmpty
-                    if selecting {
-                        bubble.selectingOutline(true, inset: 3)
-                    } else if hold {
-                        // No menu: touch and hold is the selecting's, which a menu's interaction would take.
-                        bubble.holdsToSelect(true) { at in
-                            press = at
-                            selecting = true
-                        }
-                    } else {
-                        bubble.contextMenu { bubbleMenu }.recordsPress { press = $0 }
-                    }
                 }
             }
             .opacity(faded ? 0.62 : 1)
@@ -672,21 +694,19 @@ struct PromptBubble<Sender: View>: View {
         }
     }
 
-    /// The owner's words: as text, or, while being selected in, in the system's text view where they are.
-    @ViewBuilder private var words: some View {
-        if selecting, let quoting {
-            let color: UIColor = from == nil ? .white : .label
-            SelectableRun(document: plainDocument(text, color: color), whole: true,
-                          press: press.map { CGPoint(x: $0.x - textFrame.minX, y: $0.y - textFrame.minY) } ?? .zero,
-                          selecting: MessageSelecting(press: press, color: color, tint: from == nil ? .white : .tintColor,
-                                                      reply: quoting.canQuote ? { w, partial in quote(w, partial, mark: false) } : nil,
-                                                      mark: quoting.canQuote ? { w, partial in quote(w, partial, mark: true) } : nil,
-                                                      end: { selecting = false }, message: wholeMessage))
-        } else {
-            Text(markedWords(text, marks: quoting?.marks[seq] ?? [], flash: quoting?.flash.flatMap { $0.seq == seq ? $0.text : nil }))
-                .lineSpacing(3)
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { textFrame = $0 }
-        }
+    /// The owner's words: SwiftUI text as drawn, with the system's read-only text view over them for native selection.
+    private var words: some View {
+        let _ = typeSize
+        let can = seq > 0 && quoting?.canQuote == true
+        return Text(markedWords(text, marks: quoting?.marks[seq] ?? [], flash: quoting?.flash.flatMap { $0.seq == seq ? $0.text : nil }))
+            .lineSpacing(3)
+            .overlay {
+                SelectableRun(document: plainDocument(text), whole: true,
+                              selecting: MessageSelecting(tint: from == nil ? .white : .tintColor,
+                                                          reply: can ? { w, partial in quote(w, partial, mark: false) } : nil,
+                                                          mark: can ? { w, partial in quote(w, partial, mark: true) } : nil,
+                                                          message: wholeMessage))
+            }
     }
 
     /// 整条消息 ›: Copy, and from a turn's own message, Rewind to Here… and Fork from Here.
@@ -850,21 +870,29 @@ struct SessionBar: View {
     }
 
     private func title(_ s: Session) -> some View {
-        Button { model.sheet = .sessionInfo(s.sessionID) } label: {
-            capsule(s.displayTitle, "\(model.machineName(s.machineID))/\(s.projectID)")
+        let m = model.machines.first { $0.machineID == s.machineID }
+        return Button { model.sheet = .sessionInfo(s.sessionID) } label: {
+            capsule(s.displayTitle, "\(model.machineName(s.machineID))/\(s.projectID)", machine: m)
         }
         .buttonStyle(.plain)
         .accessibilityHint(Text("Session Info"))
         .accessibilityIdentifier("session-info")
     }
 
-    private func capsule(_ title: String, _ place: String) -> some View {
-        VStack(spacing: 1) {
+    private func capsule(_ title: String, _ place: String, machine: Machine? = nil) -> some View {
+        let state = machine.map { model.environmentState($0) }
+        return VStack(spacing: 1) {
             Text(verbatim: title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
             if sync && model.shownSync != nil {
                 SyncLine(small: true)
             } else {
-                Text(verbatim: place).font(.caption2).foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    if state == .offline {
+                        EnvironmentStatusDot(state: .offline, dotSize: 5.5)
+                            .accessibilityHidden(true)
+                    }
+                    Text(verbatim: place).font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
         .lineLimit(1)
@@ -1077,6 +1105,7 @@ private struct SessionDuoWideItems: ToolbarContent {
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
+                    Button("Changes", systemImage: "plus.forwardslash.minus") { files.openChanges() }
                     Button("Project Files", systemImage: "list.bullet.indent") { files.openProject() }
                 } label: {
                     Image(systemName: "plus")
@@ -1529,6 +1558,8 @@ struct FailedView: View {
     var retrying = false
     var chooseProviderLabel: LocalizedStringKey = "Try another Agent"
     var chooseProvider: (() -> Void)?
+    var switchFail: FailedWorkspaceSwitch?
+    var stayOnBranch: (() -> Void)?
 
     private var quotaReset: String {
         guard let run = quotaRun, run.hasCompletedAt, run.failure.retryAfterSeconds > 0 else { return "" }
@@ -1538,11 +1569,22 @@ struct FailedView: View {
 
     var body: some View {
         let effectiveAgent = agentID ?? quotaRun?.modelSelection.instanceID ?? session.agent
-        FailedCard(headline: failureHeadline(failure?.kind ?? .unspecified, agent: agentTitle(effectiveAgent), failure: failure),
-                   hints: failure?.kind == .quota
-                       ? [String(localized: "Your changes are saved. You can continue here once the quota resets."), quotaReset]
-                       : [advice, String(localized: "When \(AgentLogo.name(grant)) sends another message, it picks up from here; the earlier changes are all still there.")],
+        let swCopy = switchFail.map(workspaceSwitchFailureCopy)
+        let hasStayAction = swCopy != nil && !(swCopy?.stayLabel.isEmpty ?? true) && stayOnBranch != nil
+        FailedCard(headline: swCopy?.headline ?? failureHeadline(failure?.kind ?? .unspecified, agent: agentTitle(effectiveAgent), failure: failure),
+                   hints: swCopy != nil
+                       ? [swCopy?.hint ?? ""]
+                       : failure?.kind == .quota
+                           ? [String(localized: "Your changes are saved. You can continue here once the quota resets."), quotaReset]
+                           : [advice, String(localized: "When \(AgentLogo.name(grant)) sends another message, it picks up from here; the earlier changes are all still there.")],
                    message: failure?.message ?? session.error) {
+            if let stayLabel = swCopy?.stayLabel, !stayLabel.isEmpty, let stayOnBranch {
+                Button(stayLabel, action: stayOnBranch)
+                    .foregroundStyle(Color.accentColor)
+                    .fontWeight(.medium)
+                    .disabled(retrying)
+                    .accessibilityIdentifier("failure-stay-branch")
+            }
             if let retry {
                 Button(action: retry) {
                     HStack(spacing: 3) {
@@ -1550,8 +1592,8 @@ struct FailedView: View {
                         Text("Retry")
                     }
                 }
-                .foregroundStyle(Color.accentColor)
-                .fontWeight(.medium)
+                .foregroundStyle(hasStayAction ? Color.secondary : Color.accentColor)
+                .fontWeight(hasStayAction ? .regular : .medium)
                 .disabled(retrying)
                 .accessibilityIdentifier("failure-retry")
             }
@@ -1655,69 +1697,289 @@ private struct RawMessage: View {
 struct Breathing<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dim = false
 
     var body: some View {
-        content()
-            .opacity(dim ? 0.45 : 1)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) { dim = true }
-            }
+        content().breathes(to: 0.45, duration: 1.2, on: !reduceMotion)
     }
 }
 
-/// An agent's words in the conversation: Copy and Select Text on touch and hold; while selected in, in the system's text
-/// view where they are, with Reply and 标记 where the machine takes quotes (docs/message-select-reply.md §3).
+/// A quiet Copy button at the foot of a finished turn's reply, aligned with the first character above it.
+struct ReplyCopyButton: View {
+    let text: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            copied = true
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(copied ? Color.green : Color(UIColor.tertiaryLabel))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 30, height: 28)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, -7)
+        .accessibilityLabel(copied ? Text("Copied") : Text("Copy Reply"))
+        .accessibilityIdentifier("reply-copy")
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
+        }
+    }
+}
+
+/// An agent's words in the conversation: natively selectable in place once settled, with Reply, 标记 and 整条消息 › in the edit menu.
 private struct AgentWords: View {
     let seq: UInt64
     let text: String
     let live: Bool
     @Environment(\.sessionQuoting) private var quoting
-    @State private var press: CGPoint?
-    @State private var selecting = false
-    /// Taller than half the page: touch and hold selects in it, with no menu over a shrunk preview of it.
-    @State private var long = false
 
     var body: some View {
-        let words = StreamingMarkdownText(text: text, streaming: live, selecting: selecting && !live ? selection : nil)
+        StreamingMarkdownText(text: text, streaming: live, selecting: live ? nil : selection)
             .environment(\.messageMarks, quoting?.marks[seq] ?? [])
             .environment(\.messageFlash, quoting?.flash.flatMap { $0.seq == seq ? $0.text : nil })
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { long = isLongMessage($0) }
-        let hold = long && !live && quoting != nil
-        if selecting && !live {
-            words.selectingOutline(true, radius: 12, inset: 8)
-        } else if hold {
-            // No menu: touch and hold is the selecting's, which a menu's interaction would take.
-            words.holdsToSelect(true) { at in
-                press = at
-                selecting = true
-            }
-        } else {
-            words
-                .contextMenu {
-                    CopyMenu(text: text, sent: nil)
-                    if quoting != nil, !live {
-                        Button("Select Text", systemImage: "character.cursor.ibeam") { selecting = true }
-                            .accessibilityIdentifier("message-select-text")
-                    }
-                }
-                .recordsPress { press = $0 }
-        }
     }
 
     private var selection: MessageSelecting {
         let can = quoting?.canQuote == true
-        return MessageSelecting(press: press, reply: can ? { w, p in quote(w, p, mark: false) } : nil,
+        return MessageSelecting(reply: can ? { w, p in quote(w, p, mark: false) } : nil,
                                 mark: can ? { w, p in quote(w, p, mark: true) } : nil,
-                                end: { selecting = false }, message: [.copy(text)])
+                                message: [.copy(text)])
     }
 
     private func quote(_ words: String, _ partial: Bool, mark: Bool) {
         guard let quoting, let id = quoting.itemID(seq) else { return }
         let q = QuoteDraft(ref: id, own: false, text: words, partial: partial, mark: mark)
         if mark { quoting.mark(q) } else { quoting.reply(q) }
+    }
+}
+
+// MARK: Explicit deliverables & cardless reply change footnote (docs/session-changes.md §2)
+
+private struct ReplyDeliverablesStack: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.sessionFiles) private var envFiles
+    let sessionID: String
+    let machineID: String
+    let runID: String
+    let items: [ReplyDeliverable]
+    let changedPaths: [String]?
+
+    private var visibleItems: [(item: ReplyDeliverable, info: Hermesh_Session_V1_ResolvedFile)] {
+        guard let files = envFiles else { return [] }
+        return items.compactMap { d in
+            guard let info = files.info(run: runID, path: d.path), info.kind == .file else {
+                return nil
+            }
+            let effectivePath = info.path.isEmpty ? d.path : info.path
+            if d.kind == .md, !effectivePath.hasPrefix("/"), let changedPaths,
+               !changedPaths.contains(where: { sameImagePath($0, effectivePath) }) {
+                return nil
+            }
+            return (d, info)
+        }
+    }
+
+    var body: some View {
+        let shown = visibleItems
+        Group {
+            if !shown.isEmpty {
+                DeliverablePillsWrap(spacing: 7) {
+                    ForEach(Array(shown.enumerated()), id: \.offset) { _, entry in
+                        deliverablePill(entry.item, info: entry.info)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 3)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("reply-deliverables")
+            }
+        }
+        .task(id: "\(runID):\(items.map(\.path).joined(separator: "\u{0}"))") {
+            envFiles?.want(run: runID, paths: items.map(\.path))
+        }
+    }
+
+    private func deliverablePill(_ item: ReplyDeliverable, info: Hermesh_Session_V1_ResolvedFile) -> some View {
+        let effectivePath = info.path.isEmpty ? item.path : info.path
+        let label = deliverableLabel(effectivePath, resolvedTitle: info.title)
+        return Button {
+            openDeliverable(path: effectivePath, title: info.title)
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                DeliverableIconWell(kind: item.kind, name: effectivePath)
+                Text(verbatim: label.text)
+                    .font(label.mono ? .system(size: 12.5, weight: .medium, design: .monospaced) : .system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineSpacing(2)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .padding(.vertical, 1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, 6.5)
+            .padding(.trailing, 11.5)
+            .padding(.vertical, 5.5)
+            .background(Palette.settledAnswer, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.settledAnswerBorder, lineWidth: 0.5))
+            .shadow(color: Palette.settledAnswerShadow, radius: 1.5, x: 0, y: 0.5)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("reply-deliverable-\(fileBaseName(effectivePath))")
+    }
+
+    private func openDeliverable(path: String, title: String) {
+        hideKeyboard()
+        if model.wide != nil {
+            let files = envFiles ?? model.sessionFiles.model(sessionID, api: model.api)
+            files.openTab(run: runID, path: path, pageTitle: title)
+            model.menuRail = true
+        } else {
+            model.path.append(.sessionFile(sessionID, runID, path, 0, 0))
+        }
+    }
+}
+
+private struct DeliverableIconWell: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let kind: DeliverableKind
+    let name: String
+
+    private var tint: Color {
+        let dark = colorScheme == .dark
+        switch kind {
+        case .html:
+            return dark ? Color(red: 0.97, green: 0.55, blue: 0.27) : Color(red: 0.83, green: 0.35, blue: 0.06)
+        case .md:
+            return dark ? Color(red: 0.47, green: 0.72, blue: 1.0) : Color(red: 0.18, green: 0.41, blue: 0.77)
+        case .pdf:
+            return dark ? Color(red: 0.94, green: 0.42, blue: 0.45) : Color(red: 0.81, green: 0.20, blue: 0.24)
+        case .office, .media:
+            return dark ? Color(red: 0.71, green: 0.54, blue: 0.95) : Color(red: 0.49, green: 0.27, blue: 0.77)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.11))
+            SessionFileIcon(name: name, isDir: false, size: 14)
+        }
+        .frame(width: 22, height: 22)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Flow layout for deliverable pills: short pills sit side-by-side; long pills cap at container width and wrap up to 2 lines.
+private struct DeliverablePillsWrap: Layout {
+    var spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        let rows = computeRows(subviews, maxWidth: maxW)
+        let width = proposal.width ?? (rows.map(\.width).max() ?? 0)
+        let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(subviews, maxWidth: bounds.width)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                subviews[item.index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(item.size))
+                x += item.size.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private struct MeasuredItem {
+        let index: Int
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [MeasuredItem]
+        var width: CGFloat
+        var height: CGFloat
+    }
+
+    private func computeRows(_ subviews: Subviews, maxWidth: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        for (i, v) in subviews.enumerated() {
+            let ideal = v.sizeThatFits(.unspecified)
+            let size: CGSize
+            if maxWidth.isFinite && ideal.width > maxWidth {
+                let fitted = v.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+                size = CGSize(width: min(fitted.width, maxWidth), height: fitted.height)
+            } else {
+                size = ideal
+            }
+            let item = MeasuredItem(index: i, size: size)
+            if let last = rows.last, last.width + spacing + size.width <= maxWidth {
+                rows[rows.count - 1] = Row(
+                    items: last.items + [item],
+                    width: last.width + spacing + size.width,
+                    height: max(last.height, size.height)
+                )
+            } else {
+                rows.append(Row(items: [item], width: size.width, height: size.height))
+            }
+        }
+        return rows
+    }
+}
+
+private struct ReplyChangesFootnote: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.sessionFiles) private var envFiles
+    let sessionID: String
+    let checkpoint: Hermesh_Session_V1_Checkpoint
+
+    var body: some View {
+        let count = checkpoint.files.count
+        let add = checkpoint.files.reduce(0) { $0 + Int($1.additions) }
+        let del = checkpoint.files.reduce(0) { $0 + Int($1.deletions) }
+        let turn = Int(checkpoint.runOrdinal)
+
+        Button {
+            hideKeyboard()
+            if model.wide != nil {
+                let files = envFiles ?? model.sessionFiles.model(sessionID, api: model.api)
+                files.openChanges(turn: turn)
+                model.menuRail = true
+            } else {
+                model.sheet = .sessionChanges(sessionID, turn)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(count == 1 ? String(localized: "Changed 1 file") : String(localized: "Changed \(count) files"))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("+\(add)").foregroundStyle(.green)
+                    if del > 0 {
+                        Text("−\(del)").foregroundStyle(.red)
+                    }
+                }
+                .font(.caption.monospaced())
+                Image(systemName: "chevron.forward")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .font(.footnote)
+            .padding(.vertical, 2)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("turn-changes-btn")
     }
 }

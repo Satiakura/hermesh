@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	identityv1 "github.com/hermeshai/hermesh/gen/go/hermesh/identity/v1"
 	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
 	"github.com/hermeshai/hermesh/internal/runtime"
 )
@@ -418,6 +419,89 @@ func TestTaskFailedMapsStructuredErrorKind(t *testing.T) {
 		}
 		if gotBusy := runtime.IsServiceBusyFailure(ev.Failure); gotBusy != tc.wantBusy {
 			t.Fatalf("case %s: IsServiceBusyFailure=%v, want %v", tc.jsonErr, gotBusy, tc.wantBusy)
+		}
+	}
+}
+
+func TestCloseFlushesSettledSubagents(t *testing.T) {
+	b := newFakeBridge()
+	s, c := start(t, b, nil, "")
+	if err := s.StartTurn(context.Background(), runtime.TurnInput{RunID: "r_close", Prompt: "spawn"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = op(t, c)
+	c.say(t, `{"type":"task_started","task_id":"t_c1"}`)
+	c.say(t, `{"type":"agent_started","agent_id":"ag_close_1","name":"worker","description":"核验PDF","call_id":"c_sp"}`)
+	c.say(t, `{"type":"task_completed","task_id":"t_c1"}`)
+	if ev := next(t, s); ev.Kind != runtime.EventBackgroundTask || ev.BackgroundStatus != sessionv1.BackgroundTaskStatus_BACKGROUND_TASK_STATUS_RUNNING {
+		t.Fatalf("expected RUNNING sub-agent, got %+v", ev)
+	}
+	if ev := next(t, s); ev.Kind != runtime.EventTurnCompleted {
+		t.Fatalf("expected turn completed, got %+v", ev)
+	}
+
+	// Sub-agent finishes while !inTask, then session closes immediately before wakeup task_started:
+	c.say(t, `{"type":"agent_status","agent_id":"ag_close_1","name":"worker","status":"completed","summary":"核验完成"}`)
+	time.Sleep(30 * time.Millisecond)
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var sawCompleted bool
+	for ev := range s.Events() {
+		if ev.Kind == runtime.EventBackgroundTask && ev.TaskID == "ag_close_1" &&
+			ev.BackgroundStatus == sessionv1.BackgroundTaskStatus_BACKGROUND_TASK_STATUS_COMPLETED && ev.Text == "核验完成" {
+			sawCompleted = true
+		}
+	}
+	if !sawCompleted {
+		t.Fatal("expected Close() to flush buffered COMPLETED sub-agent event before closing Events()")
+	}
+}
+
+type modeProbeBridge struct {
+	*fakeBridge
+	mode string
+}
+
+func (m modeProbeBridge) ProbeState(ctx context.Context) ([]*sessionv1.ModelCatalogEntry, string, error) {
+	models, err := m.Models(ctx)
+	return models, m.mode, err
+}
+
+func TestStartFullAccessAndSetModesForwardsPermissionMode(t *testing.T) {
+	b := modeProbeBridge{fakeBridge: newFakeBridge(), mode: "bypass-permissions"}
+	d := NewDriver(b)
+	pr := d.Probe(context.Background(), nil, "")
+	if len(pr.WorkspaceOptions) != 1 || pr.WorkspaceOptions[0].GetId() != "permission_mode" ||
+		pr.WorkspaceOptions[0].GetCurrentValue().GetStringValue() != "bypass-permissions" {
+		t.Fatalf("expected permission_mode workspace option, got %+v", pr.WorkspaceOptions)
+	}
+
+	s, err := d.StartSession(context.Background(), runtime.StartSpec{
+		EffectiveMode: identityv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b.mu.Lock()
+	c := b.convs["her_conv_1"]
+	b.mu.Unlock()
+
+	for _, tc := range []struct {
+		rm   identityv1.RuntimeMode
+		want string
+	}{
+		{identityv1.RuntimeMode_RUNTIME_MODE_SUPERVISED, "manual"},
+		{identityv1.RuntimeMode_RUNTIME_MODE_AUTO_EDITS, "accept-edits"},
+		{identityv1.RuntimeMode_RUNTIME_MODE_AUTO, "auto"},
+		{identityv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS, "bypass-permissions"},
+	} {
+		if err := s.SetModes(context.Background(), tc.rm, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := op(t, c); got["type"] != "set_permission_mode" || got["mode"] != tc.want {
+			t.Fatalf("SetModes(%v): got %v, want %q", tc.rm, got, tc.want)
 		}
 	}
 }

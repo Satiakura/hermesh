@@ -177,19 +177,22 @@ func defaultRuntimeModeFor(p *Principal, requested identityv1.RuntimeMode) ident
 type NoticeHook func(sess *sessionv1.Session, ev *sessionv1.SessionEvent)
 
 type Config struct {
-	DataDir          string
-	WorktreesDir     string
-	MachineID        string
-	Logger           *slog.Logger
-	Drivers          map[string]runtime.Driver
-	IncludeScripted  bool
-	IdleTTL          time.Duration
-	QuestionTimeout  time.Duration
-	MachineMaxMode   identityv1.RuntimeMode
+	DataDir         string
+	WorktreesDir    string
+	MachineID       string
+	Logger          *slog.Logger
+	Drivers         map[string]runtime.Driver
+	IncludeScripted bool
+	IdleTTL         time.Duration
+	QuestionTimeout time.Duration
+	MachineMaxMode  identityv1.RuntimeMode
+	// DiskFree returns available disk space in bytes for path (or its nearest existing parent).
+	DiskFree         func(path string) (uint64, bool)
 	IsPaused         func() bool
 	DefaultAgent     func(projectID string) string
 	AgentReady       func(instanceID string) bool
 	MCPServers       func(sessionID string) []runtime.MCPServer
+	SystemPrompt     func(sessionID string) string
 	ReadDirs         func(projectID string) []string
 	ExtraEnv         func(sessionID string) map[string]string
 	WorkloadEnv      func() []string
@@ -370,32 +373,38 @@ type Engine struct {
 	bgCtx      context.Context
 	bgCancel   context.CancelFunc
 
-	mu               sync.Mutex
-	wg               sync.WaitGroup
-	sessionLocks     map[string]*sync.Mutex
-	cmdLocks         map[string]*refLock                                            // command_id -> in-flight idempotent command
-	waiters          map[string]chan runtime.ToolGateResult                         // request_id -> waiter
-	quickCodingGates map[string]*quickCodingGate                                    // exact synchronous question gate
-	deliverers       map[string]func(context.Context, runtime.ToolGateResult) error // request_id -> synchronous provider delivery
-	runCancels       map[string]context.CancelFunc                                  // run_id -> cancel
-	runDoneChs       map[string]<-chan struct{}                                     // run_id -> runCtx.Done()
-	runTimelines     sync.Map                                                       // run_id -> *runtime.Timeline, from StartSession to the run
-	runInterruptedBy map[string]string                                              // run_id -> "interrupted by <actor>"
-	retryWakes       map[string]chan struct{}                                       // session_id -> early retry wakeup
-	pumps            map[string]*leasePump                                          // provider_session_id -> pump
-	titleSem         chan struct{}                                                  // bounds concurrent title generations
-	titleCancels     map[string]context.CancelFunc                                  // session_id -> cancel
-	titleDoneChs     map[string]chan struct{}                                       // session_id -> closed on completion
-	archiveTimers    map[string]*time.Timer                                         // session_id -> deferred archive cleanup
-	sessionSubs      map[string]map[*sessionSub]struct{}
-	shellSubs        map[*shellSub]struct{}
-	gh               *vcs.GitHubChecker
-	gitSyncMu        sync.Mutex
-	gitSyncLastAt    map[string]time.Time
-	gitSyncInFlight  map[string]chan struct{}
-	prSyncInFlight   map[string]chan struct{}
-	gitRefreshFlight *gitRefreshCall
-	imports          importState
+	mu                   sync.Mutex
+	wg                   sync.WaitGroup
+	sessionLocks         map[string]*sync.Mutex
+	cmdLocks             map[string]*refLock                                            // command_id -> in-flight idempotent command
+	waiters              map[string]chan runtime.ToolGateResult                         // request_id -> waiter
+	quickCodingGates     map[string]*quickCodingGate                                    // exact synchronous question gate
+	deliverers           map[string]func(context.Context, runtime.ToolGateResult) error // request_id -> synchronous provider delivery
+	runCancels           map[string]context.CancelFunc                                  // run_id -> cancel
+	runDoneChs           map[string]<-chan struct{}                                     // run_id -> runCtx.Done()
+	runTimelines         sync.Map                                                       // run_id -> *runtime.Timeline, from StartSession to the run
+	runInterruptedBy     map[string]string                                              // run_id -> "interrupted by <actor>"
+	retryWakes           map[string]chan struct{}                                       // session_id -> early retry wakeup
+	pumps                map[string]*leasePump                                          // provider_session_id -> pump
+	titleSem             chan struct{}                                                  // bounds concurrent title generations
+	titleCancels         map[string]context.CancelFunc                                  // session_id -> cancel
+	titleDoneChs         map[string]chan struct{}                                       // session_id -> closed on completion
+	archiveTimers        map[string]*time.Timer                                         // session_id -> deferred archive cleanup
+	sessionSubs          map[string]map[*sessionSub]struct{}
+	shellSubs            map[*shellSub]struct{}
+	gh                   *vcs.GitHubChecker
+	gitSyncMu            sync.Mutex
+	gitSyncLastAt        map[string]time.Time
+	gitSyncInFlight      map[string]chan struct{}
+	prSyncInFlight       map[string]chan struct{}
+	gitRefreshFlight     *gitRefreshCall
+	inPlaceMu            sync.Mutex
+	inPlaceNotify        chan struct{}
+	inPlaceSwitchTickets map[string]uint64
+	inPlaceNextTicket    uint64
+	imports              importState
+	activeMigMu          sync.Mutex
+	activeMigs           map[string]int
 }
 
 type gitRefreshCall struct {
@@ -429,34 +438,37 @@ func Open(cfg Config) (*Engine, error) {
 	gh := vcs.NewGitHubChecker()
 	gh.SetLogger(cfg.Logger)
 	e := &Engine{
-		cfg:              cfg,
-		log:              cfg.Logger,
-		st:               st,
-		vcs:              vcs.NewManagerWithExplicit(wtRoot, explicitWT),
-		cat:              cat,
-		sup:              runtime.NewSupervisor(cfg.IdleTTL),
-		scratchDir:       scratchDir,
-		bgCtx:            bgCtx,
-		bgCancel:         bgCancel,
-		sessionLocks:     map[string]*sync.Mutex{},
-		cmdLocks:         map[string]*refLock{},
-		waiters:          map[string]chan runtime.ToolGateResult{},
-		deliverers:       map[string]func(context.Context, runtime.ToolGateResult) error{},
-		runCancels:       map[string]context.CancelFunc{},
-		runDoneChs:       map[string]<-chan struct{}{},
-		runInterruptedBy: map[string]string{},
-		retryWakes:       map[string]chan struct{}{},
-		pumps:            map[string]*leasePump{},
-		titleSem:         make(chan struct{}, maxConcurrentTitleGens),
-		titleCancels:     map[string]context.CancelFunc{},
-		titleDoneChs:     map[string]chan struct{}{},
-		archiveTimers:    map[string]*time.Timer{},
-		sessionSubs:      map[string]map[*sessionSub]struct{}{},
-		shellSubs:        map[*shellSub]struct{}{},
-		gh:               gh,
-		gitSyncLastAt:    map[string]time.Time{},
-		gitSyncInFlight:  map[string]chan struct{}{},
-		prSyncInFlight:   map[string]chan struct{}{},
+		cfg:                  cfg,
+		log:                  cfg.Logger,
+		st:                   st,
+		vcs:                  vcs.NewManagerWithExplicit(wtRoot, explicitWT),
+		cat:                  cat,
+		sup:                  runtime.NewSupervisor(cfg.IdleTTL),
+		scratchDir:           scratchDir,
+		bgCtx:                bgCtx,
+		bgCancel:             bgCancel,
+		sessionLocks:         map[string]*sync.Mutex{},
+		cmdLocks:             map[string]*refLock{},
+		waiters:              map[string]chan runtime.ToolGateResult{},
+		deliverers:           map[string]func(context.Context, runtime.ToolGateResult) error{},
+		runCancels:           map[string]context.CancelFunc{},
+		runDoneChs:           map[string]<-chan struct{}{},
+		runInterruptedBy:     map[string]string{},
+		retryWakes:           map[string]chan struct{}{},
+		pumps:                map[string]*leasePump{},
+		titleSem:             make(chan struct{}, maxConcurrentTitleGens),
+		titleCancels:         map[string]context.CancelFunc{},
+		titleDoneChs:         map[string]chan struct{}{},
+		archiveTimers:        map[string]*time.Timer{},
+		sessionSubs:          map[string]map[*sessionSub]struct{}{},
+		shellSubs:            map[*shellSub]struct{}{},
+		gh:                   gh,
+		gitSyncLastAt:        map[string]time.Time{},
+		gitSyncInFlight:      map[string]chan struct{}{},
+		prSyncInFlight:       map[string]chan struct{}{},
+		inPlaceNotify:        make(chan struct{}),
+		inPlaceSwitchTickets: map[string]uint64{},
+		activeMigs:           map[string]int{},
 	}
 	e.sup.SetOnReap(e.onLeaseReaped)
 	if cfg.WorkloadEnv != nil {
@@ -478,6 +490,8 @@ func Open(cfg Config) (*Engine, error) {
 	}
 	e.wg.Add(1)
 	go e.autoImportLoop()
+	e.wg.Add(1)
+	go e.migrationSweepLoop()
 	return e, nil
 }
 
@@ -544,6 +558,9 @@ func (e *Engine) settleBackgroundTasksFiltered(sessionID, matchPSID, summary str
 			return nil
 		}
 		targetPSID = sess.ActiveProviderSessionId
+		clampOrphanAwaited := sess.ActiveRunId == "" ||
+			summary == "session closed after inactivity" ||
+			summary == "provider session replaced"
 		var stopped []*sessionv1.BackgroundTask
 		var items []*sessionv1.TurnItem
 		if awaitedOnly {
@@ -553,7 +570,7 @@ func (e *Engine) settleBackgroundTasksFiltered(sessionID, matchPSID, summary str
 			}
 			for _, bt := range tasks {
 				if bt.Status == sessionv1.BackgroundTaskStatus_BACKGROUND_TASK_STATUS_RUNNING && bt.Awaited && bt.Kind != sessionv1.BackgroundTaskKind_BACKGROUND_TASK_KIND_DAEMON {
-					st, it, sErr := tx.StopRunningBackgroundTasks(sessionID, bt.TaskId, summary)
+					st, it, sErr := tx.StopRunningBackgroundTasksClamped(sessionID, bt.TaskId, summary, clampOrphanAwaited, false)
 					if sErr != nil {
 						return sErr
 					}
@@ -563,7 +580,7 @@ func (e *Engine) settleBackgroundTasksFiltered(sessionID, matchPSID, summary str
 			}
 		} else {
 			var sErr error
-			stopped, items, sErr = tx.StopRunningBackgroundTasks(sessionID, "", summary)
+			stopped, items, sErr = tx.StopRunningBackgroundTasksClamped(sessionID, "", summary, clampOrphanAwaited, false)
 			if sErr != nil {
 				return sErr
 			}
@@ -972,7 +989,7 @@ func (e *Engine) recoverOrphans() error {
 					_ = tx.PutProviderSession(ps)
 				}
 			}
-			stoppedBg, stoppedItems, _ := tx.StopRunningBackgroundTasks(sess.SessionId, "", "hermeshd restarted while background task was running")
+			stoppedBg, stoppedItems, _ := tx.StopRunningBackgroundTasksClamped(sess.SessionId, "", "hermeshd restarted while background task was running", true, true)
 			for _, sit := range stoppedItems {
 				_ = tx.AppendEvent(&sessionv1.SessionEvent{
 					SessionId: sess.SessionId,
@@ -1109,7 +1126,11 @@ func (e *Engine) recoverOrphans() error {
 	}
 	for _, s := range sessions {
 		if s.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED && s.GetWorkspaceStrategy().GetArchiveCleanupPending() {
-			rem := DefaultArchiveGrace - time.Since(s.GetArchivedAt().AsTime())
+			grace := DefaultArchiveGrace
+			if s.GetLineage().GetMigratedToSessionId() != "" {
+				grace = migrationWorktreeCleanupTTL
+			}
+			rem := grace - time.Since(s.GetArchivedAt().AsTime())
 			if deadline := s.GetWorkspaceStrategy().GetArchiveCleanupNotBefore(); deadline != nil && deadline.IsValid() {
 				rem = time.Until(deadline.AsTime())
 			}
@@ -1443,6 +1464,9 @@ func mergePRIntoGitStatus(local *sessionv1.GitStatus, prURL string, prNum uint32
 		gs.Branch = headRef
 	}
 	if gs.State != sessionv1.GitState_GIT_STATE_DIRTY && gs.State != sessionv1.GitState_GIT_STATE_UNPUSHED {
+		if headRef != "" {
+			gs.Branch = headRef
+		}
 		if ref, ok := vcs.ParseGitHubPRURL(prURL); ok {
 			if u := ref.Repo.WebURL(); u != "" {
 				gs.RepoUrl = u
@@ -1571,10 +1595,6 @@ func (e *Engine) gitRemoteSyncCooldown() time.Duration {
 		return e.cfg.GitRemoteSyncCooldown
 	}
 	return defaultGitRemoteSyncCooldown
-}
-
-func (e *Engine) maybeTriggerRemoteGitSync(projectID string) {
-	_ = e.startRemoteGitSync(projectID, false)
 }
 
 func (e *Engine) startRemoteGitSync(projectID string, force bool) <-chan struct{} {
@@ -1781,6 +1801,29 @@ func (e *Engine) startGitHubPRSync(candidates []*sessionv1.Session, force bool) 
 			return
 		}
 
+		adoptHeadBranches := map[string]string{}
+		for sid, info := range results {
+			if (info.State != sessionv1.PullRequestState_PULL_REQUEST_STATE_OPEN &&
+				info.State != sessionv1.PullRequestState_PULL_REQUEST_STATE_DRAFT) ||
+				info.HeadRefName == "" || info.BaseRefName == "" || info.HeadRefName == info.BaseRefName {
+				continue
+			}
+			sSnap, sErr := e.st.Session(sid)
+			if sErr != nil || sSnap.GetWorkspaceStrategy().GetMode() != identityv1.Workspace_WORKSPACE_IN_PLACE ||
+				sSnap.GetWorkspaceStrategy().GetBranch() != info.BaseRefName {
+				continue
+			}
+			if prevRepo := sSnap.GetGitStatus().GetRepoUrl(); prevRepo != "" {
+				if ref, ok := vcs.ParseGitHubPRURL(info.URL); ok && ref.Repo.WebURL() != "" && !strings.EqualFold(prevRepo, ref.Repo.WebURL()) {
+					continue
+				}
+			}
+			ws, wErr := e.st.Workspace(sSnap.ProjectId)
+			if wErr == nil && vcs.HasLocalBranch(syncCtx, ws.Path, info.HeadRefName) {
+				adoptHeadBranches[sid] = info.HeadRefName
+			}
+		}
+
 		var changed []*sessionv1.Session
 		_, _ = e.st.Mutate(func(tx *store.Tx) error {
 			for sid, info := range results {
@@ -1796,10 +1839,20 @@ func (e *Engine) startGitHubPRSync(candidates []*sessionv1.Session, force bool) 
 						next.PrTitle = cur.GetGitStatus().GetPrTitle()
 					}
 				}
-				if proto.Equal(cur.GitStatus, next) {
+				adoptBranch := adoptHeadBranches[sid]
+				branchUpdated := adoptBranch != "" &&
+					cur.GetWorkspaceStrategy().GetMode() == identityv1.Workspace_WORKSPACE_IN_PLACE &&
+					cur.GetWorkspaceStrategy().GetBranch() == info.BaseRefName &&
+					next.GetState() != sessionv1.GitState_GIT_STATE_DIRTY &&
+					next.GetState() != sessionv1.GitState_GIT_STATE_UNPUSHED
+				if proto.Equal(cur.GitStatus, next) && !branchUpdated {
 					continue
 				}
 				cur.GitStatus = next
+				if branchUpdated {
+					cur.WorkspaceStrategy.Branch = adoptBranch
+					syncSessionSummary(cur)
+				}
 				if pErr := tx.PutSessionPreserveUpdatedAt(cur); pErr != nil {
 					return pErr
 				}
@@ -2306,6 +2359,7 @@ func (e *Engine) publish(events []*sessionv1.SessionEvent, deletedSessionIDs []s
 	}
 
 	if len(updatedSessions) > 0 || len(deletedSessionIDs) > 0 {
+		e.notifyInPlace()
 		e.mu.Lock()
 		for sub := range e.shellSubs {
 			var filtered []*sessionv1.Session
@@ -2738,8 +2792,8 @@ func (e *Engine) StartSession(ctx context.Context, p *Principal, req *sessionv1.
 		}
 	} else if cur := vcs.CurrentBranch(ctx, ws.Path); wsStrategy.Branch == "" {
 		wsStrategy.Branch = cur
-	} else if wsStrategy.Branch != cur && e.busyInPlace(projectID, "") {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("a session is working in %s now; switch branches once it is done", ws.Path))
+	} else if busy := e.busyInPlaceSession(projectID, ""); wsStrategy.Branch != cur && busy != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, formatBusyInPlaceError(busy, ws.Path, false))
 	}
 
 	status := sessionv1.SessionStatus_SESSION_STATUS_IDLE
@@ -2962,7 +3016,14 @@ func (e *Engine) dispatchMessage(ctx context.Context, p *Principal, req *session
 	}
 	if sess.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED {
 		unlock()
+		if sess.GetLineage().GetMigratedToSessionId() != "" {
+			return nil, migratedSessionError(sess)
+		}
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("archived session is read-only; unarchive first"))
+	}
+	if err := e.migrationFrozen(sess.SessionId); err != nil {
+		unlock()
+		return nil, err
 	}
 	if e.cfg.IsPaused != nil && e.cfg.IsPaused() {
 		unlock()
@@ -3113,6 +3174,14 @@ func (e *Engine) dispatchMessage(ctx context.Context, p *Principal, req *session
 					if err != nil {
 						return err
 					}
+					if p.Actor.GetKind() == sessionv1.ActorKind_ACTOR_KIND_OWNER && req.RuntimeMode != identityv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+						sNow.RuntimeMode = reqMode
+						sNow.EffectiveRuntimeMode = effMode
+						activeRun.RuntimeMode = policy.EffectiveMode(e.machineMax(), e.st.RunGrantCeiling(activeRun.RunId), effMode)
+						if err := tx.PutRun(activeRun); err != nil {
+							return err
+						}
+					}
 					item := &sessionv1.TurnItem{
 						ItemId:      newID("itm"),
 						SessionId:   sNow.SessionId,
@@ -3219,6 +3288,15 @@ func (e *Engine) dispatchMessage(ctx context.Context, p *Principal, req *session
 			sNow.RuntimeMode = reqMode
 			sNow.EffectiveRuntimeMode = effMode
 			sNow.InteractionMode = imode
+		} else if p.Actor.GetKind() == sessionv1.ActorKind_ACTOR_KIND_OWNER && req.RuntimeMode != identityv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+			sNow.RuntimeMode = reqMode
+			sNow.EffectiveRuntimeMode = effMode
+			if activeRun, rErr := tx.GetRun(sNow.ActiveRunId); rErr == nil {
+				activeRun.RuntimeMode = policy.EffectiveMode(e.machineMax(), e.st.RunGrantCeiling(activeRun.RunId), effMode)
+				if err := tx.PutRun(activeRun); err != nil {
+					return err
+				}
+			}
 		}
 
 		queueIntent := intent == sessionv1.DispatchIntent_DISPATCH_INTENT_QUEUE
@@ -3463,6 +3541,10 @@ func (e *Engine) DeliverInboundMail(ctx context.Context, p *Principal, sessionID
 	if sess.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED {
 		unlock()
 		return nil, "", connect.NewError(connect.CodeFailedPrecondition, errors.New("archived session cannot receive messages"))
+	}
+	if err := e.migrationFrozen(sess.SessionId); err != nil {
+		unlock()
+		return nil, "", err
 	}
 	if e.cfg.IsPaused != nil && e.cfg.IsPaused() {
 		unlock()
@@ -4039,7 +4121,7 @@ func (e *Engine) prepareWorkspace(ctx context.Context, sess *sessionv1.Session, 
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		f := runtime.FailureOf(err, sessionv1.FailureKind_FAILURE_KIND_START_FAILED)
+		f := runtime.FailureOf(err, sessionv1.FailureKind_FAILURE_KIND_WORKSPACE)
 		item.Failure = f.Proto()
 		item.Text = item.Failure.Message // redacted, as it goes to every device
 		put("failed")
@@ -4057,10 +4139,7 @@ func (e *Engine) prepareWorkspace(ctx context.Context, sess *sessionv1.Session, 
 		step.Action = sessionv1.WorkspaceAction_WORKSPACE_ACTION_SWITCH
 		step.PreviousBranch = cur
 		put("running")
-		if e.busyInPlace(sess.ProjectId, sess.SessionId) {
-			return fail(fmt.Errorf("a session is working in %s now; switch branches once it is done", ws.Path))
-		}
-		if err := e.vcs.SwitchBranch(ctx, ws.Path, step.Branch); err != nil {
+		if err := e.waitAndSwitchInPlaceBranch(ctx, sess.ProjectId, sess.SessionId, ws.Path, step); err != nil {
 			return fail(err)
 		}
 		put("completed")
@@ -4156,6 +4235,9 @@ func (e *Engine) buildStartSpec(runCtx context.Context, sess *sessionv1.Session,
 	}
 	if e.cfg.MCPServers != nil {
 		spec.MCPServers = e.cfg.MCPServers(sess.SessionId)
+	}
+	if e.cfg.SystemPrompt != nil {
+		spec.SystemPrompt = e.cfg.SystemPrompt(sess.SessionId)
 	}
 	if e.cfg.OnLimits != nil {
 		spec.Limits = func(l runtime.Limits) { e.cfg.OnLimits(sess, l) }
@@ -4260,7 +4342,7 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 			}
 			return true
 		}
-		e.finishRunFailed(sessionID, runID, workspaceErrorCode, wsErr.Error(), runtime.FailureOf(wsErr, sessionv1.FailureKind_FAILURE_KIND_START_FAILED))
+		e.finishRunFailed(sessionID, runID, workspaceErrorCode, wsErr.Error(), runtime.FailureOf(wsErr, sessionv1.FailureKind_FAILURE_KIND_WORKSPACE))
 		return true
 	}
 	if !early && workspaceFailed() {
@@ -4426,27 +4508,12 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 				return BuildContextHandoffWithDetails(historyItems, existingCkpts, priorReqs, e.st.BlobPath, defaultHandoffBudgetChars)
 			}
 
-			isPriorUnstarted := func(pr *sessionv1.Run) bool {
-				if pr.RunId == runID || pr.ProviderSessionId != "" || strings.TrimSpace(pr.Prompt) == "" {
-					return false
-				}
-				if pr.Ordinal == 0 || pr.Ordinal >= curRun.Ordinal {
-					return false
-				}
-				if pr.Status == sessionv1.RunStatus_RUN_STATUS_FAILED {
-					return true
-				}
-				return pr.Status == sessionv1.RunStatus_RUN_STATUS_INTERRUPTED && !strings.HasPrefix(pr.ErrorMessage, "steered by ")
-			}
-
 			resumeAtItemID := ""
 			forkOnResume := false
 			var unstartedPrompts []string
-			if currentPS == nil && !freshContext && curRun.GetRecoveryOfRunId() == "" {
-				for _, pr := range runs {
-					if isPriorUnstarted(pr) {
-						unstartedPrompts = append(unstartedPrompts, pr.Prompt)
-					}
+			if currentPS == nil && !freshContext {
+				for _, pr := range priorUnexecutedRuns(runs, curRun) {
+					unstartedPrompts = append(unstartedPrompts, pr.Prompt)
 				}
 			}
 			if plan.Action == TransitionSpawnAndResume && currentPS != nil {
@@ -4645,23 +4712,50 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 		tl.Mark("attach")
 
 		promptToSend := runPrompt
+		turnAttachments := curRun.Attachments
 		if retryPromptOverride != "" && plan.Action == TransitionSpawnAndResume && resumeCursor != "" {
 			promptToSend = retryPromptOverride
 		} else {
-			if currentPS == nil && !freshContext {
-				var priorUnexecuted []string
-				for _, pr := range runs {
-					if pr.RunId != runID && pr.ProviderSessionId == "" && strings.TrimSpace(pr.Prompt) != "" &&
-						pr.Ordinal > 0 && pr.Ordinal < curRun.Ordinal &&
-						(pr.Status == sessionv1.RunStatus_RUN_STATUS_FAILED ||
-							// someone stopped it: what it was to run never runs (a restart keeps it)
-							(pr.Status == sessionv1.RunStatus_RUN_STATUS_INTERRUPTED && !strings.HasPrefix(pr.ErrorMessage, "steered by ") &&
-								!strings.HasPrefix(pr.ErrorMessage, "interrupted by "))) {
-						priorUnexecuted = append(priorUnexecuted, agentPrompt(pr.Prompt, pr.Quotes))
+			if !freshContext && handoffPrefix == "" {
+				unexecuted := priorUnexecutedRuns(runs, curRun)
+				if len(unexecuted) > 0 {
+					var parts []string
+					appendDedup := func(s string) {
+						trimmed := strings.TrimSpace(s)
+						if trimmed == "" {
+							return
+						}
+						if len(parts) > 0 && strings.TrimSpace(parts[len(parts)-1]) == trimmed {
+							return
+						}
+						parts = append(parts, s)
 					}
-				}
-				if len(priorUnexecuted) > 0 {
-					promptToSend = strings.Join(append(priorUnexecuted, runPrompt), "\n\n")
+					var mergedAtts []*sessionv1.AttachmentRef
+					seenBlob := map[string]bool{}
+					for _, pr := range unexecuted {
+						appendDedup(agentPrompt(pr.Prompt, pr.Quotes))
+						for _, att := range pr.Attachments {
+							if att.GetBlobSha256() != "" && !seenBlob[att.BlobSha256] {
+								seenBlob[att.BlobSha256] = true
+								mergedAtts = append(mergedAtts, att)
+							}
+						}
+					}
+					appendDedup(runPrompt)
+					if len(parts) > 0 {
+						promptToSend = strings.Join(parts, "\n\n")
+					}
+					if len(mergedAtts) > 0 {
+						for _, att := range curRun.Attachments {
+							if att.GetBlobSha256() == "" || !seenBlob[att.BlobSha256] {
+								if att.GetBlobSha256() != "" {
+									seenBlob[att.BlobSha256] = true
+								}
+								mergedAtts = append(mergedAtts, att)
+							}
+						}
+						turnAttachments = mergedAtts
+					}
 				}
 			}
 			if postRewindNotice != "" {
@@ -4685,9 +4779,9 @@ func (e *Engine) driveRun(runCtx context.Context, sessionID, runID string, fresh
 		var atts []runtime.TurnAttachment
 		var startErr error
 		if instCfg.Driver == "her" {
-			atts, startErr = e.loadCheckedHerTurnAttachments(curRun.Attachments)
+			atts, startErr = e.loadCheckedHerTurnAttachments(turnAttachments)
 		} else {
-			atts = e.loadTurnAttachments(curRun.Attachments)
+			atts = e.loadTurnAttachments(turnAttachments)
 		}
 		if startErr == nil {
 			startErr = activeLease.Session.StartTurn(runCtx, runtime.TurnInput{
@@ -4893,7 +4987,12 @@ func (e *Engine) captureTurnCheckpoint(sessionID, runID string, ordinal uint32, 
 	if e.bgCtx.Err() != nil || workdir == "" {
 		return nil, nil
 	}
-	cp, cpErr := e.vcs.CaptureCheckpoint(e.bgCtx, workdir, newID("ckpt"), sessionID, runID, ordinal, prevTreeOID)
+	existingCkpts, _ := e.st.Checkpoints(sessionID)
+	prevHeadOID := ""
+	if len(existingCkpts) > 0 {
+		prevHeadOID = existingCkpts[len(existingCkpts)-1].HeadOid
+	}
+	cp, cpErr := e.vcs.CaptureCheckpointFromPrev(e.bgCtx, workdir, newID("ckpt"), sessionID, runID, ordinal, prevTreeOID, prevHeadOID)
 	treeOID := ""
 	if cpErr == nil && cp != nil {
 		treeOID = cp.GitTreeOid
@@ -4903,13 +5002,12 @@ func (e *Engine) captureTurnCheckpoint(sessionID, runID string, ordinal uint32, 
 		return nil, nil
 	}
 	var cumStat *sessionv1.DiffStat
-	existingCkpts, _ := e.st.Checkpoints(sessionID)
 	baseTree := ""
 	if len(existingCkpts) > 0 && existingCkpts[0].RunOrdinal == 0 {
 		baseTree = existingCkpts[0].GitTreeOid
 	}
 	if baseTree != "" {
-		if _, files, dErr := e.vcs.DiffTrees(e.bgCtx, workdir, baseTree, cp.GitTreeOid); dErr == nil {
+		if _, files, dErr := e.vcs.DiffTreesAt(e.bgCtx, workdir, baseTree, cp.GitTreeOid, "", true); dErr == nil {
 			cumStat = summarizeDiffFiles(files)
 		}
 	} else {
@@ -5925,6 +6023,31 @@ func (e *Engine) runLeasePump(pump *leasePump) {
 				continue
 			}
 
+			if od, ok := pumpSess.(runtime.OOMDetector); ok && od.OOMKilled() {
+				oomTurn := pump.takeActive()
+				if oomTurn == nil {
+					continue
+				}
+				settleReasoning("")
+				settleAssistant("")
+				resetTurnBuffers()
+				pump.lease.SetInTurn(false)
+				stopWatchdog()
+
+				e.mu.Lock()
+				if e.pumps[psID] == pump {
+					delete(e.pumps, psID)
+				}
+				e.mu.Unlock()
+				e.sup.DetachSession(psID, pumpSess, true)
+				e.settleSessionBackgroundTasks(sessionID, psID, oomKilledReason)
+
+				cp, cumStat := e.captureTurnCheckpoint(sessionID, oomTurn.runID, oomTurn.ordinal, oomTurn.workdir, oomTurn.prevTreeOID)
+				e.finishRunFailedWithCheckpoint(sessionID, oomTurn.runID, oomKilledCode, oomKilledMessage, oomKilledFailure(), cp, cumStat)
+				oomTurn.closeDone()
+				return
+			}
+
 			isQuiet := now.Sub(lastEventAt) >= quietThresh
 			bgActive := sess.ActiveBackgroundCount > 0
 			var (
@@ -6182,6 +6305,8 @@ func (e *Engine) runLeasePump(pump *leasePump) {
 				cp, cumStat := e.captureTurnCheckpoint(sessionID, cur.runID, cur.ordinal, cur.workdir, cur.prevTreeOID)
 				if cancelled {
 					e.finishRunInterrupted(sessionID, cur.runID, "interrupted", cp, cumStat)
+				} else if od, ok := pumpSess.(runtime.OOMDetector); ok && od.OOMKilled() {
+					e.finishRunFailedWithCheckpoint(sessionID, cur.runID, oomKilledCode, oomKilledMessage, oomKilledFailure(), cp, cumStat)
 				} else {
 					e.finishRunFailedWithCheckpoint(sessionID, cur.runID, "session_closed", "agent process exited unexpectedly", &runtime.Failure{
 						Kind:    sessionv1.FailureKind_FAILURE_KIND_AGENT_CRASHED,
@@ -6340,6 +6465,12 @@ func (e *Engine) runLeasePump(pump *leasePump) {
 				if ev.HasExitCode {
 					code := ev.ExitCode
 					bt.ExitCode = &code
+				}
+				if !ev.BackgroundStartedAt.IsZero() {
+					bt.StartedAt = timestamppb.New(ev.BackgroundStartedAt)
+				}
+				if !ev.BackgroundCompletedAt.IsZero() {
+					bt.CompletedAt = timestamppb.New(ev.BackgroundCompletedAt)
 				}
 				if err := tx.PutBackgroundTask(bt); err != nil {
 					return err
@@ -6595,6 +6726,28 @@ func (e *Engine) runLeasePump(pump *leasePump) {
 				})
 			})
 			e.publish(evs, nil)
+			if ev.Kind == runtime.EventToolCompleted {
+				if od, ok := pumpSess.(runtime.OOMDetector); ok && od.OOMKilled() {
+					if oomTurn := pump.takeActive(); oomTurn != nil {
+						settleReasoning("")
+						settleAssistant("")
+						resetTurnBuffers()
+						pump.lease.SetInTurn(false)
+						stopWatchdog()
+						e.mu.Lock()
+						if e.pumps[psID] == pump {
+							delete(e.pumps, psID)
+						}
+						e.mu.Unlock()
+						e.sup.DetachSession(psID, pumpSess, true)
+						e.settleSessionBackgroundTasks(sessionID, psID, oomKilledReason)
+						cp, cumStat := e.captureTurnCheckpoint(sessionID, oomTurn.runID, oomTurn.ordinal, oomTurn.workdir, oomTurn.prevTreeOID)
+						e.finishRunFailedWithCheckpoint(sessionID, oomTurn.runID, oomKilledCode, oomKilledMessage, oomKilledFailure(), cp, cumStat)
+						oomTurn.closeDone()
+						return
+					}
+				}
+			}
 
 		case runtime.EventAssistantDelta:
 			cur := e.ensureContinuationTurn(pump)
@@ -7095,6 +7248,23 @@ func (e *Engine) runLeasePump(pump *leasePump) {
 		case runtime.EventTurnFailed:
 			cur := pump.takeActive()
 			resetTurnBuffers()
+			if od, ok := pumpSess.(runtime.OOMDetector); ok && od.OOMKilled() {
+				pump.lease.SetInTurn(false)
+				stopWatchdog()
+				e.mu.Lock()
+				if e.pumps[psID] == pump {
+					delete(e.pumps, psID)
+				}
+				e.mu.Unlock()
+				e.sup.DetachSession(psID, pumpSess, true)
+				e.settleSessionBackgroundTasks(sessionID, psID, oomKilledReason)
+				if cur != nil {
+					cp, cumStat := e.captureTurnCheckpoint(sessionID, cur.runID, cur.ordinal, cur.workdir, cur.prevTreeOID)
+					e.finishRunFailedWithCheckpoint(sessionID, cur.runID, oomKilledCode, oomKilledMessage, oomKilledFailure(), cp, cumStat)
+					cur.closeDone()
+				}
+				return
+			}
 			if isCredentialFailureKind(ev.Failure.GetKind()) && pump.lease.DriverKind != "her" {
 				pump.lease.SetInTurn(false)
 				stopWatchdog()
@@ -7159,6 +7329,22 @@ func (e *Engine) runLeasePump(pump *leasePump) {
 				pump.lease.SetInTurn(false)
 			}
 		}
+	}
+}
+
+const (
+	oomKilledCode    = "oom_killed"
+	oomKilledReason  = "session exceeded memory limit (OOM)"
+	oomKilledMessage = "session exceeded memory limit and was killed by the OS memory guardrail"
+	oomKilledHint    = "a command in this session used too much memory and triggered an OOM kill; narrow the workload or reduce concurrency before continuing"
+)
+
+func oomKilledFailure() *runtime.Failure {
+	return &runtime.Failure{
+		Kind:         sessionv1.FailureKind_FAILURE_KIND_AGENT_CRASHED,
+		Message:      oomKilledMessage,
+		Hint:         oomKilledHint,
+		NonRetryable: true,
 	}
 }
 
@@ -8001,6 +8187,7 @@ func (e *Engine) finishRunFailedWithCheckpoint(sessionID, runID, code, msg strin
 				isCrash := code == workspaceErrorCode ||
 					code == "provider_unavailable" ||
 					code == "session_closed" ||
+					code == oomKilledCode ||
 					protoFail.GetKind() == sessionv1.FailureKind_FAILURE_KIND_AGENT_CRASHED ||
 					protoFail.GetKind() == sessionv1.FailureKind_FAILURE_KIND_START_FAILED
 				if isCrash {
@@ -9061,7 +9248,7 @@ func (e *Engine) StopBackgroundTask(ctx context.Context, p *Principal, req *sess
 
 	if lease := e.sup.Get(psID); lease != nil {
 		if bc, ok := lease.Session.(runtime.BackgroundController); ok {
-			_ = bc.StopBackgroundTask(ctx, req.TaskId)
+			_ = bc.StopBackgroundTask(ctx, effectiveTaskID)
 		} else {
 			_ = lease.Session.Interrupt(ctx)
 		}
@@ -9075,7 +9262,7 @@ func (e *Engine) StopBackgroundTask(ctx context.Context, p *Principal, req *sess
 		if err != nil {
 			return err
 		}
-		stopped, items, err := tx.StopRunningBackgroundTasks(req.SessionId, effectiveTaskID, "stopped by user")
+		stopped, items, err := tx.StopRunningBackgroundTasksClamped(req.SessionId, effectiveTaskID, "stopped by user", sNow.ActiveRunId == "", false)
 		if err != nil {
 			return err
 		}
@@ -9164,6 +9351,10 @@ func (e *Engine) ManageQueue(ctx context.Context, p *Principal, req *sessionv1.M
 	if !p.canViewSession(sess) {
 		unlock()
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
+	}
+	if err := e.migrationFrozen(sess.SessionId); err != nil {
+		unlock()
+		return nil, err
 	}
 
 	// Promote-to-steer while an active run is running:
@@ -9599,6 +9790,9 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 	if !p.canViewSession(sess) {
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
 	}
+	if err := e.migrationFrozen(sess.SessionId); err != nil {
+		return nil, err
+	}
 	if reviewed {
 		if err := checkReviewedArchive(req, sess); err != nil {
 			return nil, err
@@ -9680,6 +9874,71 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 				lease.InteractionMode = nextIMode
 			}
 		}
+	} else if sess.ActiveRunId != "" && req.RuntimeMode != identityv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED && lease != nil && lease.RuntimeMode != nextEffMode {
+		switch instCfg.GetDriver() {
+		case "her", "codex":
+			if err := lease.Session.SetModes(ctx, nextEffMode, nextIMode); err == nil {
+				lease.RuntimeMode = nextEffMode
+			}
+		}
+	}
+
+	var autoApproveReq *sessionv1.RuntimeRequest
+	var autoApproveWaitCh chan runtime.ToolGateResult
+	if p.CanApproveRequest && req.RuntimeMode != identityv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED && sess.PendingRequestId != "" {
+		reqs, _ := e.st.RuntimeRequests(req.SessionId)
+		var pending *sessionv1.RuntimeRequest
+		for _, r := range reqs {
+			if r.RequestId == sess.PendingRequestId {
+				pending = r
+				break
+			}
+		}
+		if pending != nil &&
+			pending.Status == sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_PENDING &&
+			pending.Kind == sessionv1.RuntimeRequestKind_RUNTIME_REQUEST_KIND_TOOL_APPROVAL &&
+			pending.Approval != nil &&
+			pending.Approval.ToolCategory != "her" {
+			evalMode := nextEffMode
+			if pending.RunId != "" {
+				evalMode = policy.EffectiveMode(e.machineMax(), e.st.RunGrantCeiling(pending.RunId), nextEffMode)
+			}
+			workdir, _ := e.resolveWorkdirCtx(ctx, sess)
+			rules, _ := e.st.AllowRules(req.SessionId)
+			var extraRoots []string
+			if e.cfg.ReadDirs != nil {
+				extraRoots = e.cfg.ReadDirs(sess.ProjectId)
+			}
+			dec := policy.EvaluateTool(policy.ToolEvalInput{
+				Category:        pending.Approval.ToolCategory,
+				ToolName:        pending.Approval.ToolName,
+				Command:         pending.Approval.Command,
+				TargetPath:      pending.Approval.TargetPath,
+				EffectiveMode:   evalMode,
+				GrantCeiling:    e.st.RunGrantCeiling(pending.RunId),
+				InteractionMode: nextIMode,
+				Sandbox:         policy.SandboxScope{WorkspaceRoot: workdir, ExtraRoots: extraRoots},
+				AllowedRuleKeys: rules,
+			})
+			if dec.Allow {
+				e.mu.Lock()
+				waitCh := e.waiters[pending.RequestId]
+				deliver := e.deliverers[pending.RequestId]
+				e.mu.Unlock()
+				deliveredOK := true
+				if deliver != nil {
+					dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					if err := deliver(dctx, runtime.ToolGateResult{Allowed: true}); err != nil {
+						deliveredOK = false
+					}
+					cancel()
+				}
+				if deliveredOK {
+					autoApproveReq = pending
+					autoApproveWaitCh = waitCh
+				}
+			}
+		}
 	}
 
 	cleanTitle := runtime.CleanTitle(req.Title)
@@ -9753,16 +10012,65 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 		sNow.MaxRuntimeMode = nextMaxMode
 		sNow.InteractionMode = nextIMode
 		// The running turn's gate reads its run's mode: a mode set now applies to its next tool call,
-		// still within the ceiling of the grant that started it.
-		if req.RuntimeMode != identityv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED && sNow.ActiveRunId != "" {
-			rNow, err := tx.GetRun(sNow.ActiveRunId)
-			if err != nil {
+		// still within the ceiling of the grant that started it, and queued runs inherit it too.
+		if req.RuntimeMode != identityv1.RuntimeMode_RUNTIME_MODE_UNSPECIFIED {
+			if sNow.ActiveRunId != "" {
+				rNow, err := tx.GetRun(sNow.ActiveRunId)
+				if err != nil {
+					return err
+				}
+				rNow.RuntimeMode = policy.EffectiveMode(e.machineMax(), e.st.RunGrantCeiling(rNow.RunId), nextEffMode)
+				if err := tx.PutRun(rNow); err != nil {
+					return err
+				}
+			}
+			if queued, qErr := tx.QueuedRuns(req.SessionId); qErr == nil {
+				for _, qr := range queued {
+					qr.RuntimeMode = policy.EffectiveMode(e.machineMax(), e.st.RunGrantCeiling(qr.RunId), nextEffMode)
+					if err := tx.PutRun(qr); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		var resolvedItem *sessionv1.TurnItem
+		if autoApproveReq != nil && sNow.PendingRequestId == autoApproveReq.RequestId {
+			if sNow.Progress == nil {
+				sNow.Progress = &sessionv1.SessionProgress{}
+			}
+			autoApproveReq.ResolvedDecision = sessionv1.ApprovalDecision_APPROVAL_DECISION_ACCEPT_ONCE
+			autoApproveReq.Status = sessionv1.RuntimeRequestStatus_RUNTIME_REQUEST_STATUS_RESOLVED
+			autoApproveReq.ResolvedBy = proto.Clone(p.Actor).(*sessionv1.Actor)
+			autoApproveReq.ResolvedAt = timestamppb.Now()
+			if err := tx.PutRuntimeRequest(autoApproveReq); err != nil {
 				return err
 			}
-			rNow.RuntimeMode = policy.EffectiveMode(e.machineMax(), e.st.RunGrantCeiling(rNow.RunId), nextEffMode)
-			if err := tx.PutRun(rNow); err != nil {
-				return err
+			resolvedItem = &sessionv1.TurnItem{
+				ItemId:    "reqitm_" + autoApproveReq.RequestId,
+				SessionId: req.SessionId,
+				RunId:     autoApproveReq.RunId,
+				Kind:      sessionv1.TurnItemKind_TURN_ITEM_KIND_RUNTIME_REQUEST,
+				Status:    "completed",
+				RequestId: autoApproveReq.RequestId,
 			}
+			_ = tx.PutTurnItem(resolvedItem)
+			if autoApproveWaitCh != nil {
+				if autoApproveReq.RunId != "" {
+					if rNow, rErr := tx.GetRun(autoApproveReq.RunId); rErr == nil {
+						rNow.Status = sessionv1.RunStatus_RUN_STATUS_RUNNING
+						_ = tx.PutRun(rNow)
+					}
+				}
+				if sNow.ActiveRunId != "" {
+					sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_RUNNING
+				} else {
+					sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_IDLE
+				}
+			} else {
+				sNow.Status = sessionv1.SessionStatus_SESSION_STATUS_IDLE
+			}
+			sNow.PendingRequestId = ""
+			sNow.Progress.PendingQuestion = nil
 		}
 		if cleanTitle != "" {
 			sNow.Title = cleanTitle
@@ -9864,6 +10172,17 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 				return err
 			}
 		}
+		if resolvedItem != nil && autoApproveReq != nil {
+			if err := tx.AppendEvent(&sessionv1.SessionEvent{
+				SessionId: req.SessionId,
+				Type:      "request.resolved",
+				Session:   sNow,
+				Item:      resolvedItem,
+				Request:   autoApproveReq,
+			}); err != nil {
+				return err
+			}
+		}
 		if err := tx.AppendEvent(&sessionv1.SessionEvent{
 			SessionId: req.SessionId,
 			Type:      "session.updated",
@@ -9941,6 +10260,9 @@ func (e *Engine) UpdateSession(ctx context.Context, p *Principal, req *sessionv1
 		}
 	}
 	e.publish(events, nil)
+	if autoApproveWaitCh != nil {
+		autoApproveWaitCh <- runtime.ToolGateResult{Allowed: true}
+	}
 	if regenTitleSeq > 0 {
 		e.spawnTitleGen(req.SessionId, regenTitleSeq, titleGenModeRegenerate, nil)
 	}
@@ -10212,13 +10534,23 @@ func (e *Engine) GetDiff(ctx context.Context, p *Principal, req *sessionv1.GetDi
 		if turnCp != nil && prevCp != nil {
 			baseCommit = prevCp.HeadOid
 			headCommit = turnCp.HeadOid
-			fullDiff, files, err = e.vcs.DiffTrees(ctx, workdir, prevCp.GitTreeOid, turnCp.GitTreeOid)
+			compareBase := e.vcs.TurnCompareBaseTree(ctx, workdir, prevCp.GitTreeOid, prevCp.HeadOid, turnCp.HeadOid)
+			fullDiff, files, err = e.vcs.DiffTreesAt(ctx, workdir, compareBase, turnCp.GitTreeOid, req.Path, req.StatOnly)
 			if err != nil {
-				return nil, err
+				return nil, connect.NewError(connect.CodeInvalidArgument, err)
 			}
 		} else if turnCp != nil {
 			files = turnCp.Files
 			headCommit = turnCp.HeadOid
+			if !req.StatOnly && turnCp.HeadOid != "" {
+				compareBase := e.vcs.TurnCompareBaseTree(ctx, workdir, "", "", turnCp.HeadOid)
+				if compareBase != "" {
+					fullDiff, _, err = e.vcs.DiffTreesAt(ctx, workdir, compareBase, turnCp.GitTreeOid, req.Path, false)
+					if err != nil {
+						return nil, connect.NewError(connect.CodeInvalidArgument, err)
+					}
+				}
+			}
 		}
 	} else {
 		baseTree := ""
@@ -10234,9 +10566,9 @@ func (e *Engine) GetDiff(ctx context.Context, p *Principal, req *sessionv1.GetDi
 			baseTree = ckpts[0].GitTreeOid
 			baseCommit = ckpts[0].HeadOid
 		}
-		fullDiff, files, err = e.vcs.DiffWorkingTree(ctx, workdir, baseTree)
+		fullDiff, files, err = e.vcs.DiffWorkingTreeAt(ctx, workdir, baseTree, req.Path, req.StatOnly)
 		if err != nil {
-			return nil, err
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
 
@@ -10301,6 +10633,9 @@ func (e *Engine) RollbackCheckpoint(ctx context.Context, p *Principal, req *sess
 	}
 	if preSess.Status == sessionv1.SessionStatus_SESSION_STATUS_ARCHIVED {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot rollback an archived session"))
+	}
+	if err := e.migrationFrozen(preSess.SessionId); err != nil {
+		return nil, err
 	}
 
 	if req.InterruptActive && (preSess.ActiveRunId != "" || preSess.PendingRequestId != "" || preSess.ActiveBackgroundCount > 0) {
@@ -11208,6 +11543,7 @@ func (e *Engine) GetSession(_ context.Context, p *Principal, sessionID string) (
 		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("permission denied"))
 	}
 	normalizeLegacyQuotaItems(proj)
+	e.annotatePendingMigration(proj.Session)
 	for _, ps := range proj.ProviderSessions {
 		ps.ProcessAlive = e.sup.Get(ps.ProviderSessionId) != nil
 	}
@@ -11516,22 +11852,189 @@ func (e *Engine) GetSessionRecord(_ context.Context, p *Principal, sessionID str
 	return sess, nil
 }
 
-func (e *Engine) busyInPlace(projectID, except string) bool {
+// priorUnexecutedRuns returns prior runs after the latest provider-bound run
+// whose prompt never reached any provider session (for example, runs that
+// failed during workspace setup before attach).
+func priorUnexecutedRuns(runs []*sessionv1.Run, curRun *sessionv1.Run) []*sessionv1.Run {
+	// An explicit recovery already carries the selected failed turn's input.
+	if curRun == nil || curRun.GetRecoveryOfRunId() != "" {
+		return nil
+	}
+	var lastBoundOrdinal uint32
+	for _, r := range runs {
+		if r.RunId == curRun.RunId || r.Ordinal == 0 || r.Ordinal >= curRun.Ordinal {
+			continue
+		}
+		if r.Status == sessionv1.RunStatus_RUN_STATUS_ROLLED_BACK || r.Status == sessionv1.RunStatus_RUN_STATUS_CANCELLED {
+			continue
+		}
+		if r.ProviderSessionId != "" && r.Ordinal > lastBoundOrdinal {
+			lastBoundOrdinal = r.Ordinal
+		}
+	}
+	var out []*sessionv1.Run
+	for _, pr := range runs {
+		if pr.RunId == curRun.RunId || pr.ProviderSessionId != "" ||
+			(strings.TrimSpace(pr.Prompt) == "" && len(pr.Quotes) == 0 && len(pr.Attachments) == 0) {
+			continue
+		}
+		if pr.Ordinal <= lastBoundOrdinal || pr.Ordinal >= curRun.Ordinal {
+			continue
+		}
+		if pr.Status == sessionv1.RunStatus_RUN_STATUS_FAILED ||
+			// someone stopped it: what it was to run never runs (a restart keeps it)
+			(pr.Status == sessionv1.RunStatus_RUN_STATUS_INTERRUPTED &&
+				!strings.HasPrefix(pr.ErrorMessage, "steered by ") &&
+				!strings.HasPrefix(pr.ErrorMessage, "interrupted by ")) {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+func formatBusyInPlaceError(s *sessionv1.Session, wsPath string, waitingInput bool) error {
+	title := strings.TrimSpace(s.GetTitle())
+	if waitingInput {
+		if title != "" {
+			return fmt.Errorf("session %q is waiting for input in %s now; finish or stop it before switching branches", title, wsPath)
+		}
+		return fmt.Errorf("a session is waiting for input in %s now; finish or stop it before switching branches", wsPath)
+	}
+	if title != "" {
+		return fmt.Errorf("session %q is working in %s now; switch branches once it is done", title, wsPath)
+	}
+	return fmt.Errorf("a session is working in %s now; switch branches once it is done", wsPath)
+}
+
+func (e *Engine) notifyInPlace() {
+	e.inPlaceMu.Lock()
+	e.notifyInPlaceLocked()
+	e.inPlaceMu.Unlock()
+}
+
+func (e *Engine) notifyInPlaceLocked() {
+	if e.inPlaceNotify != nil {
+		close(e.inPlaceNotify)
+	}
+	e.inPlaceNotify = make(chan struct{})
+}
+
+func (e *Engine) busyInPlaceSession(projectID, except string) *sessionv1.Session {
 	sessions, err := e.st.ListSessions(projectID, false, 0)
 	if err != nil {
-		return true
+		return &sessionv1.Session{}
 	}
 	for _, s := range sessions {
 		if s.SessionId == except || s.GetWorkspaceStrategy().GetMode() != identityv1.Workspace_WORKSPACE_IN_PLACE {
 			continue
 		}
 		switch s.GetStatus() {
-		case sessionv1.SessionStatus_SESSION_STATUS_QUEUED, sessionv1.SessionStatus_SESSION_STATUS_PREPARING,
-			sessionv1.SessionStatus_SESSION_STATUS_RUNNING, sessionv1.SessionStatus_SESSION_STATUS_WAITING_INPUT:
-			return true
+		case sessionv1.SessionStatus_SESSION_STATUS_QUEUED:
+			if s.GetQueueHeld() && s.GetActiveRunId() == "" {
+				continue
+			}
+			return s
+		case sessionv1.SessionStatus_SESSION_STATUS_PREPARING,
+			sessionv1.SessionStatus_SESSION_STATUS_RUNNING,
+			sessionv1.SessionStatus_SESSION_STATUS_WAITING_INPUT:
+			return s
 		}
 	}
-	return false
+	return nil
+}
+
+func (e *Engine) blockingInPlaceForSwitchLocked(projectID, except string, myTicket uint64) (blocker *sessionv1.Session, waitingInput bool) {
+	sessions, err := e.st.ListSessions(projectID, false, 0)
+	if err != nil {
+		return &sessionv1.Session{}, false
+	}
+	for _, s := range sessions {
+		if s.SessionId == except || s.GetWorkspaceStrategy().GetMode() != identityv1.Workspace_WORKSPACE_IN_PLACE {
+			continue
+		}
+		switch s.GetStatus() {
+		case sessionv1.SessionStatus_SESSION_STATUS_WAITING_INPUT:
+			return s, true
+		case sessionv1.SessionStatus_SESSION_STATUS_QUEUED:
+			if s.GetQueueHeld() && s.GetActiveRunId() == "" {
+				continue
+			}
+			if blocker == nil {
+				blocker = s
+			}
+		case sessionv1.SessionStatus_SESSION_STATUS_PREPARING, sessionv1.SessionStatus_SESSION_STATUS_RUNNING:
+			if otherTicket, ok := e.inPlaceSwitchTickets[s.SessionId]; ok && otherTicket > myTicket {
+				continue
+			}
+			if blocker == nil {
+				blocker = s
+			}
+		}
+	}
+	return blocker, false
+}
+
+func (e *Engine) waitAndSwitchInPlaceBranch(ctx context.Context, projectID, sessionID, wsPath string, step *sessionv1.WorkspaceStep) error {
+	e.inPlaceMu.Lock()
+	if e.inPlaceSwitchTickets == nil {
+		e.inPlaceSwitchTickets = make(map[string]uint64)
+	}
+	if e.inPlaceNotify == nil {
+		e.inPlaceNotify = make(chan struct{})
+	}
+	e.inPlaceNextTicket++
+	myTicket := e.inPlaceNextTicket
+	e.inPlaceSwitchTickets[sessionID] = myTicket
+	e.inPlaceMu.Unlock()
+
+	released := false
+	releaseTicket := func() {
+		if released {
+			return
+		}
+		released = true
+		e.inPlaceMu.Lock()
+		delete(e.inPlaceSwitchTickets, sessionID)
+		e.notifyInPlaceLocked()
+		e.inPlaceMu.Unlock()
+	}
+	defer releaseTicket()
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		e.inPlaceMu.Lock()
+		waitCh := e.inPlaceNotify
+		blocker, waitingInput := e.blockingInPlaceForSwitchLocked(projectID, sessionID, myTicket)
+		e.inPlaceMu.Unlock()
+
+		if blocker == nil {
+			cur := vcs.CurrentBranch(ctx, wsPath)
+			if cur != "" {
+				step.PreviousBranch = cur
+			}
+			if step.Branch != "" && cur != step.Branch {
+				if err := e.vcs.SwitchBranch(ctx, wsPath, step.Branch); err != nil {
+					return err
+				}
+			}
+			releaseTicket()
+			return nil
+		}
+		if waitingInput {
+			return formatBusyInPlaceError(blocker, wsPath, true)
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-e.bgCtx.Done():
+			return e.bgCtx.Err()
+		case <-waitCh:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func (e *Engine) ListSessions(_ context.Context, p *Principal, req *sessionv1.ListSessionsRequest) (*sessionv1.ListSessionsResponse, error) {
@@ -11579,6 +12082,7 @@ func (e *Engine) ListSessions(_ context.Context, p *Principal, req *sessionv1.Li
 		}
 		out = slim
 	}
+	e.annotatePendingMigrations(out)
 	return &sessionv1.ListSessionsResponse{Sessions: out, Next: next}, nil
 }
 

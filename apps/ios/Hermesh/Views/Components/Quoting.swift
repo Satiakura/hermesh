@@ -70,17 +70,17 @@ private func quoteLine(_ s: String) -> String { s.replacingOccurrences(of: "\n",
 
 // MARK: Selecting in place
 
-/// What selecting in a message does (docs/message-select-reply.md §3): where it was pressed (window coordinates), what
-/// its words look like, and Reply, 标记 and the end of it. reply is nil where a reply isn't offered.
+/// What selecting in a message does: how its selection and handles are tinted, Reply and 标记 on the selected range,
+/// and 整条消息 › on the whole message. `reply` is nil where a reply isn't offered.
 struct MessageSelecting {
-    var press: CGPoint?
-    /// The words' colour: the page's text, or the owner's bubble's.
-    var color: UIColor = .label
     /// The handles' and the selection's: the app's tint, or white on the owner's bubble.
     var tint: UIColor = .tintColor
+    /// Selects all of the run at once on touch-and-hold (Her's bubbles), rather than the pressed word alone.
+    var selectAll = false
+    /// The whole message's raw text when `selectAll` is true, so Copy and Reply on the full selection act on all of it.
+    var fullText: String?
     var reply: ((_ words: String, _ partial: Bool) -> Void)?
     var mark: ((_ words: String, _ partial: Bool) -> Void)?
-    var end: () -> Void
     /// What is done to the whole message (回复整条消息, 拷贝整条消息, 从此处重新开始…): the edit menu's 整条消息 ›.
     var message: [MessageAction] = []
 }
@@ -102,21 +102,81 @@ extension MessageAction {
     }
 }
 
-/// A message taller than half the page: touch and hold selects in it where it was pressed, with no preview, which
-/// the system would shrink to fit and make unreadable (docs/message-select-reply.md §3.3).
-@MainActor func isLongMessage(_ height: CGFloat) -> Bool {
-    let page = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.bounds.height ?? 800
-    return height > page / 2
+/// One leaf text block (paragraph or heading) within a selectable prose run, paired 1-to-1 with SwiftUI's leaf Text view.
+nonisolated struct SelectableLeaf: Equatable, Sendable {
+    var paragraphRange: NSRange
+    var wordsRange: NSRange
+    var hasMarker: Bool
+    var markerIndent: CGFloat
+    var baseLineSpacing: CGFloat
+    var fallbackSpacing: CGFloat
+    var fallbackBefore: CGFloat
+    var hasTrailingNewline: Bool
 }
 
-/// The owner's words as the text view takes them: the body's type and line spacing, as their bubble sets them.
-func plainDocument(_ text: String, color: UIColor) -> SelectableDocument {
+/// A run of words as the text view takes it, laid out over the visible SwiftUI text so glyph metrics match in place.
+struct SelectableDocument {
+    let text: NSAttributedString
+    var leaves: [SelectableLeaf] = []
+}
+
+/// Forwards each leaf SwiftUI Text's rendered frame inside a prose run directly to `SelectingHostView` without mutating
+/// SwiftUI state (zero extra SwiftUI body passes or layout loops).
+final class ProseLayoutBox {
+    let spaceID = UUID()
+    private(set) var frames: [Int: CGRect] = [:]
+    weak var hostView: SelectingHostView?
+
+    func update(index: Int, rect: CGRect) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        if let old = frames[index],
+           abs(old.minX - rect.minX) < 0.1,
+           abs(old.minY - rect.minY) < 0.1,
+           abs(old.width - rect.width) < 0.1,
+           abs(old.height - rect.height) < 0.1 {
+            return
+        }
+        frames[index] = rect
+        hostView?.noteFramesChanged()
+    }
+}
+
+private func isFullWordsRange(_ range: NSRange, in text: NSAttributedString) -> Bool {
+    guard text.length > 0, range.length > 0 else { return false }
+    if range.location == 0, range.length == text.length { return true }
+    var firstWord: Int?
+    var lastWordEnd = 0
+    text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attrs, r, _ in
+        guard attrs[.notWords] == nil else { return }
+        let sub = (text.string as NSString).substring(with: r)
+        if sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+        if firstWord == nil { firstWord = r.location }
+        lastWordEnd = NSMaxRange(r)
+    }
+    guard let firstWord, lastWordEnd > firstWord else { return false }
+    return range.location <= firstWord && NSMaxRange(range) >= lastWordEnd
+}
+
+extension NSAttributedString.Key {
+    /// Not the message's words (list markers, thin-space tag padding): left out of what is copied or quoted.
+    static let notWords = NSAttributedString.Key("io.hermesh.notWords")
+    /// A link or file tag opened on a single tap while nothing is selected, with no preview popup on touch and hold.
+    static let tapLink = NSAttributedString.Key("io.hermesh.tapLink")
+    /// Original TeX of an inline math attachment, restored when copied or quoted.
+    static let mathSource = NSAttributedString.Key("io.hermesh.mathSource")
+}
+
+/// Plain bubble words with the body's type and line spacing, transparent so the SwiftUI text beneath draws unchanged.
+func plainDocument(_ text: String) -> SelectableDocument {
     let p = NSMutableParagraphStyle()
     p.lineBreakStrategy = .standard
     p.lineSpacing = 3
     let s = NSAttributedString(string: text.replacingOccurrences(of: "\n", with: "\u{2028}"),
-                               attributes: [.font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: color, .paragraphStyle: p])
-    return SelectableDocument(text: s, blocks: [NSRange(location: 0, length: s.length)])
+                               attributes: [.font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.clear, .paragraphStyle: p])
+    let r = NSRange(location: 0, length: s.length)
+    let leaves = s.length > 0 ? [SelectableLeaf(paragraphRange: r, wordsRange: r, hasMarker: false, markerIndent: 0,
+                                                baseLineSpacing: 3, fallbackSpacing: 0, fallbackBefore: 0, hasTrailingNewline: false)] : []
+    return SelectableDocument(text: s, leaves: leaves)
 }
 
 /// Plain words with those the owner marked underlined in amber, and a quote's words brought here washed in yellow.
@@ -138,144 +198,142 @@ func markedWords(_ text: String, marks: [String], flash: String?) -> AttributedS
     return out
 }
 
-/// A run of a message's words in the system's text view, read only and selectable: the handles, the loupe and the edit
-/// menu are the iPhone's, with Reply and 标记 first in it. `press` is where in it the press was, for the run that starts
-/// with what was pressed selected and its menu showing; nil for the others. The selection ending ends the selecting.
+/// A transparent read-only system text view laid directly over a message's visible SwiftUI words: visual rendering
+/// never changes, while touch-and-hold, double-tap, the loupe, handles and the edit menu (Reply, 标记, Copy, Select All,
+/// 整条消息 ›) work natively like a non-editable text box.
 struct SelectableRun: UIViewRepresentable {
     let document: SelectableDocument
     /// The run is all of the message's words.
     let whole: Bool
-    let press: CGPoint?
     let selecting: MessageSelecting
+    var layoutBox: ProseLayoutBox? = nil
+    var isProseRun = false
+    @Environment(\.openURL) private var openURL
 
-    func makeUIView(context: Context) -> SelectingTextView {
-        // TextKit 1, whose lines leave the font's leading out, as SwiftUI's Text does: the words lie where they lay.
-        let v = SelectingTextView(usingTextLayoutManager: false)
-        v.layoutManager.usesFontLeading = false
-        v.isEditable = false
-        v.isSelectable = true
-        v.isScrollEnabled = false
-        v.backgroundColor = .clear
-        v.textContainerInset = .zero
-        v.textContainer.lineFragmentPadding = 0
-        v.dataDetectorTypes = []
-        v.delegate = context.coordinator
-        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        v.accessibilityIdentifier = "selecting-text"
-        return v
+    func makeUIView(context: Context) -> SelectingHostView {
+        let host = SelectingHostView()
+        let v = host.textView
+        let c = context.coordinator
+        v.delegate = c
+        let linkTap = UITapGestureRecognizer(target: c, action: #selector(Coordinator.tappedLink(_:)))
+        linkTap.cancelsTouchesInView = false
+        linkTap.delegate = c
+        v.addGestureRecognizer(linkTap)
+        c.linkTap = linkTap
+        let hold = UILongPressGestureRecognizer(target: c, action: #selector(Coordinator.heldSelectAll(_:)))
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 10
+        hold.delaysTouchesBegan = false
+        hold.delegate = c
+        v.addGestureRecognizer(hold)
+        c.selectAllHold = hold
+        return host
     }
 
-    func updateUIView(_ v: SelectingTextView, context: Context) {
+    func updateUIView(_ host: SelectingHostView, context: Context) {
+        let v = host.textView
         let c = context.coordinator
         c.parent = self
-        if !v.attributedText.isEqual(to: document.text) { v.attributedText = document.text }
+        c.openURL = openURL
+        host.bind(layoutBox: layoutBox, isProseRun: isProseRun)
+        if c.lastText == nil || c.lastText?.isEqual(to: document.text) == false || c.lastLeaves != document.leaves {
+            c.lastText = NSAttributedString(attributedString: document.text)
+            c.lastLeaves = document.leaves
+            let keep = c.isSelected ? v.selectedRange : nil
+            c.updatingText = true
+            v.setDocument(document, keepSelection: keep)
+            c.updatingText = false
+            if v.isFirstResponder || v.selectedRange.length > 0 {
+                host.syncLeafFrames()
+            }
+        }
         v.tintColor = selecting.tint
-        v.resigned = { [weak c] in c?.finish() }
+        v.fullCopy = (selecting.selectAll && whole) ? selecting.fullText : nil
+        v.dismissOnCopy = selecting.selectAll
         v.words = { [weak c] range in c?.words(range) ?? "" }
-        if let press, !c.started {
-            c.started = true
-            DispatchQueue.main.async { c.begin(v, at: press) }
-        }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectingTextView, context: Context) -> CGSize? {
-        let most = proposal.width ?? uiView.window?.bounds.width ?? 390
-        // As wide as its longest line, as the words it stands in for were: a short message keeps its bubble's width.
-        let tight = ceil(document.text.boundingRect(with: CGSize(width: most, height: .greatestFiniteMagnitude),
-                                                    options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).width) + 1
-        let width = min(most, tight)
-        let fit = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: ceil(fit.height))
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectingHostView, context: Context) -> CGSize? {
+        guard let w = proposal.width, let h = proposal.height else { return nil }
+        return CGSize(width: w, height: h)
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self, openURL: openURL) }
 
-    final class Coordinator: NSObject, UITextViewDelegate, UIEditMenuInteractionDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
         var parent: SelectableRun
-        var started = false
-        /// What was pressed is selected: from now on an empty selection is the owner's tap away.
-        private var selected = false
-        private var ended = false
-        /// The edit menu shown over what was pressed when the selecting starts: the text view's own appears only on a
-        /// tap of the owner's, so this one, with the same actions, is shown at first.
+        var openURL: OpenURLAction
+        var lastText: NSAttributedString?
+        var lastLeaves: [SelectableLeaf] = []
+        var updatingText = false
+        weak var linkTap: UITapGestureRecognizer?
+        weak var selectAllHold: UILongPressGestureRecognizer?
+        private var hadSelection = false
+        var isSelected: Bool { hadSelection }
         private var firstMenu: UIEditMenuInteraction?
+        private var holdWindowY: CGFloat = 0
+        private var settleTask: Task<Void, Never>?
 
-        init(parent: SelectableRun) { self.parent = parent }
-
-        /// What was pressed selected (its paragraph, list item or heading) and the edit menu over it.
-        func begin(_ v: UITextView, at point: CGPoint) {
-            // Put in place a moment ago (touch and hold swaps the message for it): it can take the selection once it is
-            // in the window.
-            if v.window == nil, let s = v as? SelectingTextView {
-                s.inWindow = { [weak self, weak s] in
-                    guard let self, let s else { return }
-                    s.inWindow = nil
-                    self.begin(s, at: point)
-                }
-                return
-            }
-            let blocks = parent.document.blocks
-            let offset = v.closestPosition(to: point).map { v.offset(from: v.beginningOfDocument, to: $0) } ?? 0
-            let range = blocks.first { offset >= $0.location && offset <= NSMaxRange($0) } ?? blocks.first ?? NSRange(location: 0, length: v.textStorage.length)
-            guard v.becomeFirstResponder() else { return finish() }
-            v.selectedRange = range
-            selected = true
-            Haptic.armed.play()
-            let menu = firstMenu ?? UIEditMenuInteraction(delegate: self)
-            if firstMenu == nil {
-                firstMenu = menu
-                v.addInteraction(menu)
-            }
-            DispatchQueue.main.async { [weak v] in
-                guard let v, let text = v.selectedTextRange else { return }
-                let rects = v.selectionRects(for: text).map(\.rect).filter { !$0.isEmpty }
-                let top = rects.min { $0.minY < $1.minY } ?? v.bounds
-                menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: top.midX, y: top.minY)))
-            }
+        init(parent: SelectableRun, openURL: OpenURLAction) {
+            self.parent = parent
+            self.openURL = openURL
         }
 
-        func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
-                                 suggestedActions: [UIMenuElement]) -> UIMenu? {
-            guard let v = interaction.view as? UITextView else { return nil }
-            return textView(v, editMenuForTextIn: v.selectedRange, suggestedActions: suggestedActions)
-        }
-
-        func editMenuInteraction(_ interaction: UIEditMenuInteraction, targetRectFor configuration: UIEditMenuConfiguration) -> CGRect {
-            guard let v = interaction.view as? UITextView, let text = v.selectedTextRange else { return .null }
-            return v.selectionRects(for: text).map(\.rect).filter { !$0.isEmpty }.reduce(CGRect.null) { $0.union($1) }
-        }
-
-        /// The message's words in a range: a list's markers left out, line separators as line ends.
+        /// The message's words in a range: list markers and tag padding left out, inline math restored to TeX, line separators as line ends.
         func words(_ range: NSRange) -> String {
             let text = parent.document.text
             let range = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
             var out = ""
-            text.enumerateAttribute(.notWords, in: range) { skip, r, _ in
-                if skip == nil { out += (text.string as NSString).substring(with: r) }
+            text.enumerateAttributes(in: range) { attrs, r, _ in
+                if attrs[.notWords] != nil { return }
+                if let math = attrs[.mathSource] as? String {
+                    out += math
+                } else {
+                    out += (text.string as NSString).substring(with: r)
+                }
             }
             return out.replacingOccurrences(of: "\u{2028}", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         func textViewDidChangeSelection(_ v: UITextView) {
-            // A tap that puts the selection away ends the selecting.
-            if selected, v.selectedRange.length == 0, v.isFirstResponder { DispatchQueue.main.async { [weak v] in _ = v?.resignFirstResponder() } }
+            guard !updatingText else { return }
+            let has = v.selectedRange.length > 0
+            v.superview?.accessibilityElementsHidden = !has
+            v.accessibilityElementsHidden = !has
+            v.isAccessibilityElement = has
+            v.accessibilityIdentifier = has ? "selecting-text" : nil
+            v.accessibilityValue = has ? words(v.selectedRange) : nil
+            if hadSelection, !has, v.isFirstResponder {
+                if (v as? SelectingTextView)?.holdingSelectAll == true, v.textStorage.length > 0 {
+                    v.selectedRange = NSRange(location: 0, length: v.textStorage.length)
+                    return
+                }
+                hadSelection = false
+                DispatchQueue.main.async { [weak v] in _ = v?.resignFirstResponder() }
+            } else if has {
+                hadSelection = true
+            }
         }
 
         func textView(_ v: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
             let picked = words(range)
             guard !picked.isEmpty else { return UIMenu(children: suggestedActions) }
-            let partial = !(parent.whole && range.location == 0 && range.length == v.textStorage.length)
+            let fullSelected = parent.whole && isFullWordsRange(range, in: v.textStorage)
+            let partial = !fullSelected
+            let replyWords = (parent.selecting.selectAll && fullSelected) ? (parent.selecting.fullText ?? picked) : picked
             var first: [UIMenuElement] = []
             if let reply = parent.selecting.reply {
                 first.append(UIAction(title: String(localized: "Reply"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [weak v] _ in
-                    reply(picked, partial)
+                    (v as? SelectingTextView)?.holdingSelectAll = false
+                    reply(replyWords, partial)
                     _ = v?.resignFirstResponder()
                 })
             }
             if let mark = parent.selecting.mark {
                 first.append(UIAction(title: String(localized: "Mark"), image: UIImage(systemName: "highlighter")) { [weak v] _ in
+                    (v as? SelectingTextView)?.holdingSelectAll = false
                     _ = v?.resignFirstResponder()
-                    mark(picked, partial)
+                    mark(replyWords, partial)
                 })
             }
             // 整条消息 ›, after the system's Copy and Select All, before Look Up, Translate and Share.
@@ -284,6 +342,7 @@ struct SelectableRun: UIViewRepresentable {
                 let whole = UIMenu(title: String(localized: "Whole Message"), image: UIImage(systemName: "text.bubble"),
                                    children: parent.selecting.message.map { a in
                                        UIAction(title: a.title, image: UIImage(systemName: a.image)) { [weak v] _ in
+                                           (v as? SelectingTextView)?.holdingSelectAll = false
                                            _ = v?.resignFirstResponder()
                                            a.run()
                                        }
@@ -294,144 +353,636 @@ struct SelectableRun: UIViewRepresentable {
             return UIMenu(children: first + rest)
         }
 
-        func finish() {
-            guard !ended else { return }
-            ended = true
-            let end = parent.selecting.end
-            DispatchQueue.main.async { end() }
+        @objc func heldSelectAll(_ g: UILongPressGestureRecognizer) {
+            guard parent.selecting.selectAll, let v = g.view as? SelectingTextView, v.textStorage.length > 0 else { return }
+            let point = g.location(in: v)
+            let full = NSRange(location: 0, length: v.textStorage.length)
+            switch g.state {
+            case .began:
+                settleTask?.cancel()
+                hideKeyboard()
+                v.holdingSelectAll = true
+                guard v.becomeFirstResponder() else {
+                    v.holdingSelectAll = false
+                    return
+                }
+                v.selectedRange = full
+                Haptic.armed.play()
+                holdWindowY = v.convert(v.bounds, to: nil).minY
+                let menu = ensureMenu(on: v)
+                DispatchQueue.main.async { [weak self, weak v] in
+                    guard let self, let v, let src = self.menuSourcePoint(in: v, fallback: point) else { return }
+                    menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: src))
+                }
+            case .ended, .cancelled, .failed:
+                if g.state == .ended, v.isFirstResponder, v.selectedRange != full {
+                    v.selectedRange = full
+                }
+                let startY = holdWindowY
+                settleTask?.cancel()
+                settleTask = Task { @MainActor [weak self, weak v] in
+                    guard let v else { return }
+                    var prev = v.convert(v.bounds, to: nil).minY
+                    for _ in 0 ..< 8 {
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled, v.window != nil else { break }
+                        let cur = v.convert(v.bounds, to: nil).minY
+                        if abs(cur - prev) < 0.5 { break }
+                        prev = cur
+                    }
+                    try? await Task.sleep(for: .milliseconds(80))
+                    v.holdingSelectAll = false
+                    guard !Task.isCancelled, g.state != .cancelled, let self, v.isFirstResponder, v.window != nil else { return }
+                    let nowY = v.convert(v.bounds, to: nil).minY
+                    if abs(nowY - startY) > 2, let src = self.menuSourcePoint(in: v, fallback: point) {
+                        self.ensureMenu(on: v).presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: src))
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        private func ensureMenu(on v: UIView) -> UIEditMenuInteraction {
+            if let firstMenu { return firstMenu }
+            let m = UIEditMenuInteraction(delegate: self)
+            firstMenu = m
+            v.addInteraction(m)
+            return m
+        }
+
+        private func visibleRect(in v: UITextView) -> CGRect {
+            guard let win = v.window else { return v.bounds }
+            let safe = win.bounds.inset(by: UIEdgeInsets(
+                top: max(win.safeAreaInsets.top + 52, 100),
+                left: 12,
+                bottom: max(win.safeAreaInsets.bottom + 64, 96),
+                right: 12
+            ))
+            let inView = v.convert(safe, from: nil)
+            let clipped = v.bounds.intersection(inView)
+            return clipped.isNull || clipped.isEmpty ? v.bounds : clipped
+        }
+
+        private func menuSourcePoint(in v: UITextView, fallback: CGPoint) -> CGPoint? {
+            guard let text = v.selectedTextRange else { return nil }
+            let rects = v.selectionRects(for: text).map(\.rect).filter { !$0.isEmpty }
+            let top = rects.min { $0.minY < $1.minY } ?? v.bounds
+            let vis = visibleRect(in: v)
+            let y = top.minY >= vis.minY ? top.minY : min(max(fallback.y, vis.minY), vis.maxY)
+            return CGPoint(x: top.midX, y: y)
+        }
+
+        func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                                 suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard let v = interaction.view as? UITextView else { return nil }
+            return textView(v, editMenuForTextIn: v.selectedRange, suggestedActions: suggestedActions)
+        }
+
+        func editMenuInteraction(_ interaction: UIEditMenuInteraction, targetRectFor configuration: UIEditMenuConfiguration) -> CGRect {
+            guard let v = interaction.view as? UITextView, let text = v.selectedTextRange else { return .null }
+            let union = v.selectionRects(for: text).map(\.rect).filter { !$0.isEmpty }.reduce(CGRect.null) { $0.union($1) }
+            guard !union.isNull else { return .null }
+            let clipped = union.intersection(visibleRect(in: v))
+            return clipped.isNull || clipped.isEmpty ? union : clipped
+        }
+
+        @objc func tappedLink(_ g: UITapGestureRecognizer) {
+            guard g.state == .ended, let v = g.view as? UITextView, v.selectedRange.length == 0,
+                  let url = link(at: g.location(in: v), in: v) else { return }
+            openURL(url)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if gestureRecognizer === linkTap {
+                guard let v = gestureRecognizer.view as? UITextView, v.selectedRange.length == 0 else { return false }
+                return link(at: touch.location(in: v), in: v) != nil
+            }
+            if gestureRecognizer === selectAllHold {
+                guard parent.selecting.selectAll, let v = gestureRecognizer.view as? UITextView else { return false }
+                return v.selectedRange.length == 0 && v.textStorage.length > 0
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === selectAllHold, otherGestureRecognizer.view === gestureRecognizer.view, otherGestureRecognizer is UILongPressGestureRecognizer {
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === selectAllHold, parent.selecting.selectAll,
+               otherGestureRecognizer.view === gestureRecognizer.view,
+               otherGestureRecognizer !== linkTap,
+               otherGestureRecognizer is UILongPressGestureRecognizer {
+                return (gestureRecognizer.view as? UITextView)?.selectedRange.length == 0
+            }
+            return false
+        }
+
+        private func link(at point: CGPoint, in v: UITextView) -> URL? {
+            let lm = v.layoutManager, tc = v.textContainer
+            guard lm.numberOfGlyphs > 0 else { return nil }
+            var fraction: CGFloat = 0
+            let glyph = lm.glyphIndex(for: point, in: tc, fractionOfDistanceThroughGlyph: &fraction)
+            let rect = lm.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: tc)
+            guard rect.insetBy(dx: -4, dy: -6).contains(point) else { return nil }
+            let char = lm.characterIndexForGlyph(at: glyph)
+            guard char < v.textStorage.length else { return nil }
+            return v.textStorage.attribute(.tapLink, at: char, effectiveRange: nil) as? URL
         }
     }
 }
 
-/// The text view of a run being selected in: its Copy copies the message's words (no list markers), and its going
-/// away ends the selecting.
-final class SelectingTextView: UITextView {
-    var resigned: (() -> Void)?
-    var words: ((NSRange) -> String)?
-    /// Once it is in a window.
-    var inWindow: (() -> Void)?
+/// Pure-Swift layout state owned by `SelectingHostView` and referenced optionally by `SelectingTextView`, because
+/// `UITextView(usingTextLayoutManager: false)` dispatches through Objective-C `+textViewUsingTextLayoutManager:` and
+/// skips Swift stored-property initializers on `UITextView` subclasses.
+final class ProseTextState {
+    var isProseRun = false
+    var isApplying = false
+    var hasApplied = false
+    var leaves: [SelectableLeaf] = []
+    var rawFrames: [Int: CGRect] = [:]
+    var appliedFrames: [Int: CGRect] = [:]
+    var lastAppliedSize: CGSize = .zero
+}
 
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if window != nil, let inWindow { DispatchQueue.main.async { inWindow() } }
+private final class ClampedSelectionRect: UITextSelectionRect {
+    private let _rect: CGRect
+    private let _writingDirection: NSWritingDirection
+    private let _containsStart: Bool
+    private let _containsEnd: Bool
+    private let _isVertical: Bool
+
+    init(
+        rect: CGRect,
+        writingDirection: NSWritingDirection,
+        containsStart: Bool,
+        containsEnd: Bool,
+        isVertical: Bool
+    ) {
+        _rect = rect
+        _writingDirection = writingDirection
+        _containsStart = containsStart
+        _containsEnd = containsEnd
+        _isVertical = isVertical
+    }
+
+    convenience init(rect: CGRect, base: UITextSelectionRect) {
+        self.init(
+            rect: rect,
+            writingDirection: base.writingDirection,
+            containsStart: base.containsStart,
+            containsEnd: base.containsEnd,
+            isVertical: base.isVertical
+        )
+    }
+
+    override var rect: CGRect { _rect }
+    override var writingDirection: NSWritingDirection { _writingDirection }
+    override var containsStart: Bool { _containsStart }
+    override var containsEnd: Bool { _containsEnd }
+    override var isVertical: Bool { _isVertical }
+}
+
+/// Plain host view so `accessibilityElementsHidden = true` hides the contained UITextView itself from VoiceOver and
+/// XCUITest hit-testing while nothing is selected, leaving the underlying SwiftUI Text and Link elements unoccluded.
+final class SelectingHostView: UIView {
+    let textView: SelectingTextView
+    private let proseState = ProseTextState()
+    private weak var layoutBox: ProseLayoutBox?
+    private var frameSyncScheduled = false
+
+    override init(frame: CGRect) {
+        // TextKit 1, whose lines leave the font's leading out, as SwiftUI's Text does: the words lie where they lay.
+        let v = SelectingTextView(usingTextLayoutManager: false)
+        v.prose = proseState
+        v.layoutManager.usesFontLeading = false
+        v.isEditable = false
+        v.isSelectable = true
+        v.isScrollEnabled = false
+        v.showsVerticalScrollIndicator = false
+        v.showsHorizontalScrollIndicator = false
+        v.accessibilityElementsHidden = true
+        v.backgroundColor = .clear
+        v.textContainerInset = .zero
+        v.textContainer.lineFragmentPadding = 0
+        v.textContainer.widthTracksTextView = false
+        v.textContainer.heightTracksTextView = false
+        v.dataDetectorTypes = []
+        v.linkTextAttributes = [.foregroundColor: UIColor.clear]
+        v.textDragInteraction?.isEnabled = false
+        textView = v
+        super.init(frame: frame)
+        backgroundColor = .clear
+        accessibilityElementsHidden = true
+        addSubview(v)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func bind(layoutBox: ProseLayoutBox?, isProseRun: Bool) {
+        proseState.isProseRun = isProseRun
+        if self.layoutBox !== layoutBox {
+            self.layoutBox = layoutBox
+            layoutBox?.hostView = self
+            noteFramesChanged()
+        } else {
+            layoutBox?.hostView = self
+        }
+    }
+
+    func noteFramesChanged() {
+        guard textView.isFirstResponder || textView.selectedRange.length > 0 else { return }
+        scheduleFrameSync()
+    }
+
+    func scheduleFrameSync() {
+        guard !frameSyncScheduled else { return }
+        frameSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.frameSyncScheduled = false
+            self.syncLeafFrames()
+        }
+    }
+
+    func syncLeafFrames() {
+        textView.applyLeafFrames(layoutBox?.frames ?? [:])
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard self.point(inside: point, with: event) else { return nil }
+        syncLeafFrames()
+        return super.hitTest(point, with: event)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        textView.frame = bounds
+        if textView.isFirstResponder || textView.selectedRange.length > 0 {
+            syncLeafFrames()
+        }
+    }
+}
+
+/// The text view over a run of words: its Copy copies the message's words (no list markers), and resigning clears its selection.
+/// Note: every stored property here must have a zero-bit default (`nil` or `false`) because `UITextView(usingTextLayoutManager: false)`
+/// allocates via Objective-C `+textViewUsingTextLayoutManager:` without running Swift subclass stored-property initializers.
+final class SelectingTextView: UITextView {
+    var prose: ProseTextState?
+    var words: ((NSRange) -> String)?
+    var fullCopy: String?
+    var dismissOnCopy = false
+    var holdingSelectAll = false
+
+    override var canResignFirstResponder: Bool {
+        if holdingSelectAll && window != nil { return false }
+        return super.canResignFirstResponder
+    }
+
+    override var bounds: CGRect {
+        didSet {
+            if bounds.width != oldValue.width || bounds.height != oldValue.height {
+                syncContainerWidth()
+            }
+            if bounds.size != oldValue.size,
+               (isFirstResponder || selectedRange.length > 0),
+               let prose, !prose.isApplying {
+                applyLeafFrames(prose.rawFrames)
+            }
+        }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        (superview as? SelectingHostView)?.syncLeafFrames()
+        return super.becomeFirstResponder()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        syncContainerWidth()
+    }
+
+    func setDocument(_ document: SelectableDocument, keepSelection: NSRange?) {
+        if let prose {
+            prose.isApplying = true
+            prose.hasApplied = false
+            prose.leaves = document.leaves
+            prose.appliedFrames = [:]
+            prose.lastAppliedSize = .zero
+        }
+        defer { prose?.isApplying = false }
+        attributedText = document.text
+        if let keep = keepSelection, keep.length > 0, NSMaxRange(keep) <= textStorage.length {
+            selectedRange = keep
+        }
+    }
+
+    private func syncContainerWidth() {
+        guard bounds.width > 0 else { return }
+        let w: CGFloat
+        if prose?.isProseRun == true, bounds.height >= 32 {
+            let scale = window?.screen.scale ?? traitCollection.displayScale
+            let pixel = 1 / max(scale, 1)
+            // Multi-line prose runs span the full column width: 1 device pixel of slack matches SwiftUI's line-wrap width
+            // without letting lines swallow extra trailing characters from the next line.
+            w = bounds.width + pixel
+        } else {
+            // Intrinsic-width bubbles (`plainDocument`) and single-line bubbles shrink-wrap to SwiftUI's widest line.
+            w = ceil(bounds.width) + 1
+        }
+        if abs(textContainer.size.width - w) > 0.01 {
+            textContainer.size = CGSize(width: w, height: .greatestFiniteMagnitude)
+        }
+    }
+
+    func applyLeafFrames(_ frames: [Int: CGRect]) {
+        guard let prose else { return }
+        prose.rawFrames = frames
+        guard !prose.isApplying, textStorage.length > 0, !prose.leaves.isEmpty, bounds.width > 0 else { return }
+        prose.isApplying = true
+        defer { prose.isApplying = false }
+
+        syncContainerWidth()
+        let leaves = prose.leaves
+        let canSynthesize = frames.isEmpty && leaves.count <= 2 && bounds.height > 0 && leaves.allSatisfy { !$0.hasMarker }
+        guard !frames.isEmpty || canSynthesize else { return }
+        if prose.hasApplied,
+           frames == prose.appliedFrames,
+           abs(prose.lastAppliedSize.width - bounds.width) < 0.1,
+           abs(prose.lastAppliedSize.height - bounds.height) < 0.1 {
+            return
+        }
+        prose.hasApplied = true
+        prose.appliedFrames = frames
+        prose.lastAppliedSize = bounds.size
+
+        // Pass 1: apply horizontal indents (`headIndent`, `firstLineHeadIndent`, `tabStops`) with zero paragraph spacing
+        // so we can measure each leaf's exact unspaced vertical span in TextKit 1 (UITextView owns `layoutManager.delegate`
+        // itself, so vertical pinning must be expressed directly through `NSParagraphStyle`).
+        textStorage.beginEditing()
+        for (k, leaf) in leaves.enumerated() {
+            guard leaf.paragraphRange.length > 0, NSMaxRange(leaf.paragraphRange) <= textStorage.length else { continue }
+            let base = textStorage.attribute(.paragraphStyle, at: leaf.paragraphRange.location, effectiveRange: nil) as? NSParagraphStyle
+            let p = (base?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            p.lineBreakStrategy = .standard
+            p.lineSpacing = leaf.baseLineSpacing
+            if let rect = frames[k] {
+                let head = max(0, rect.minX)
+                p.headIndent = head
+                p.firstLineHeadIndent = leaf.hasMarker ? min(leaf.markerIndent, head) : head
+                p.tabStops = leaf.hasMarker ? [NSTextTab(textAlignment: .left, location: head)] : []
+                p.defaultTabInterval = head > 0 ? head : 28
+                p.paragraphSpacing = 0
+                p.paragraphSpacingBefore = 0
+            } else if canSynthesize {
+                p.headIndent = 0
+                p.firstLineHeadIndent = 0
+                p.tabStops = []
+                p.paragraphSpacing = 0
+                p.paragraphSpacingBefore = 0
+            } else {
+                p.paragraphSpacing = max(0, leaf.fallbackSpacing - leaf.baseLineSpacing)
+                p.paragraphSpacingBefore = leaf.fallbackBefore
+            }
+            textStorage.addAttribute(.paragraphStyle, value: p, range: leaf.paragraphRange)
+        }
+        textStorage.endEditing()
+
+        let fullRange = NSRange(location: 0, length: textStorage.length)
+        layoutManager.invalidateLayout(forCharacterRange: fullRange, actualCharacterRange: nil)
+        layoutManager.ensureLayout(for: textContainer)
+
+        // Pass 2: calibrate multi-line `lineSpacing` and inter-block `paragraphSpacing` so every leaf's first line fragment
+        // lands on SwiftUI's measured `effective[k].minY` with zero cumulative drift across headings and nested lists.
+        var spans = [CGFloat](repeating: 0, count: leaves.count)
+        var counts = [Int](repeating: 0, count: leaves.count)
+        for (k, leaf) in leaves.enumerated() {
+            guard leaf.paragraphRange.length > 0, NSMaxRange(leaf.paragraphRange) <= textStorage.length else { continue }
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: leaf.paragraphRange, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { continue }
+            var lineCount = 0
+            var firstMinY: CGFloat = .greatestFiniteMagnitude
+            var lastMaxY: CGFloat = 0
+            layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, _, _, _, _ in
+                lineCount += 1
+                firstMinY = min(firstMinY, lineRect.minY)
+                lastMaxY = max(lastMaxY, lineRect.maxY)
+            }
+            counts[k] = lineCount
+            if lineCount > 0, lastMaxY >= firstMinY {
+                spans[k] = lastMaxY - firstMinY
+            }
+        }
+
+        var effective = frames
+        if canSynthesize {
+            if leaves.count == 1 {
+                effective = [0: CGRect(origin: .zero, size: bounds.size)]
+            } else if leaves.count == 2 {
+                let v0 = leaves[0].hasTrailingNewline ? max(1, spans[0] - leaves[0].baseLineSpacing) : spans[0]
+                let v1 = leaves[1].hasTrailingNewline ? max(1, spans[1] - leaves[1].baseLineSpacing) : spans[1]
+                let gap = leaves[0].fallbackSpacing + leaves[1].fallbackBefore
+                let g0 = max(0, counts[0] - 1)
+                let g1 = max(0, counts[1] - 1)
+                let totalGaps = g0 + g1
+                let diff = bounds.height - (v0 + gap + v1)
+                let h0 = totalGaps > 0 ? max(1, v0 + diff * CGFloat(g0) / CGFloat(totalGaps)) : v0
+                effective = [
+                    0: CGRect(x: 0, y: 0, width: bounds.width, height: h0),
+                    1: CGRect(x: 0, y: h0 + gap, width: bounds.width, height: max(1, bounds.height - (h0 + gap))),
+                ]
+            }
+        }
+
+        var cursorY: CGFloat = 0
+        var needsSecondLayout = false
+        textStorage.beginEditing()
+        for (k, leaf) in leaves.enumerated() {
+            guard leaf.paragraphRange.length > 0, NSMaxRange(leaf.paragraphRange) <= textStorage.length else { continue }
+            let lineCount = counts[k]
+            let naturalSpan = spans[k]
+            let before: CGFloat = (k == 0) ? max(0, effective[0]?.minY ?? 0) : 0
+            cursorY += before
+
+            var chosenLineSpacing = leaf.baseLineSpacing
+            if let rect = effective[k], lineCount >= 2 {
+                let visualSpan = leaf.hasTrailingNewline ? max(1, naturalSpan - leaf.baseLineSpacing) : naturalSpan
+                let diff = rect.height - visualSpan
+                if abs(diff) > 0.75 {
+                    chosenLineSpacing = max(0, leaf.baseLineSpacing + diff / CGFloat(lineCount - 1))
+                }
+            } else if lineCount == 1, leaf.hasTrailingNewline, let nextRect = effective[k + 1], cursorY + naturalSpan > nextRect.minY {
+                let overshoot = (cursorY + naturalSpan) - nextRect.minY
+                chosenLineSpacing = max(0, leaf.baseLineSpacing - overshoot)
+            }
+
+            let linesWithSpacing = leaf.hasTrailingNewline ? lineCount : max(0, lineCount - 1)
+            let spanAfterLineSpacing = naturalSpan + CGFloat(linesWithSpacing) * (chosenLineSpacing - leaf.baseLineSpacing)
+            let unspacedEnd = cursorY + spanAfterLineSpacing
+
+            let chosenParagraphSpacing: CGFloat
+            if let nextRect = effective[k + 1] {
+                chosenParagraphSpacing = max(0, nextRect.minY - unspacedEnd)
+            } else if k == leaves.count - 1 {
+                chosenParagraphSpacing = 0
+            } else {
+                chosenParagraphSpacing = max(0, leaf.fallbackSpacing - chosenLineSpacing)
+            }
+
+            if before > 0.05 || abs(chosenLineSpacing - leaf.baseLineSpacing) > 0.05 || chosenParagraphSpacing > 0.05 {
+                let base = textStorage.attribute(.paragraphStyle, at: leaf.paragraphRange.location, effectiveRange: nil) as? NSParagraphStyle
+                let p = (base?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                p.lineSpacing = chosenLineSpacing
+                p.paragraphSpacing = chosenParagraphSpacing
+                p.paragraphSpacingBefore = before
+                textStorage.addAttribute(.paragraphStyle, value: p, range: leaf.paragraphRange)
+                needsSecondLayout = true
+            }
+            cursorY = unspacedEnd + chosenParagraphSpacing
+        }
+        textStorage.endEditing()
+
+        if needsSecondLayout {
+            layoutManager.invalidateLayout(forCharacterRange: fullRange, actualCharacterRange: nil)
+            layoutManager.ensureLayout(for: textContainer)
+        }
+        if selectedRange.length > 0 {
+            inputDelegate?.selectionWillChange(self)
+            inputDelegate?.selectionDidChange(self)
+        }
+    }
+
+    private func headIndent(atCharIndex idx: Int) -> CGFloat {
+        guard textStorage.length > 0 else { return 0 }
+        let clamped = min(max(0, idx), textStorage.length - 1)
+        return (textStorage.attribute(.paragraphStyle, at: clamped, effectiveRange: nil) as? NSParagraphStyle)?.headIndent ?? 0
+    }
+
+    override func caretRect(for position: UITextPosition) -> CGRect {
+        var r = super.caretRect(for: position)
+        guard textStorage.length > 0 else { return r }
+        let off = offset(from: beginningOfDocument, to: position)
+        let idx = off < textStorage.length ? off : off - 1
+        let head = headIndent(atCharIndex: idx)
+        if head > 0, r.origin.x < head {
+            r.origin.x = head
+        }
+        return r
+    }
+
+    override func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
+        let raw = super.selectionRects(for: range)
+        guard textStorage.length > 0, layoutManager.numberOfGlyphs > 0 else { return raw }
+        let len = textStorage.length
+        let startOff = min(max(0, offset(from: beginningOfDocument, to: range.start)), len)
+        let endOff = min(max(startOff, offset(from: beginningOfDocument, to: range.end)), len)
+        let selGlyphRange = layoutManager.glyphRange(
+            forCharacterRange: NSRange(location: startOff, length: endOff - startOff),
+            actualCharacterRange: nil
+        )
+        var out: [UITextSelectionRect] = []
+        out.reserveCapacity(raw.count + 4)
+
+        for item in raw {
+            let r = item.rect
+            // Zero-width start/end handle sentinel rects.
+            if r.width <= 0 || r.height <= 0 {
+                let head: CGFloat
+                if item.containsStart {
+                    head = headIndent(atCharIndex: startOff)
+                } else if item.containsEnd {
+                    head = headIndent(atCharIndex: max(0, endOff - 1))
+                } else {
+                    head = 0
+                }
+                if head > 0, r.minX < head {
+                    let clamped = CGRect(x: head, y: r.minY, width: max(0, r.maxX - head), height: r.height)
+                    out.append(ClampedSelectionRect(rect: clamped, base: item))
+                } else {
+                    out.append(item)
+                }
+                continue
+            }
+
+            // Highlight rects: TextKit 1 coalesces consecutive full-width lines into a single tall CGRect, which can
+            // span blocks with different `headIndent`s (e.g. a heading at x=0 followed by list items at x=24..48).
+            // Split any coalesced rect along its overlapping line fragments whenever an indented line is present.
+            var lines: [(rect: CGRect, head: CGFloat)] = []
+            if selGlyphRange.length > 0 {
+                layoutManager.enumerateLineFragments(forGlyphRange: selGlyphRange) { lineRect, _, _, glyphRange, _ in
+                    let overlap = min(lineRect.maxY, r.maxY) - max(lineRect.minY, r.minY)
+                    guard overlap > 1.0 else { return }
+                    let charIdx = self.layoutManager.characterIndexForGlyph(at: glyphRange.location)
+                    lines.append((lineRect, self.headIndent(atCharIndex: charIdx)))
+                }
+            }
+
+            if lines.isEmpty {
+                var fraction: CGFloat = 0
+                let probeX = max(r.maxX - 1, bounds.width * 0.5, 1)
+                let glyph = layoutManager.glyphIndex(for: CGPoint(x: probeX, y: r.midY), in: textContainer, fractionOfDistanceThroughGlyph: &fraction)
+                let charIdx = layoutManager.characterIndexForGlyph(at: min(glyph, layoutManager.numberOfGlyphs - 1))
+                let head = headIndent(atCharIndex: charIdx)
+                if head > 0, r.minX < head {
+                    let clamped = CGRect(x: head, y: r.minY, width: max(0, r.maxX - head), height: r.height)
+                    out.append(ClampedSelectionRect(rect: clamped, base: item))
+                } else {
+                    out.append(item)
+                }
+            } else if !lines.contains(where: { $0.head > r.minX }) {
+                out.append(item)
+            } else if lines.count == 1 {
+                let head = lines[0].head
+                let clamped = CGRect(x: max(r.minX, head), y: r.minY, width: max(0, r.maxX - max(r.minX, head)), height: r.height)
+                out.append(ClampedSelectionRect(rect: clamped, base: item))
+            } else {
+                for i in 0 ..< lines.count {
+                    let y0 = i == 0 ? r.minY : max(r.minY, lines[i].rect.minY)
+                    let y1 = i == lines.count - 1 ? r.maxY : min(r.maxY, lines[i + 1].rect.minY)
+                    guard y1 > y0 else { continue }
+                    let x0 = max(r.minX, lines[i].head)
+                    let slice = CGRect(x: x0, y: y0, width: max(0, r.maxX - x0), height: y1 - y0)
+                    out.append(ClampedSelectionRect(
+                        rect: slice,
+                        writingDirection: item.writingDirection,
+                        containsStart: item.containsStart && i == 0,
+                        containsEnd: item.containsEnd && i == lines.count - 1,
+                        isVertical: item.isVertical
+                    ))
+                }
+            }
+        }
+        return out
     }
 
     override func resignFirstResponder() -> Bool {
+        if canResignFirstResponder, selectedRange.length > 0 { selectedRange = NSRange(location: 0, length: 0) }
         let done = super.resignFirstResponder()
-        if done { resigned?() }
+        if done {
+            superview?.accessibilityElementsHidden = true
+            accessibilityElementsHidden = true
+            isAccessibilityElement = false
+            accessibilityIdentifier = nil
+            accessibilityValue = nil
+        }
         return done
     }
 
     override func copy(_ sender: Any?) {
         guard let words, selectedRange.length > 0 else { return super.copy(sender) }
-        UIPasteboard.general.string = words(selectedRange)
-    }
-}
-
-/// Where a message was last pressed, in window coordinates: a recognizer that fails at once, so the touch is every
-/// other gesture's (the menu of touch and hold, the scroll), and Select Text knows what was pressed.
-private struct PressRecorder: UIGestureRecognizerRepresentable {
-    let pressed: (CGPoint) -> Void
-
-    func makeUIGestureRecognizer(context: Context) -> Recorder {
-        let r = Recorder()
-        r.cancelsTouchesInView = false
-        r.delaysTouchesBegan = false
-        r.delaysTouchesEnded = false
-        return r
-    }
-
-    func updateUIGestureRecognizer(_ r: Recorder, context: Context) { r.pressed = pressed }
-
-    final class Recorder: UIGestureRecognizer {
-        var pressed: ((CGPoint) -> Void)?
-
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            if let at = touches.first?.location(in: nil) { pressed?(at) }
-            state = .failed
+        if let fullCopy, isFullWordsRange(selectedRange, in: textStorage) {
+            UIPasteboard.general.string = fullCopy
+        } else {
+            UIPasteboard.general.string = words(selectedRange)
         }
-    }
-}
-
-extension View {
-    /// Keeps where the message was last pressed, for Select Text.
-    func recordsPress(_ pressed: @escaping (CGPoint) -> Void) -> some View { gesture(PressRecorder(pressed: pressed)) }
-
-    /// Touch and hold on a long message (`long`), where it was pressed (window coordinates): it selects there at once.
-    /// Off, the message's own menu is the touch and hold.
-    func holdsToSelect(_ long: Bool, _ held: @escaping (CGPoint) -> Void) -> some View { gesture(HoldToSelect(enabled: long, held: held)) }
-
-    /// While a message's words are selected in, the message is outlined faintly: 整条消息 › is about it.
-    func selectingOutline(_ on: Bool, radius: CGFloat = 18, inset: CGFloat = 0) -> some View {
-        overlay {
-            if on {
-                RoundedRectangle(cornerRadius: radius + inset, style: .continuous)
-                    .stroke(Color.accentColor.opacity(0.45), lineWidth: 1.5)
-                    .padding(-inset)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-        }
-    }
-}
-
-/// Touch and hold: once the finger has rested 0.45 s without moving, where it was pressed (window coordinates). It
-/// never takes the touch, so no gesture around it (the conversation's scroll and its taps, the swipe that replies)
-/// waits on it or keeps it waiting: it watches the touch and calls back, as PressRecorder does.
-private struct HoldToSelect: UIGestureRecognizerRepresentable {
-    let enabled: Bool
-    let held: (CGPoint) -> Void
-
-    func makeUIGestureRecognizer(context: Context) -> Hold {
-        let r = Hold()
-        r.cancelsTouchesInView = false
-        r.delaysTouchesBegan = false
-        r.delaysTouchesEnded = false
-        return r
-    }
-
-    func updateUIGestureRecognizer(_ r: Hold, context: Context) {
-        r.isEnabled = enabled
-        r.held = held
-    }
-
-    final class Hold: UIGestureRecognizer {
-        var held: ((CGPoint) -> Void)?
-        private var from: CGPoint?
-        private var timer: Timer?
-
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard touches.count == 1, from == nil, let at = touches.first?.location(in: nil) else { return stop() }
-            from = at
-            timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let from = self.from else { return }
-                    self.held?(from)
-                    self.stop()
-                }
-            }
-        }
-
-        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard let from, let at = touches.first?.location(in: nil) else { return }
-            if hypot(at.x - from.x, at.y - from.y) > 10 { stop() }
-        }
-
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { stop() }
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { stop() }
-
-        private func stop() {
-            timer?.invalidate()
-            timer = nil
-            from = nil
-            if state == .possible { state = .failed }
-        }
-
-        override func reset() {
-            super.reset()
-            timer?.invalidate()
-            timer = nil
-            from = nil
+        if dismissOnCopy {
+            holdingSelectAll = false
+            DispatchQueue.main.async { [weak self] in _ = self?.resignFirstResponder() }
         }
     }
 }

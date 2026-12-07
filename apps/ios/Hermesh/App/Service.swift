@@ -325,11 +325,48 @@ extension AppAPI {
         return try await updateSession(r).session
     }
 
+    func migrateSession(_ r: Hermesh_Local_V1_MigrateSessionRequest) -> AsyncThrowingStream<Hermesh_Local_V1_MigrateSessionProgress, Error> {
+        stream("MigrateSession", r)
+    }
+
+    func cancelSessionMigration(_ migrationID: String) async throws -> Hermesh_Local_V1_CancelSessionMigrationResponse {
+        var r = Hermesh_Local_V1_CancelSessionMigrationRequest()
+        r.migrationID = migrationID
+        return try await call("CancelSessionMigration", r, timeout: 20)
+    }
+
+    func abortSessionMigration(sessionID: String, migrationID: String = "") async throws -> Hermesh_Session_V1_AbortSessionMigrationResponse {
+        var r = Hermesh_Session_V1_AbortSessionMigrationRequest()
+        r.sessionID = sessionID
+        r.migrationID = migrationID
+        return try await call("\(sessionSvc)/AbortSessionMigration", r, timeout: 20)
+    }
+
+    func syncMigrationIgnoredFiles(_ r: Hermesh_Session_V1_SyncMigrationIgnoredFilesRequest) async throws -> Hermesh_Session_V1_SyncMigrationIgnoredFilesResponse {
+        try await call("\(sessionSvc)/SyncMigrationIgnoredFiles", r, timeout: 30)
+    }
+
     func diff(_ sessionID: String) async throws -> String {
         var r = Hermesh_Session_V1_GetDiffRequest()
         r.sessionID = sessionID
         let res: Hermesh_Session_V1_GetDiffResponse = try await call("\(sessionSvc)/GetDiff", r, timeout: 30)
         return res.diff
+    }
+
+    func diffDetail(
+        _ sessionID: String,
+        machineID: String = "",
+        turn: UInt32 = 0,
+        path: String = "",
+        statOnly: Bool = false
+    ) async throws -> Hermesh_Session_V1_GetDiffResponse {
+        var r = Hermesh_Session_V1_GetDiffRequest()
+        r.sessionID = sessionID
+        r.machineID = machineID
+        r.turn = turn
+        r.path = path
+        r.statOnly = statOnly
+        return try await call("\(sessionSvc)/GetDiff", r, timeout: 30)
     }
 
     func refreshGitStatus(_ sessionIDs: [String], machineID: String = "", syncRemote: Bool = false, force: Bool = false) async throws -> Hermesh_Session_V1_RefreshGitStatusResponse {
@@ -479,6 +516,13 @@ extension AppAPI {
         r.machineID = id
         r.paused = paused
         let _: Hermesh_Local_V1_SetMachinePausedResponse = try await call("SetMachinePaused", r, timeout: signingTimeout)
+    }
+
+    func updateMachine(_ id: String, whenIdle: Bool) async throws {
+        var r = Hermesh_Local_V1_UpdateMachineRequest()
+        r.machineID = id
+        r.whenIdle = whenIdle
+        let _: Hermesh_Local_V1_UpdateMachineResponse = try await call("UpdateMachine", r)
     }
 
     func setAgentDefaults(_ id: String, _ d: Hermesh_Identity_V1_AgentDefaults) async throws {

@@ -258,7 +258,7 @@ func formatEnvironment(top topology) string {
 		}
 		b.WriteString("]\n")
 	}
-	b.WriteString("Prefer these coding agents (`mesh` tools: `session_start`, `project_list`, `session_list`, `session_search`, `work_summary`) over `spawn_agent` or `bash` for any coding, debugging, repo/test, computer, session-history or work-summary task. (Async in routines too: `<session_news>` wakes you.)")
+	b.WriteString("Prefer these coding agents (`mesh` group — ALWAYS load definitions & rules first via `tool_search` with `server: \"mesh\"`, never guess `call_tool` directly) over `spawn_agent` or `bash` for any coding, debugging, repo/test, computer, session-history or work-summary task; keep `spawn_agent` and local tools for general research and files in your own folder. (Never poll after starting: `<session_news>` wakes you, including in routines.)")
 	return b.String()
 }
 
@@ -500,8 +500,6 @@ func (l *Link) Call(ctx context.Context, bot, conversation, callID, name string,
 			l.remember(raw, doc, conversation)
 		case "session_send", "session_answer":
 			l.gaveWork(raw, conversation)
-		case "session_list":
-			doc = truncateSessionListResults(doc, sessionListResultPreviewRunes)
 		}
 	}
 	if code != 0 && errorKind(doc) == "revoked" {
@@ -511,46 +509,6 @@ func (l *Link) Call(ctx context.Context, bot, conversation, callID, name string,
 		return string(doc), nil, true
 	}
 	return string(doc), details(t.name, doc), false
-}
-
-const sessionListResultPreviewRunes = 300
-
-func truncateSessionListResults(doc []byte, maxRunes int) []byte {
-	var raw map[string]any
-	if json.Unmarshal(doc, &raw) != nil {
-		return doc
-	}
-	sessions, ok := raw["sessions"].([]any)
-	if !ok || len(sessions) == 0 {
-		return doc
-	}
-	changed := false
-	for _, item := range sessions {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		res, ok := m["result"].(string)
-		if !ok || res == "" {
-			continue
-		}
-		runes := []rune(res)
-		if len(runes) > maxRunes {
-			m["result"] = strings.TrimSpace(string(runes[:maxRunes])) + "… (truncated; call session_get for full result)"
-			changed = true
-		}
-	}
-	if !changed {
-		return doc
-	}
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if enc.Encode(raw) != nil {
-		return doc
-	}
-	return []byte(b.String())
 }
 
 // details are what the apps read of a call's document: the session a

@@ -121,7 +121,14 @@ type Owner struct {
 	seen        string
 	localCancel context.CancelFunc
 	localDone   chan struct{} // closed once the local machine stopped and closed
-	runCtx      context.Context
+
+	migMu          sync.Mutex
+	migCancels     map[string]context.CancelFunc // migration_id -> cancel func
+	migHealed      map[string]bool               // old_session_id -> proxy finalize in-flight or done
+	migDiverged    map[string]bool               // old_session_id -> source diverged from target copy; never hide
+	migUnknown     map[string]bool               // migration_id -> commit outcome unknown locally
+	migReconciling map[string]bool               // migration_id -> reconcile goroutine in-flight
+	runCtx         context.Context
 
 	// erasing: the erase this device started, until FinishErase (erase.go).
 	erasing *eraseRun
@@ -2263,7 +2270,74 @@ func (o *Owner) localMachineConfig() machine.Config {
 			}
 		}
 	}
+	if cfg.MeshPeers == nil {
+		cfg.MeshPeers = o.meshPeersForTools
+	}
+	if cfg.CachedSession == nil {
+		cfg.CachedSession = o.cachedProjectionForTools
+	}
 	return cfg
+}
+
+func (o *Owner) cachedProjectionForTools(sessionID string) *sessionv1.SessionProjection {
+	if o.machineOnly() {
+		return nil
+	}
+	return o.cachedProjection(sessionID)
+}
+
+func (o *Owner) meshPeersForTools(ctx context.Context, targetMachine string) ([]machine.ToolMachine, error) {
+	if o.machineOnly() || o.localOnly() {
+		return nil, nil
+	}
+	listed, _ := o.listedMachines(ctx)
+	localID := ""
+	if l := o.local(); l != nil {
+		localID = l.MachineID()
+	}
+	out := make([]machine.ToolMachine, 0, len(listed)+1)
+	for _, m := range listed {
+		if m.Local || (localID != "" && m.MachineId == localID) {
+			out = append(out, machine.ToolMachine{
+				ID:     m.MachineId,
+				Name:   m.MachineName,
+				Online: true,
+				Local:  true,
+			})
+			continue
+		}
+		out = append(out, machine.ToolMachine{
+			ID:       m.MachineId,
+			Name:     m.MachineName,
+			Online:   m.Online,
+			LastSeen: m.LastSeen,
+		})
+	}
+	var wg sync.WaitGroup
+	for i := range out {
+		if out[i].Local || !out[i].Online {
+			continue
+		}
+		if targetMachine != "" && out[i].ID != targetMachine && out[i].Name != targetMachine && !strings.EqualFold(out[i].Name, targetMachine) {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			pm, err := o.dialRemoteSessionMachine(ctx, out[idx].ID)
+			if err != nil {
+				out[idx].Error = err.Error()
+				return
+			}
+			if pm.Name != "" {
+				out[idx].Name = pm.Name
+			}
+			out[idx].Session = pm.Session
+			out[idx].Info = pm.Info
+		}(i)
+	}
+	wg.Wait()
+	return out, nil
 }
 
 func (o *Owner) startLocalMachine() error {
@@ -2989,7 +3063,7 @@ func (o *Owner) admin(ctx context.Context, machineID string, build func(*identit
 	case *identityv1.AdminCommand_AddProject, *identityv1.AdminCommand_RemoveProject, *identityv1.AdminCommand_SetPaused, *identityv1.AdminCommand_SetName,
 		*identityv1.AdminCommand_SetAgentDefaults, *identityv1.AdminCommand_SetAgentEnabled, *identityv1.AdminCommand_SetNetworkProxy,
 		*identityv1.AdminCommand_CreateFolder, *identityv1.AdminCommand_SetMaxRuntimeMode, *identityv1.AdminCommand_SetWorkspacePolicy,
-		*identityv1.AdminCommand_SetScreenPolicy:
+		*identityv1.AdminCommand_SetScreenPolicy, *identityv1.AdminCommand_UpdateMachine:
 		if l := o.local(); l != nil && l.MachineID() == machineID {
 			return l.ApplySettings(ctx, build) // this device's own machine, in process
 		}
@@ -3174,6 +3248,23 @@ func (o *Owner) SetMachinePaused(ctx context.Context, machineID string, paused b
 	return err
 }
 
+// UpdateMachine asks a machine to update Hermesh to the latest signed release
+// (now, or once idle): a setting (no Touch ID).
+func (o *Owner) UpdateMachine(ctx context.Context, machineID string, whenIdle bool) error {
+	_, err := o.admin(ctx, machineID, func(c *identityv1.AdminCommand) {
+		c.Command = &identityv1.AdminCommand_UpdateMachine{UpdateMachine: &identityv1.UpdateMachine{WhenIdle: whenIdle}}
+	})
+	return err
+}
+
+// ReportLocalUpdate reports the desktop app updater's available version or
+// remote-update outcome to its local hermeshd.
+func (o *Owner) ReportLocalUpdate(availableVersion, requestID, phase, errMsg string) {
+	if u := o.cfg.MachineConfig.Updater; u != nil {
+		u.ReportLocal(availableVersion, requestID, phase, errMsg)
+	}
+}
+
 // SetAgentDefaults sets what a coding agent's sessions on a machine run
 // with when the client names no model: a setting (no Touch ID).
 func (o *Owner) SetAgentDefaults(ctx context.Context, machineID string, d *identityv1.AgentDefaults) error {
@@ -3338,7 +3429,7 @@ func (o *Owner) listProjectsOnline(ctx context.Context, on []*localv1.Machine, o
 		defer mu.Unlock()
 		for _, p := range res.Projects {
 			out.Projects = append(out.Projects, &localv1.Project{MachineId: meta.MachineId, ProjectId: p.ProjectId, DefaultBaseRef: p.DefaultBaseRef, Workspace: p.Workspace,
-				Description: p.Description, Agents: p.Agents, Path: p.Path, Repo: p.Repo})
+				Description: p.Description, Agents: p.Agents, Path: p.Path, Repo: p.Repo, RepoIdentity: p.RepoIdentity})
 		}
 	}
 	bad, err := o.fanOut(ctx, ask, func(l *machine.Local, meta *localv1.Machine) error {
@@ -3726,6 +3817,12 @@ func (o *Owner) ListSessions(ctx context.Context, req *localv1.ListSessionsReque
 		}
 		out.Sessions = append(out.Sessions, cs)
 	}
+	var heals []migrationFinalizeHeal
+	out.Sessions, heals = convergeMigratedSessionsWithState(out.Sessions, o.divergedMigrations())
+	if len(heals) > 0 {
+		o.healDanglingMigrations(heals)
+	}
+	o.reconcilePendingMigrations(out.Sessions)
 	if req.Limit > 0 {
 		out.Sessions, out.Next = onePage(out.Sessions, int(req.Limit), req.Before, more)
 	} else {

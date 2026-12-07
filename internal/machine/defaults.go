@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"cmp"
 	"errors"
 	"regexp"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	identityv1 "github.com/hermeshai/hermesh/gen/go/hermesh/identity/v1"
 	machinev1 "github.com/hermeshai/hermesh/gen/go/hermesh/machine/v1"
+	sessionv1 "github.com/hermeshai/hermesh/gen/go/hermesh/session/v1"
 	rt "github.com/hermeshai/hermesh/internal/runtime"
 )
 
@@ -35,7 +37,7 @@ const (
 )
 
 var (
-	modelRE  = regexp.MustCompile(`^[A-Za-z0-9._:/\[\]-]{0,100}$`)
+	modelRE  = regexp.MustCompile(`^[A-Za-z0-9._:/%~+@\[\]-]{0,160}$`)
 	effortRE = regexp.MustCompile(`^[a-z]{0,16}$`)
 )
 
@@ -131,6 +133,45 @@ func (n *Machine) agentDefaults(agent string) rt.Settings {
 	defer n.mu.Unlock()
 	d := n.defaults[agent]
 	return rt.Settings{Model: d.GetModel(), Effort: d.GetEffort(), Speed: d.GetSpeed()}
+}
+
+// testAgentSelection builds the ModelSelection TestAgent runs with from this
+// machine's configured AgentDefaults, leaving unset fields empty so the coding
+// agent's own live configuration handles them.
+func (n *Machine) testAgentSelection(agent string) *sessionv1.ModelSelection {
+	n.mu.Lock()
+	d := n.defaults[agent]
+	info := n.infos[agent]
+	n.mu.Unlock()
+	if d == nil {
+		return nil
+	}
+	var opts map[string]*sessionv1.OptionValue
+	runs := cmp.Or(d.Model, info.Own.Model)
+	if d.Effort != "" && takesEffort(info, runs, d.Effort) {
+		opts = map[string]*sessionv1.OptionValue{
+			"effort": {Kind: &sessionv1.OptionValue_StringValue{StringValue: d.Effort}},
+		}
+	}
+	if d.Speed != identityv1.AgentSpeed_AGENT_SPEED_UNSPECIFIED {
+		if opts == nil {
+			opts = map[string]*sessionv1.OptionValue{}
+		}
+		speedStr := "standard"
+		if d.Speed == identityv1.AgentSpeed_AGENT_SPEED_FAST {
+			speedStr = "fast"
+		}
+		opts["speed"] = &sessionv1.OptionValue{Kind: &sessionv1.OptionValue_StringValue{StringValue: speedStr}}
+		opts["fast_mode"] = &sessionv1.OptionValue{Kind: &sessionv1.OptionValue_BoolValue{BoolValue: d.Speed == identityv1.AgentSpeed_AGENT_SPEED_FAST}}
+	}
+	if d.Model == "" && len(opts) == 0 {
+		return nil
+	}
+	return &sessionv1.ModelSelection{
+		InstanceId: agent,
+		Model:      d.Model,
+		Options:    opts,
+	}
 }
 
 // checkSettings refuses a model or reasoning effort the agent does not

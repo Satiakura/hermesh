@@ -30,6 +30,7 @@ import (
 	"github.com/hermeshai/hermesh/internal/flock"
 	"github.com/hermeshai/hermesh/internal/herhost"
 	"github.com/hermeshai/hermesh/internal/kernel"
+	"github.com/hermeshai/hermesh/internal/kernel/vcs"
 	"github.com/hermeshai/hermesh/internal/netproxy"
 	"github.com/hermeshai/hermesh/internal/paths"
 	rt "github.com/hermeshai/hermesh/internal/runtime"
@@ -76,6 +77,16 @@ type Config struct {
 	// OnStateChanged, when set, notifies an in-process owner screen watcher
 	// that machine agent or provider maintenance status changed.
 	OnStateChanged func()
+	// Updater manages self-updates of Hermesh on this machine; nil when
+	// unavailable (e.g. unit tests without an updater).
+	Updater Updater
+	// MeshPeers, when set by an in-process Owner, lists all machines in the
+	// owner's mesh with live clients for online remote machines, enabling
+	// cross-machine read-only session inspection over sessionTools.
+	MeshPeers func(ctx context.Context, targetMachine string) ([]ToolMachine, error)
+	// CachedSession, when set by an in-process Owner, returns a locally cached
+	// session projection when a remote machine is offline.
+	CachedSession func(sessionID string) *sessionv1.SessionProjection
 	// TestBeforeHer makes this machine act as a hermeshd from before Her
 	// (before 0.1.5), for the end-to-end tests of an app newer than its
 	// machine (docs/version-skew.md §6.7): its status carries no Her, and
@@ -248,6 +259,21 @@ func Open(cfg Config) (*Machine, error) {
 		n.Close()
 		return nil, err
 	}
+	if n.cfg.Updater != nil {
+		n.cfg.Updater.Bind(
+			n.Busy,
+			func(ctx context.Context) {
+				n.Local().InterruptActive(ctx)
+			},
+			func() {
+				n.kickStatus()
+				n.notifyStateChanged()
+			},
+			func(errMsg string) {
+				n.machineUpdateNotice("machine_update_failed", errMsg)
+			},
+		)
+	}
 	return n, nil
 }
 
@@ -310,6 +336,7 @@ func (n *Machine) Close() error {
 	n.stopProviderManager()
 	n.screen.Stop()
 	n.stopHerLink()
+	n.tools.closePeer()
 	n.her.Stop()
 	if n.sessions != nil {
 		_ = n.sessions.Close()
@@ -842,12 +869,23 @@ func (n *Machine) Status() *machinev1.MachineStatus {
 	st.Methods = adminMethods()
 	// What a hermeshd from before Her (TestBeforeHer) can't do, it doesn't say: quotes came after.
 	if !n.cfg.TestBeforeHer {
-		st.Abilities = []string{"session_quotes", "network_proxy"}
+		st.Abilities = []string{"session_quotes", "network_proxy", "machine_update", "session_migration"}
 		if n.sessions != nil {
 			st.Abilities = append(st.Abilities, kernel.AndroidCodingRetryAbility, kernel.AndroidCodingRecoveryAbility,
 				kernel.QuickCodingAnswerAbility, kernel.GuidedCodingAnswerAbility, kernel.GuidedCodingResumeAbility,
 				kernel.ParkedPlanApprovalAbility, kernel.SessionArchiveReviewAbility)
 		}
+		if vcs.HasGit() {
+			st.Abilities = append(st.Abilities, "git")
+		}
+		if n.cfg.Updater != nil {
+			st.Update = n.cfg.Updater.Status()
+		}
+	}
+	if free, _, ok := diskSpaceNearest(n.worktreeRoot()); ok {
+		st.DiskFreeBytes = free
+	} else if free, _, ok := diskSpaceNearest(n.cfg.DataDir); ok {
+		st.DiskFreeBytes = free
 	}
 	n.providerStatus(st)
 	return st

@@ -71,11 +71,11 @@ enum SessionChoices {
         store.clearPendingCheckoutBranch(machine: machine, project: project)
     }
 
-    static func mode(machine: String, project: String) -> Hermesh_Identity_V1_RuntimeMode? {
+    static func mode(machine: String, project: String = "") -> Hermesh_Identity_V1_RuntimeMode? {
         store.mode(machine: machine, project: project)
     }
-    static func rememberMode(machine: String, project: String, mode: Hermesh_Identity_V1_RuntimeMode) {
-        store.rememberMode(machine: machine, project: project, mode: mode)
+    static func rememberMode(machine: String, project: String, mode: Hermesh_Identity_V1_RuntimeMode, updateTarget: Bool = true) {
+        store.rememberMode(machine: machine, project: project, mode: mode, updateTarget: updateTarget)
     }
     static func forgetProjectChoices(machine: String, project: String) {
         store.forgetProjectChoices(machine: machine, project: project)
@@ -143,6 +143,7 @@ struct SessionPage: View {
     @State private var ceiling: Hermesh_Identity_V1_RuntimeMode = .unspecified
     @State private var composerState = SessionComposerState()
     @State private var renderCache = SessionRenderCache()
+    @State private var rowActions = SessionRowActions()
     @State private var sending = false
     @State private var attached: [Attached] = []
     /// What the next message quotes or marks (docs/message-select-reply.md), and the mark whose sheet is open.
@@ -172,6 +173,8 @@ struct SessionPage: View {
     @State private var loadingEarlierItems = false
     @State private var earlierBlockedOffline = false
     private static let pageItemLimit: UInt32 = 80
+    /// The least time between two changes of the page made by the session's events (see followSession).
+    private static let streamPace: Duration = .milliseconds(80)
     private static let initialStepWindow = 24
     private static let earlierStepChunk = 24
     @State private var renaming = false
@@ -203,6 +206,8 @@ struct SessionPage: View {
     @State private var savedAgentMachineID = ""
     @State private var savedAgentProjectID = ""
     @State private var userPickedWho = false
+    @State private var userPickedHerMode = false
+    @State private var herModeTask: Task<Void, Never>?
     @State private var pendingAgentID = ""
     /// First-time Scheme B tip introducing Her switching on New Session.
     @State private var herTipVisible = false
@@ -435,6 +440,14 @@ struct SessionPage: View {
         }
         .fullScreenCover(item: $boxLightbox) { SessionImageLightbox(presentation: $0) }
         .task(id: sessionID) { await start() }
+        .onChange(of: model.machines.isEmpty) { _, empty in
+            if !empty, isNew, machineID.isEmpty, starting == nil, !userPickedWho {
+                Task { await start() }
+            }
+        }
+        .task(id: "\(isNew)/\(who == .her)/\(effectiveMachineID)") {
+            await syncHerModeIfNeeded()
+        }
         // Keep following while not background-paused; quick app switches (< 15 s) stay live with zero reconnect.
         .task(id: "\(sessionID)/\(!model.isBackgroundPaused)") {
             if !isNew && !model.isBackgroundPaused { await followSession() }
@@ -461,7 +474,7 @@ struct SessionPage: View {
             }
             projectID = added.projectID
             place = SessionPlace(worktree: added.worktree)
-            mode = .auto
+            mode = SessionChoices.mode(machine: machineID, project: added.projectID) ?? .auto
             let knownProviders = (machineID == providersMachineID && !providers.isEmpty) ? providers : (SessionChoices.lastProviders(machineID)?.providers ?? [])
             if let next = agentSelection(providers: knownProviders, machineID: machineID, projectID: added.projectID) {
                 selection = next
@@ -484,12 +497,17 @@ struct SessionPage: View {
                         return
                     }
                     if isNew { pendingAgentID = next.instanceID != herAgent ? next.instanceID : "" }
+                    let wasHer = selection.instanceID == herAgent
                     selection = next
                     if isNew, next.instanceID == herAgent {
                         userPickedWho = true
                         NewSessionWho.remember(.her, persistent: !model.isDemo)
                         HerSwitchHintStore.markSeen(persistent: !model.isDemo)
                         herTipVisible = false
+                        if !wasHer {
+                            userPickedHerMode = false
+                            mode = herInitialMode(machineID: effectiveMachineID, providers: providers)
+                        }
                         if !effectiveMachineID.isEmpty, !model.isDemo {
                             if let her = providers.first(where: { $0.instanceID == herAgent }), isDefaultHerSelection(her, next) {
                                 SessionChoices.forgetHer(machine: effectiveMachineID)
@@ -500,6 +518,9 @@ struct SessionPage: View {
                     } else if isNew, !next.instanceID.isEmpty {
                         userPickedWho = true
                         NewSessionWho.remember(.agent, persistent: !model.isDemo)
+                        if wasHer {
+                            mode = SessionChoices.mode(machine: effectiveMachineID, project: effectiveProjectID) ?? .auto
+                        }
                         if !effectiveMachineID.isEmpty, !model.isDemo {
                             SessionChoices.rememberSelection(machine: effectiveMachineID, project: effectiveProjectID, selection: next)
                         }
@@ -710,34 +731,15 @@ struct SessionPage: View {
 
     private func machinePickerMenu(targetMachineID: String, isActive: Bool) -> some View {
         let targetMachine = model.machines.first { $0.machineID == targetMachineID }
-        let targetOnline = targetMachine.map { $0.online || $0.local } ?? true
         return VStack(spacing: 8) {
             if !model.machines.isEmpty {
-                Menu {
-                    Section("Environment") {
-                        ForEach(model.machines, id: \.machineID) { m in
-                            let note: String? = !m.online && !m.local ? String(localized: "Offline · messages wait until it’s back") : nil
-                            Button { pick(machine: m.machineID) } label: {
-                                if let note {
-                                    Label { Text(m.machineName); Text(note) } icon: { if m.machineID == targetMachineID { Image(systemName: "checkmark") } }
-                                } else {
-                                    Label { Text(m.machineName) } icon: { if m.machineID == targetMachineID { Image(systemName: "checkmark") } }
-                                }
-                            }
-                            .accessibilityIdentifier("machine-\(m.machineName)")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: m_icon)
-                        Text(verbatim: targetMachine?.machineName ?? "").lineLimit(1)
-                        if !targetOnline { Circle().fill(.tertiary).frame(width: 6, height: 6) }
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                    }
-                    .font(.subheadline).foregroundStyle(.secondary)
-                }
-                .tint(.secondary)
-                .accessibilityIdentifier(isActive ? "thread-machine" : "")
+                SessionMachinePickerPopover(
+                    machines: model.machines,
+                    targetMachine: targetMachine,
+                    targetMachineID: targetMachineID,
+                    isActive: isActive,
+                    onPick: { pick(machine: $0) }
+                )
             }
             ConnectionLine(machine: targetMachine, linkUp: reachable, centered: true)
                 .frame(minHeight: 24)
@@ -813,8 +815,11 @@ struct SessionPage: View {
                             userPickedWho = true
                             model.her.machine = nextMachine
                             guard nextMachine != machineID else { return }
+                            userPickedHerMode = false
                             machineID = nextMachine
-                            selection = herSelection(providers: [], machineID: nextMachine)
+                            let knownProviders = SessionChoices.lastProviders(nextMachine)?.providers ?? []
+                            mode = herInitialMode(machineID: nextMachine, providers: knownProviders)
+                            selection = herSelection(providers: knownProviders, machineID: nextMachine)
                         }
                         .modifier(RolePromptEffect(progress: roleProgress, isHer: true, reduceMotion: still))
                         .allowsHitTesting(!isDraggingRole && who == .her)
@@ -962,11 +967,13 @@ struct SessionPage: View {
             herTipVisible = false
             savedAgentMachineID = machineID
             savedAgentProjectID = projectID
+            userPickedHerMode = false
+            let knownProviders = herAt.machineID == effectiveMachineID ? providers : (SessionChoices.lastProviders(herAt.machineID)?.providers ?? [])
             machineID = herAt.machineID
             projectID = scratchProject
             place = SessionPlace(worktree: false)
-            mode = .auto
-            selection = herSelection(providers: herAt.machineID == effectiveMachineID ? providers : [], machineID: herAt.machineID)
+            mode = herInitialMode(machineID: herAt.machineID, providers: knownProviders)
+            selection = herSelection(providers: knownProviders, machineID: herAt.machineID)
             return
         }
         let target = agentPreviewTarget
@@ -991,9 +998,12 @@ struct SessionPage: View {
         }
         savedAgentMachineID = machineID
         savedAgentProjectID = projectID
+        userPickedHerMode = false
+        let knownProviders = her.machineID == effectiveMachineID ? providers : (SessionChoices.lastProviders(her.machineID)?.providers ?? [])
         machineID = her.machineID
         projectID = scratchProject
-        selection = herSelection(providers: her.machineID == effectiveMachineID ? providers : [], machineID: her.machineID)
+        mode = herInitialMode(machineID: her.machineID, providers: knownProviders)
+        selection = herSelection(providers: knownProviders, machineID: her.machineID)
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) { roleProgress = 1 }
@@ -1080,10 +1090,14 @@ struct SessionPage: View {
     private func session(_ s: Session) -> some View {
         let activeProj = activeProjection
         let grant = model.grantLabel(s)
-        let memo = renderCache.resolve(activeProj, sessionID: s.sessionID)
+        let turnRunning = s.status == .preparing || s.status == .running || (s.status == .waitingInput && !s.activeRunID.isEmpty)
+        let memo = renderCache.resolve(activeProj, sessionID: s.sessionID, running: turnRunning)
         let steps = memo.steps
         let previousTurns = memo.previousTurns
         let writing = memo.writing
+        let replies = memo.replies
+        let replyEnds = memo.replyEnds
+        let checkpointsByRun = memo.checkpointsByRun
         let files = model.sessionFiles.model(s.sessionID, api: model.api)
         let codeActions = codeActions(for: s)
         let pendingReq = s.status == .archived ? nil : pendingRequest(of: activeProj)
@@ -1121,6 +1135,35 @@ struct SessionPage: View {
         let firstVisibleStepID = visibleSteps.first?.element.id
         let lastVisibleStepID = visibleSteps.last?.element.id
         let contentVersion = "\(steps.count):\(visibleStart):\(lastVisibleStepID ?? 0):\(queued.count):\(activeBgTasks.count)"
+        // What the rows act with: given to rowActions, whose own values the rows keep (SessionRowActions).
+        rowActions.code = codeActions
+        rowActions.openBackgroundTasks = { reason in presentBackgroundTasks(focus: reason) }
+        rowActions.turn = PromptTurnActions(
+            rewind: { turn, text, atts in openRewindSheet(turn: turn, text: text, attachments: atts) },
+            fork: { turn, text, atts in forkFromTurn(turn: turn, text: text, attachments: atts) }
+        )
+        rowActions.openURL = { url in
+            guard let route = FileRefLink.route(url, session: s.sessionID) else { return .systemAction }
+            if case .sessionFile(_, let r, let p, let line, _) = route, isSessionImage(p, line: line > 0 ? line : nil) {
+                files.openLightbox(run: r, path: p, machineID: s.machineID)
+                return .handled
+            }
+            // A wide screen: a tab of the side panel, the menu shrinking to its rail to give it room.
+            if model.wide != nil {
+                switch route {
+                case .sessionFile(_, let r, let p, let line, let end):
+                    files.openTab(run: r, path: p, line: line > 0 ? line : nil, endLine: end > 0 ? end : nil)
+                case .sessionFolder(_, let dir):
+                    files.reveal("\(dir)/x")
+                    files.openProject()
+                default: model.path.append(route)
+                }
+                model.menuRail = true
+                return .handled
+            }
+            model.path.append(route)
+            return .handled
+        }
         // Enlarged, the panel covers the conversation, which keeps its width and place underneath. On iPhone Duo
         // (`sideBars`), the split aligns with the physical center fold (`screenWidth / 2`).
         return GeometryReader { geo in
@@ -1128,6 +1171,9 @@ struct SessionPage: View {
         ZStack(alignment: .trailing) {
         ScrollView {
             VStack(alignment: .leading, spacing: 13) {
+                if let mig = model.migrations[s.sessionID], mig.phase.isActive || mig.phase == .failed {
+                    SessionMigrationBanner(job: mig)
+                }
                 if s.status == .archived { ArchivedNote(session: s) }
                 if visibleStart == 0 && activeProj?.hasEarlierItems == true && loadingEarlierItems {
                     ProgressView()
@@ -1136,40 +1182,22 @@ struct SessionPage: View {
                         .padding(.bottom, 4)
                 }
                 ForEach(visibleSteps, id: \.element.id) { i, step in
-                    StepView(step: step, session: s, previousTurn: previousTurns[i], live: writing.contains(step.id))
+                    let isEnd = replyEnds.contains(step.id)
+                    let cp: Hermesh_Session_V1_Checkpoint? = if isEnd, case .item(.agent(_, _, let runID)) = step, !runID.isEmpty {
+                        checkpointsByRun[runID]
+                    } else {
+                        nil
+                    }
+                    StepView(step: step, session: s, previousTurn: previousTurns[i], live: writing.contains(step.id), copyText: replies[step.id], replyEnd: isEnd, checkpoint: cp).equatable()
                 }
                 .environment(\.sessionFiles, files)
-                .environment(\.sessionCodeActions, codeActions)
-                .environment(\.openBackgroundTasks) { reason in presentBackgroundTasks(focus: reason) }
+                .environment(\.sessionCodeActions, rowActions.codeActions)
+                .environment(\.openBackgroundTasks, rowActions.backgroundTasks)
                 .environment(\.sessionQuoting, quoting)
                 .environment(\.promptTurnActions, (!s.isHerConversation && s.status != .archived && !s.offlineQueued && online)
-                    ? PromptTurnActions(
-                        rewind: { turn, text, atts in openRewindSheet(turn: turn, text: text, attachments: atts) },
-                        fork: { turn, text, atts in forkFromTurn(turn: turn, text: text, attachments: atts) }
-                    )
+                    ? rowActions.turnActions
                     : nil)
-                .environment(\.openURL, OpenURLAction { url in
-                    guard let route = FileRefLink.route(url, session: s.sessionID) else { return .systemAction }
-                    if case .sessionFile(_, let r, let p, let line, _) = route, isSessionImage(p, line: line > 0 ? line : nil) {
-                        files.openLightbox(run: r, path: p, machineID: s.machineID)
-                        return .handled
-                    }
-                    // A wide screen: a tab of the side panel, the menu shrinking to its rail to give it room.
-                    if model.wide != nil {
-                        switch route {
-                        case .sessionFile(_, let r, let p, let line, let end):
-                            files.openTab(run: r, path: p, line: line > 0 ? line : nil, endLine: end > 0 ? end : nil)
-                        case .sessionFolder(_, let dir):
-                            files.reveal("\(dir)/x")
-                            files.openProject()
-                        default: model.path.append(route)
-                        }
-                        model.menuRail = true
-                        return .handled
-                    }
-                    model.path.append(route)
-                    return .handled
-                })
+                .environment(\.openURL, rowActions.url)
                 if let req = pendingReq, req.kind == .userInput {
                     inlineQuestionPanel(req, s)
                 } else if let req = pendingReq, req.kind == .planReview {
@@ -1192,6 +1220,7 @@ struct SessionPage: View {
                 backgroundLine
                 if let f = sessionFailure(currentSession) {
                     let fSel = failedSelection
+                    let swFail = failedWorkspaceSwitch(activeProj, runID: failedRun?.runID)
                     FailedView(session: s, failure: f, grant: grant,
                                agentID: quotaRun?.modelSelection.instanceID ?? (!fSel.instanceID.isEmpty ? fSel.instanceID : nil),
                                quotaRun: quotaRun,
@@ -1202,7 +1231,11 @@ struct SessionPage: View {
                                    focused = false
                                    pickingContinuation = true
                                    pickingModel = true
-                               })
+                               },
+                               switchFail: swFail,
+                               stayOnBranch: (swFail != nil && swFail?.busy == false && canRecoverHere)
+                                   ? { continueFailedTurn(stayOnBranch: swFail?.currentBranch) }
+                                   : nil)
                 }
                 if !queued.isEmpty {
                     QueuedStreamView(
@@ -2116,7 +2149,6 @@ struct SessionPage: View {
         }
     }
 
-    private var m_icon: String { machineIcon(machine) }
     private var clamped: Hermesh_Identity_V1_RuntimeMode { clampRuntimeMode(mode, ceiling: ceiling) }
 
     // MARK: Choosing
@@ -2206,20 +2238,103 @@ struct SessionPage: View {
         applyProject(machine: machineID, project: id, knownProviders: knownProviders)
     }
 
+    private func runtimeModeFromHerPermission(_ raw: String?) -> Hermesh_Identity_V1_RuntimeMode? {
+        switch raw {
+        case "manual": .supervised
+        case "accept-edits": .autoEdits
+        case "auto": .auto
+        case "bypass-permissions": .fullAccess
+        default: nil
+        }
+    }
+
+    private func herPermissionFromRuntimeMode(_ m: Hermesh_Identity_V1_RuntimeMode) -> String? {
+        switch m {
+        case .supervised: "manual"
+        case .autoEdits: "accept-edits"
+        case .auto: "auto"
+        case .fullAccess: "bypass-permissions"
+        default: nil
+        }
+    }
+
+    private func herProviderPermissionMode(_ providers: [Hermesh_Session_V1_ProviderInstance]) -> Hermesh_Identity_V1_RuntimeMode? {
+        guard let her = providers.first(where: { $0.instanceID == herAgent }),
+              let opt = her.workspaceOptions.first(where: { $0.id == "permission_mode" }),
+              case .stringValue(let val)? = opt.currentValue.kind else { return nil }
+        return runtimeModeFromHerPermission(val)
+    }
+
+    private func herInitialMode(machineID mid: String, providers: [Hermesh_Session_V1_ProviderInstance]) -> Hermesh_Identity_V1_RuntimeMode {
+        runtimeModeFromHerPermission(model.her.peekPermissionMode(mid))
+            ?? herProviderPermissionMode(providers)
+            ?? .auto
+    }
+
+    private func syncHerModeIfNeeded() async {
+        guard isNew, who == .her else { return }
+        let mid = effectiveMachineID
+        guard !mid.isEmpty else { return }
+        if let live = runtimeModeFromHerPermission(model.her.peekPermissionMode(mid)) {
+            if !userPickedHerMode { mode = live }
+            return
+        }
+        if let probed = herProviderPermissionMode(providers) {
+            if !userPickedHerMode { mode = probed }
+            return
+        }
+        guard let api = model.api else { return }
+        var req = Hermesh_Local_V1_GetHerConversationRequest()
+        req.machineID = mid
+        guard let res: Hermesh_Local_V1_GetHerConversationResponse = try? await api.call("GetHerConversation", req),
+              !Task.isCancelled, isNew, who == .her, effectiveMachineID == mid, !userPickedHerMode,
+              let keptMode = runtimeModeFromHerPermission(herKept(res)?.session?.permissionMode) else { return }
+        mode = keptMode
+    }
+
     private func setMode(_ m: Hermesh_Identity_V1_RuntimeMode) {
         mode = m
         if isNew {
-            if who != .her, !effectiveMachineID.isEmpty, !model.isDemo {
+            if who == .her {
+                userPickedHerMode = true
+                let mid = effectiveMachineID
+                guard !mid.isEmpty, let perm = herPermissionFromRuntimeMode(m) else { return }
+                model.her.notePermissionMode(mid, perm)
+                guard !model.isDemo, let api = model.api else { return }
+                let botID = model.her.peekBotID(mid) ?? ""
+                let prev = herModeTask
+                herModeTask = Task {
+                    await prev?.value
+                    var req = Hermesh_Local_V1_SetHerAssistantModeRequest()
+                    req.machineID = mid
+                    req.botID = botID
+                    req.permissionMode = perm
+                    do {
+                        let _: Hermesh_Local_V1_SetHerAssistantModeResponse = try await api.call("SetHerAssistantMode", req, timeout: 30)
+                    } catch {
+                        model.report(error)
+                    }
+                }
+                return
+            }
+            if !effectiveMachineID.isEmpty, !model.isDemo {
                 SessionChoices.rememberMode(machine: effectiveMachineID, project: effectiveProjectID, mode: m)
             }
             return
+        }
+        if currentSession?.isHerConversation == true {
+            if let perm = herPermissionFromRuntimeMode(m) {
+                model.her.notePermissionMode(effectiveMachineID, perm)
+            }
+        } else if !effectiveMachineID.isEmpty, !model.isDemo {
+            SessionChoices.rememberMode(machine: effectiveMachineID, project: effectiveProjectID, mode: m, updateTarget: false)
         }
         update { $0.runtimeMode = m }
     }
 
     private func setModeNow(_ m: Hermesh_Identity_V1_RuntimeMode) async -> Bool {
         guard !isNew else {
-            mode = m
+            setMode(m)
             return true
         }
         var r = Hermesh_Session_V1_UpdateSessionRequest()
@@ -2230,6 +2345,15 @@ struct SessionPage: View {
             if let res = try await model.api?.updateSession(r) {
                 mode = m
                 if projection != nil { projection?.session = res.session }
+                if !effectiveMachineID.isEmpty, !model.isDemo {
+                    if res.session.isHerConversation {
+                        if let perm = herPermissionFromRuntimeMode(m) {
+                            model.her.notePermissionMode(effectiveMachineID, perm)
+                        }
+                    } else {
+                        SessionChoices.rememberMode(machine: effectiveMachineID, project: effectiveProjectID, mode: m, updateTarget: false)
+                    }
+                }
                 return true
             }
             return false
@@ -2291,9 +2415,10 @@ struct SessionPage: View {
             let knownProviders = (targetMid == providersMachineID && !providers.isEmpty) ? providers : (SessionChoices.lastProviders(targetMid)?.providers ?? [])
             if let her {
                 if explicitHer { NewSessionWho.remember(.her, persistent: !model.isDemo) }
+                userPickedHerMode = false
                 projectID = scratchProject
                 place = SessionPlace(worktree: false)
-                mode = .auto
+                mode = herInitialMode(machineID: her.machineID, providers: knownProviders)
                 selection = herSelection(providers: knownProviders, machineID: her.machineID)
             } else {
                 if hasExplicitAgentTarget, !model.isDemo {
@@ -2428,6 +2553,10 @@ struct SessionPage: View {
                     if let lastModeEv = batch.last(where: { $0.hasSession && $0.session.interactionMode != .unspecified }) {
                         plan = lastModeEv.session.interactionMode == .plan
                     }
+                    // What came is on the page at once; what comes within the next moment is one change of the page,
+                    // not one each. A reply is let out a row at a time (StreamingMarkdownText), slower than this, so
+                    // it reads the same, and the page is laid out a dozen times a second instead of at every token.
+                    try await Task.sleep(for: Self.streamPace)
                 }
             } catch let e as APIError where e.code == "not_found" {
                 if !Task.isCancelled {
@@ -2507,6 +2636,9 @@ struct SessionPage: View {
         // To Her: the model chosen on this page, else the last Her model chosen on this machine, else Her's default.
         let pr = findProject(machine: mid, project: pid)
         if selection.instanceID == herAgent && herAt != nil {
+            if !userPickedHerMode, model.her.peekPermissionMode(mid) == nil, let probed = herProviderPermissionMode(res.providers) {
+                mode = probed
+            }
             selection = herSelection(providers: res.providers, machineID: mid, prev: selection)
         } else if let next = agentSelection(providers: res.providers, machineID: mid, projectID: pid, projectAgents: pr?.agents ?? [], prev: selection, askedAgent: pendingAgentID) {
             selection = next
@@ -2516,7 +2648,7 @@ struct SessionPage: View {
         autoSelectHerIfNeeded()
     }
 
-    private func continueFailedTurn(with next: Hermesh_Session_V1_ModelSelection? = nil) {
+    private func continueFailedTurn(with next: Hermesh_Session_V1_ModelSelection? = nil, stayOnBranch: String? = nil) {
         guard !isNew, !retryingTurn, let api = model.api else { return }
         if let next, !recoveryProviders.contains(where: { $0.instanceID == next.instanceID }) { return }
         let prevSelection = selection
@@ -2531,6 +2663,8 @@ struct SessionPage: View {
         var r = Hermesh_Session_V1_DispatchMessageRequest()
         if next != nil, failure?.kind == .quota, let qRun {
             r.commandID = "continue-quota-\(qRun.runID)"
+        } else if let stayOnBranch, !stayOnBranch.isEmpty {
+            r.commandID = "retry-branch-\(runTag)-\(stayOnBranch)"
         } else {
             r.commandID = "retry-\(runTag)-\(chosen?.instanceID ?? "")-\(chosen?.model ?? "")"
         }
@@ -2550,6 +2684,14 @@ struct SessionPage: View {
         Task {
             defer { if sessionID == targetSessionID { retryingTurn = false } }
             do {
+                if let stayOnBranch, !stayOnBranch.isEmpty {
+                    var u = Hermesh_Session_V1_UpdateSessionRequest()
+                    u.commandID = "stay-branch-\(runTag)-\(stayOnBranch)"
+                    u.sessionID = targetSessionID
+                    u.workspaceBranch = stayOnBranch
+                    let uRes = try await api.updateSession(u)
+                    if uRes.hasSession { model.conversations.updateSession(uRes.session) }
+                }
                 let res = try await api.dispatchMessage(r)
                 guard sessionID == targetSessionID else { return }
                 if res.hasRun, res.run.hasModelSelection {
@@ -2746,6 +2888,9 @@ struct SessionPage: View {
         defer { sending = false }
         let began = Date.now
         do {
+            if st.request.modelSelection.instanceID == herAgent {
+                await herModeTask?.value
+            }
             let res = try await api.startSession(st.request)
             // An agent's choices are kept for the next session; Her's stay hers (NewSessionWho).
             if st.request.modelSelection.instanceID == herAgent {
@@ -3030,6 +3175,10 @@ struct SessionPage: View {
     }
 
     private func respondNow(_ req: Hermesh_Session_V1_RuntimeRequest, _ build: (inout Hermesh_Session_V1_RespondRuntimeRequestRequest) -> Void) async {
+        if let s = projection?.session, s.sessionID == sessionID, s.pendingRequestID != req.requestID {
+            spoken += 1
+            return
+        }
         var r = Hermesh_Session_V1_RespondRuntimeRequestRequest()
         r.commandID = UUID().uuidString
         r.sessionID = sessionID
@@ -3038,7 +3187,15 @@ struct SessionPage: View {
         do {
             _ = try await model.api?.respondRuntimeRequest(r)
             spoken += 1
-        } catch { model.report(error) }
+        } catch {
+            if let apiErr = error as? APIError,
+               apiErr.code == "failed_precondition",
+               apiErr.message.localizedCaseInsensitiveContains("already resolved") {
+                spoken += 1
+                return
+            }
+            model.report(error)
+        }
     }
 
     private func manage(_ run: Hermesh_Session_V1_Run, _ op: Hermesh_Session_V1_QueueOperation) {
@@ -4153,7 +4310,6 @@ private struct BackgroundTaskStatusText: View {
 /// Circular subtle stop ring (`◎`) with rotating active progress arc and inner rounded square.
 private struct BackgroundStopRingButton: View {
     let action: () -> Void
-    @State private var spinning = false
 
     var body: some View {
         Button(action: action) {
@@ -4161,12 +4317,20 @@ private struct BackgroundStopRingButton: View {
                 Circle()
                     .stroke(Color.primary.opacity(0.24), lineWidth: 1.6)
                     .frame(width: 26, height: 26)
-                Circle()
-                    .trim(from: 0, to: 0.28)
-                    .stroke(Color.primary.opacity(0.86), style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
-                    .frame(width: 26, height: 26)
-                    .rotationEffect(.degrees(spinning ? 360 : 0))
-                    .animation(.linear(duration: 2.4).repeatForever(autoreverses: false), value: spinning)
+                // The arc going round is the render server's (LayerLoop).
+                LayerLoop { c in
+                    let arc = CAShapeLayer()
+                    arc.frame = CGRect(origin: .zero, size: c.size)
+                    arc.path = UIBezierPath(arcCenter: CGPoint(x: c.size.width / 2, y: c.size.height / 2), radius: c.size.width / 2,
+                                            startAngle: 0, endAngle: 0.28 * 2 * .pi, clockwise: true).cgPath
+                    arc.fillColor = nil
+                    arc.strokeColor = c.color(UIColor.label.withAlphaComponent(0.86))
+                    arc.lineWidth = 1.7
+                    arc.lineCap = .round
+                    c.host.addSublayer(arc)
+                    c.loop(c.basic("transform.rotation.z", from: 0, to: 2 * Double.pi, duration: 2.4, timing: .linear), on: arc, key: "spin", period: 2.4)
+                }
+                .frame(width: 26, height: 26)
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(Color.primary)
                     .frame(width: 7.5, height: 7.5)
@@ -4175,7 +4339,6 @@ private struct BackgroundStopRingButton: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .onAppear { spinning = true }
     }
 }
 
@@ -4623,25 +4786,36 @@ private struct SessionTodoSpine: View {
     }
 }
 
-/// A step in progress: a dot, breathing (still, with Reduce Motion on).
+/// A step in progress: a dot, a ring going out from it and fading, every 1.6 s (still, with Reduce Motion on). The
+/// ring is the render server's (LayerLoop): the checklist stays on the page for as long as the agent works.
 private struct TodoRunningDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var out = false
 
     var body: some View {
         Circle()
             .fill(Color.accentColor)
             .frame(width: 6, height: 6)
             .overlay {
-                Circle()
-                    .strokeBorder(Color.accentColor, lineWidth: 1)
+                if reduceMotion {
+                    Circle()
+                        .strokeBorder(Color.accentColor, lineWidth: 1)
+                        .frame(width: 14, height: 14)
+                        .opacity(0.4)
+                } else {
+                    LayerLoop { c in
+                        let ring = CAShapeLayer()
+                        ring.frame = CGRect(origin: .zero, size: c.size)
+                        ring.path = UIBezierPath(ovalIn: ring.bounds.insetBy(dx: 0.5, dy: 0.5)).cgPath
+                        ring.fillColor = nil
+                        ring.strokeColor = c.color(c.accent)
+                        ring.lineWidth = 1
+                        ring.opacity = c.moving ? 0 : 0.4
+                        c.host.addSublayer(ring)
+                        c.loop(c.basic("transform.scale", from: 0.55, to: 1.1, duration: 1.6, timing: .easeOut), on: ring, key: "grow", period: 1.6)
+                        c.loop(c.basic("opacity", from: 0.9, to: 0, duration: 1.6, timing: .easeOut), on: ring, key: "fade", period: 1.6)
+                    }
                     .frame(width: 14, height: 14)
-                    .scaleEffect(reduceMotion ? 1 : out ? 1.1 : 0.55)
-                    .opacity(reduceMotion ? 0.4 : out ? 0 : 0.9)
-            }
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) { out = true }
+                }
             }
     }
 }
@@ -4693,6 +4867,36 @@ private struct SessionNearTop: Equatable {
     let fetch: Bool
 }
 
+/// What the conversation's rows act with, handed to them through the environment as the same values for the page's
+/// life. Closures made at each drawing of the page are new values each time, and every row that reads one was drawn
+/// again at every word that streamed in; these stay, and call what the page gave last.
+@MainActor private final class SessionRowActions {
+    var code: SessionCodeActions?
+    var openBackgroundTasks: (String) -> Void = { _ in }
+    var turn: PromptTurnActions?
+    var openURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
+
+    private(set) lazy var backgroundTasks: (String) -> Void = { [weak self] in self?.openBackgroundTasks($0) }
+    private(set) lazy var turnActions = PromptTurnActions(
+        rewind: { [weak self] in self?.turn?.rewind($0, $1, $2) },
+        fork: { [weak self] in self?.turn?.fork($0, $1, $2) }
+    )
+    private(set) lazy var url = OpenURLAction { [weak self] in self?.openURL($0) ?? .systemAction }
+    private var codeGiven: SessionCodeActions?
+    /// `code`, as one value for as long as it is for one session.
+    var codeActions: SessionCodeActions? {
+        guard let code else { return nil }
+        if codeGiven?.sessionID != code.sessionID {
+            codeGiven = SessionCodeActions(
+                sessionID: code.sessionID,
+                runStream: { [weak self] in self?.code?.runStream($0) ?? AsyncThrowingStream { $0.finish() } },
+                sendOutputToChat: { [weak self] in self?.code?.sendOutputToChat($0, $1, $2, $3) }
+            )
+        }
+        return codeGiven
+    }
+}
+
 /// Memoizes reduced transcript steps, O(N) `previousTurns` dates, live reply IDs, and todo steps across non-transcript UI updates.
 @MainActor private final class SessionRenderCache {
     struct Key: Equatable {
@@ -4710,6 +4914,9 @@ private struct SessionNearTop: Equatable {
         let lastRunStatus: Int
         let reqCount: Int
         let lastReqStatus: Int
+        let running: Bool
+        let ckptCount: Int
+        let lastCkptID: String
     }
 
     private struct CachedEntry {
@@ -4717,7 +4924,10 @@ private struct SessionNearTop: Equatable {
         let steps: [Step]
         let previousTurns: [Date?]
         let writing: Set<UInt64>
+        let replies: [UInt64: String]
         let todos: [TodoStepView]
+        let replyEnds: Set<UInt64>
+        let checkpointsByRun: [String: Hermesh_Session_V1_Checkpoint]
     }
 
     private static let maxSharedSessions = 12
@@ -4728,12 +4938,24 @@ private struct SessionNearTop: Equatable {
     private var steps: [Step] = []
     private var previousTurns: [Date?] = []
     private var writing: Set<UInt64> = []
+    private var replies: [UInt64: String] = [:]
     private var todos: [TodoStepView] = []
+    private var replyEnds: Set<UInt64> = []
+    private var checkpointsByRun: [String: Hermesh_Session_V1_Checkpoint] = [:]
 
     func resolve(
         _ proj: Hermesh_Session_V1_SessionProjection?,
-        sessionID: String
-    ) -> (steps: [Step], previousTurns: [Date?], writing: Set<UInt64>, todos: [TodoStepView]) {
+        sessionID: String,
+        running: Bool = false
+    ) -> (
+        steps: [Step],
+        previousTurns: [Date?],
+        writing: Set<UInt64>,
+        replies: [UInt64: String],
+        todos: [TodoStepView],
+        replyEnds: Set<UInt64>,
+        checkpointsByRun: [String: Hermesh_Session_V1_Checkpoint]
+    ) {
         let items = proj?.items ?? []
         let last = items.last
         let prev = items.count >= 2 ? items[items.count - 2] : nil
@@ -4751,10 +4973,13 @@ private struct SessionNearTop: Equatable {
             runCount: proj?.runs.count ?? 0,
             lastRunStatus: proj?.runs.last?.status.rawValue ?? 0,
             reqCount: proj?.requests.count ?? 0,
-            lastReqStatus: proj?.requests.last?.status.rawValue ?? 0
+            lastReqStatus: proj?.requests.last?.status.rawValue ?? 0,
+            running: running,
+            ckptCount: proj?.checkpoints.count ?? 0,
+            lastCkptID: proj?.checkpoints.last?.checkpointID ?? ""
         )
         if key == nextKey {
-            return (steps, previousTurns, writing, todos)
+            return (steps, previousTurns, writing, replies, todos, replyEnds, checkpointsByRun)
         }
         if let shared = Self.sharedEntries[sessionID], shared.key == nextKey {
             if let idx = Self.sharedOrder.firstIndex(of: sessionID), idx + 1 < Self.sharedOrder.count {
@@ -4765,8 +4990,11 @@ private struct SessionNearTop: Equatable {
             steps = shared.steps
             previousTurns = shared.previousTurns
             writing = shared.writing
+            replies = shared.replies
             todos = shared.todos
-            return (steps, previousTurns, writing, todos)
+            replyEnds = shared.replyEnds
+            checkpointsByRun = shared.checkpointsByRun
+            return (steps, previousTurns, writing, replies, todos, replyEnds, checkpointsByRun)
         }
         let builtSteps = groupSteps(sessionTranscript(proj))
         var builtPrev = [Date?](repeating: nil, count: builtSteps.count)
@@ -4778,14 +5006,55 @@ private struct SessionNearTop: Equatable {
             }
         }
         let builtWriting = sessionLiveReplies(proj)
+        let builtReplies = turnReplies(builtSteps, running: running)
         let builtTodos = activeTodoSteps(proj)
+        let isRunning: Bool = switch proj?.session.status {
+        case .preparing?, .running?, .waitingInput?, .queued?: true
+        default: false
+        }
+        var builtEnds: Set<UInt64> = []
+        var lastAgentSeq: UInt64?
+        for step in builtSteps {
+            if case .item(let item) = step {
+                switch item {
+                case .agent(let seq, _, _):
+                    lastAgentSeq = seq
+                case .turnEnd, .turn:
+                    if let last = lastAgentSeq {
+                        builtEnds.insert(last)
+                        lastAgentSeq = nil
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        if !isRunning, let last = lastAgentSeq {
+            builtEnds.insert(last)
+        }
+        var builtCkpts: [String: Hermesh_Session_V1_Checkpoint] = [:]
+        for cp in proj?.checkpoints ?? [] where !cp.runID.isEmpty {
+            builtCkpts[cp.runID] = cp
+        }
         key = nextKey
         steps = builtSteps
         previousTurns = builtPrev
         writing = builtWriting
+        replies = builtReplies
         todos = builtTodos
+        replyEnds = builtEnds
+        checkpointsByRun = builtCkpts
         if !sessionID.isEmpty, !builtSteps.isEmpty {
-            let entry = CachedEntry(key: nextKey, steps: builtSteps, previousTurns: builtPrev, writing: builtWriting, todos: builtTodos)
+            let entry = CachedEntry(
+                key: nextKey,
+                steps: builtSteps,
+                previousTurns: builtPrev,
+                writing: builtWriting,
+                replies: builtReplies,
+                todos: builtTodos,
+                replyEnds: builtEnds,
+                checkpointsByRun: builtCkpts
+            )
             Self.sharedEntries[sessionID] = entry
             if let idx = Self.sharedOrder.firstIndex(of: sessionID) {
                 Self.sharedOrder.remove(at: idx)
@@ -4796,7 +5065,7 @@ private struct SessionNearTop: Equatable {
                 Self.sharedEntries.removeValue(forKey: evict)
             }
         }
-        return (builtSteps, builtPrev, builtWriting, builtTodos)
+        return (builtSteps, builtPrev, builtWriting, builtReplies, builtTodos, builtEnds, builtCkpts)
     }
 }
 

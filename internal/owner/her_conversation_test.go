@@ -617,3 +617,44 @@ func TestHerWaitingConfirmationRequiresItsExactConversation(t *testing.T) {
 	open("", "current-main")
 	before("hw_other_bot hw_explicit_hold")
 }
+
+func TestSetHerAssistantModeDefaultBotUpdatesKeptSnapshot(t *testing.T) {
+	h := &herCalls{
+		herScript: herScript{results: map[string]string{
+			"bots/subscribe": `{"bots":[` + otherBotJSON + `,` + herBotJSON + `]}`,
+			"bots/open":      `{"session_id":"conv-her","snapshot":{"session":{"session_id":"conv-her","title":"Her","permission_mode":"auto"},"last_seq":1,"transcript":{"items":[]}}}`,
+		}},
+		call: map[string]string{"session/op": `{}`},
+	}
+	d, o := scriptedOwner(t, t.TempDir(), &h.herScript)
+	defer d.Close()
+	o.herReach = func(context.Context, string) (herMachine, error) { return h, nil }
+
+	// Seed kept snapshot first via subscribe + open.
+	herFollow(t, o, herSubscribe)
+	herFollow(t, o, herOpenBot("her"))
+
+	if err := o.SetHerAssistantMode(context.Background(), "m_1", "", "bypass-permissions"); err != nil {
+		t.Fatal(err)
+	}
+	// A mode update on a different conversation must not rewrite the retained main.
+	h.results["bots/open"] = `{"session_id":"conv-replacement"}`
+	if err := o.SetHerAssistantMode(context.Background(), "m_1", "", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := (&localService{d: d}).GetHerConversation(context.Background(), &localv1.GetHerConversationRequest{MachineId: "m_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap struct {
+		Session struct {
+			PermissionMode string `json:"permission_mode"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal(res.Snapshot, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Session.PermissionMode != "bypass-permissions" {
+		t.Fatalf("expected kept snapshot permission_mode bypass-permissions, got %q", snap.Session.PermissionMode)
+	}
+}

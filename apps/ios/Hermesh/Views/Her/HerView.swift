@@ -187,52 +187,79 @@ struct HerEnvPlace: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var still
     let machine: HerMachine
+    var dimmed = false
+    @State private var picking = false
     @State private var adding = false
 
     var body: some View {
         let envs = herEnvironments(model.machines)
+        let curLit = model.environmentState(machine).isLit
+        let quiet = dimmed && !picking
         if envs.count > 1 {
             HStack(spacing: 6) {
-                Menu {
-                    Section {
-                        ForEach(envs, id: \.machineID) { e in
-                            Button { go(e.machineID) } label: {
-                                Text(e.machineName)
-                                Text(herEnvironmentDetail(e))
-                                if e.machineID == machine.machineID { Image(systemName: "checkmark") }
-                            }
-                            .accessibilityIdentifier("her-env-\(e.machineName)")
-                        }
-                    }
-                    Button("Add Environment…", systemImage: "plus") { adding = true }
-                        .accessibilityIdentifier("her-env-add")
-                } label: {
-                    HStack(spacing: 5) {
-                        MachineDeviceIcon(machine: machine, size: 13).foregroundStyle(.secondary)
-                        Text(machine.machineName).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
-                        if !herReachable(machine) { Text(verbatim: "· \(String(localized: "Offline"))").foregroundStyle(.tertiary) }
+                Button { picking = true } label: {
+                    HStack(spacing: 6) {
+                        EnvironmentBadge(machine: machine, size: .sm, tiled: false)
+                        Text(machine.machineName)
+                            .foregroundStyle(curLit ? .primary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                     }
                     .font(.footnote.weight(.medium))
                     .padding(.horizontal, 10).frame(height: 32)
-                    // Solid: the conversation scrolls under this row unblurred, and must not read through it.
+                    // Solid at the end; faded once scrolled up so the conversation reads beneath it undisturbed.
                     .background(Color(.secondarySystemBackground), in: Capsule())
                 }
-                .tint(.primary)
+                .buttonStyle(HerEnvPillStyle(quiet: quiet))
                 .accessibilityLabel(Text(verbatim: machine.machineName))
                 .accessibilityHint(Text("Shows Her’s environments"))
                 .accessibilityIdentifier("her-env")
+                .popover(isPresented: $picking, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(envs, id: \.machineID) { e in
+                            EnvironmentPopoverRow(
+                                machine: e,
+                                selected: e.machineID == machine.machineID,
+                                unread: Int(e.her.unread),
+                                identifier: "her-env-\(e.machineName)"
+                            ) {
+                                picking = false
+                                go(e.machineID)
+                            }
+                        }
+                        Divider().padding(.vertical, 4)
+                        Button {
+                            picking = false
+                            adding = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "plus").font(.footnote.weight(.semibold)).frame(width: 14)
+                                Text("Add Environment…").font(.subheadline)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("her-env-add")
+                    }
+                    .padding(.vertical, 6)
+                    .frame(minWidth: 236)
+                    .presentationCompactAdaptation(.popover)
+                }
                 if let e = herUnreadElsewhere(model.machines, excluding: machine.machineID).first {
                     Button { go(e.machineID) } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                        HStack(spacing: 6) {
+                            EnvironmentBadge(machine: e, size: .sm, tiled: false)
                             Text("\(Int(e.her.unread)) unread on \(e.machineName)").lineLimit(1)
                         }
                         .font(.footnote).foregroundStyle(.secondary)
                         .padding(.horizontal, 10).frame(height: 30)
                         .background(Color(.secondarySystemBackground), in: Capsule())
                     }
-                    .tint(.primary)
+                    .buttonStyle(HerEnvPillStyle(quiet: quiet))
                     .accessibilityIdentifier("her-elsewhere")
                 }
                 Spacer(minLength: 0)
@@ -246,6 +273,24 @@ struct HerEnvPlace: View {
     private func go(_ id: String) {
         guard id != machine.machineID else { return }
         withAnimation(still ? nil : .snappy(duration: 0.3)) { model.her.machine = id }
+    }
+}
+
+/// Press feedback without SwiftUI's default label-opacity flash, plus single-layer scroll fade when quiet.
+private struct HerEnvPillStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var still
+    var quiet = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay {
+                Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.08 : 0))
+            }
+            .compositingGroup()
+            .opacity(quiet ? 0.24 : 1)
+            .scaleEffect(configuration.isPressed && !still ? 0.96 : 1)
+            .animation(still ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(still ? nil : .easeOut(duration: 0.2), value: quiet)
     }
 }
 

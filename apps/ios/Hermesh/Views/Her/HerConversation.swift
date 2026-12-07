@@ -108,12 +108,41 @@ struct HerConversation: View {
                           let view = scrollView.view else { return }
                     view.contentOffset.y += now.height - was.height
                 }
-                .onScrollPhaseChange { _, phase in
-                    scrolling = phase == .interacting || phase == .decelerating
-                    animating = phase == .animating
+                .onScrollPhaseChange { oldPhase, newPhase, context in
+                    let active = newPhase == .interacting || newPhase == .decelerating
+                    let wasActive = oldPhase == .interacting || oldPhase == .decelerating
+                    scrolling = active
+                    animating = newPhase == .animating
+                    let g = context.geometry
+                    let d = fromEnd(g)
+                    if active || wasActive {
+                        if d >= 80 { atEnd = false } else if !active { atEnd = true }
+                    } else if oldPhase == .animating && newPhase == .idle && d >= 80 {
+                        atEnd = false
+                    }
+                    if g.containerSize.height > 0 && g.contentSize.height > g.containerSize.height {
+                        if d <= 10 {
+                            far.up = false
+                        } else if d > 20 && (active || wasActive || !atEnd) {
+                            far.up = true
+                        }
+                    } else {
+                        far.up = false
+                    }
                 }
                 .onScrollGeometryChange(for: Bool.self) { fromEnd($0) < 80 } action: { _, end in
-                    if scrolling { atEnd = end }
+                    if userInteracting { atEnd = end }
+                }
+                .onScrollGeometryChange(for: Int.self) { g in
+                    guard g.containerSize.height > 0, g.contentSize.height > g.containerSize.height else { return 0 }
+                    let d = fromEnd(g)
+                    return d > 20 ? 2 : (d <= 10 ? 0 : 1)
+                } action: { was, zone in
+                    if zone == 0 {
+                        far.up = false
+                    } else if zone == 2, userInteracting || !atEnd || (animating && was < 2) {
+                        far.up = true
+                    }
                 }
                 // As it grows, and as less of it shows (the keyboard comes up, or top/bottom bars settle): what was last stays in view,
                 // and if an idle snapshot reload shrank content while scrolled up, keep offset clamped within bounds.
@@ -145,12 +174,13 @@ struct HerConversation: View {
                 // bar's soft edge stays on the box alone and what scrolls under this row is not blurred; and "to the
                 // end", laid out past it, keeps its place over the box.
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !archived && asking == nil && elsewhere { HerEnvPlace(machine: machine) }
+                    if !archived && asking == nil && elsewhere { HerEnvBar(machine: machine, far: far) }
                 }
                 .overlay(alignment: .bottom) {
                     if !archived {
                         HerToEnd(far: far) {
                             atEnd = true
+                            if still { far.up = false }
                             withAnimation(still ? nil : .smooth) { position.scrollTo(edge: .bottom) }
                         }
                     }
@@ -203,6 +233,7 @@ struct HerConversation: View {
             animating = false
             atEnd = true
             far.away = false
+            far.up = false
             scheduleAlign()
         }
         .onChange(of: openedModel) {
@@ -327,10 +358,21 @@ private struct HerScrollFinder: UIViewRepresentable {
     }
 }
 
-/// Whether the conversation is scrolled well up from its end, kept apart from the conversation's own state: the
-/// button back is all that shows it, and all that is drawn again as it changes, while the conversation scrolls.
+/// Whether the conversation is scrolled up from its end (`up`, dimming the environment row so reading is undisturbed)
+/// or well up (`away`, showing the button back), kept apart from the conversation's own state so only those chrome
+/// views redraw while the conversation scrolls.
 @Observable private final class HerFar {
     var away = false
+    var up = false
+}
+
+private struct HerEnvBar: View {
+    let machine: HerMachine
+    let far: HerFar
+
+    var body: some View {
+        HerEnvPlace(machine: machine, dimmed: far.up)
+    }
 }
 
 /// The button back to the end, over what stands at the conversation's bottom.
@@ -665,12 +707,7 @@ struct HerBubble: View {
     @Environment(\.herReplying) private var replying
     @Environment(\.messageMarks) private var marks
     @Environment(\.messageFlash) private var flash
-    /// Where it was last pressed, whether its words are being selected in, and where they are.
-    @State private var press: CGPoint?
-    @State private var selecting = false
-    @State private var textFrame: CGRect = .zero
-    /// Taller than half the page: touch and hold selects in it, with no menu over a shrunk preview of it.
-    @State private var long = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private static let bubbleImageCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -717,13 +754,15 @@ struct HerBubble: View {
             }
             if !text.isEmpty || quotes?.list.isEmpty == false {
                 let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-                let bubble = VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 7) {
                     if let quotes, !quotes.list.isEmpty {
                         QuotedInBubble(quotes: quotes.list, name: quotes.name, show: quotes.show)
                     }
-                    // Very long words show their beginning (herBubbleStart); all of them are on the sheet Select Text opens.
+                    // Very long words show their beginning (herBubbleStart); all of them are on the sheet Show All opens.
                     if let start = herBubbleStart(text) {
+                        let _ = typeSize
                         Text(verbatim: start + "…").lineSpacing(3)
+                            .overlay { SelectableRun(document: plainDocument(start + "…"), whole: false, selecting: selection) }
                         if let replying {
                             Button("Show All", action: replying.select)
                                 .buttonStyle(.plain).font(.subheadline.weight(.semibold)).underline()
@@ -737,19 +776,7 @@ struct HerBubble: View {
                 .foregroundStyle(Palette.bubbleText)
                 .padding(.horizontal, 14).padding(.vertical, 9)
                 .background(Palette.bubble, in: shape)
-                .contentShape(.contextMenuPreview, shape)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { long = isLongMessage($0) }
-                let inPlace = herBubbleStart(text) == nil && !text.isEmpty
-                if selecting {
-                    bubble.selectingOutline(true, inset: 3)
-                } else {
-                    bubble.herMessageActions(copy: text, select: inPlace ? { selecting = true } : nil,
-                                             held: inPlace && long ? { at in
-                                                 press = at
-                                                 selecting = true
-                                             } : nil)
-                        .recordsPress { press = $0 }
-                }
+                .herSwipeToReply()
             }
         }
         .padding(.leading, 48)
@@ -766,59 +793,40 @@ struct HerBubbleQuotes {
 }
 
 extension HerBubble {
-    /// The owner's words: as text, words marked underlined; while selected in, in the system's text view where they are.
-    @ViewBuilder fileprivate var words: some View {
-        if selecting {
-            SelectableRun(document: plainDocument(text, color: .white), whole: true,
-                          press: press.map { CGPoint(x: $0.x - textFrame.minX, y: $0.y - textFrame.minY) } ?? .zero,
-                          selecting: MessageSelecting(press: press, color: .white, tint: .white,
-                                                      reply: replying.map { r in { w, p in r.quote(w, p, false) } },
-                                                      mark: replying.map { r in { w, p in r.quote(w, p, true) } },
-                                                      end: { selecting = false },
-                                                      message: (replying.map { [MessageAction.reply($0.reply)] } ?? []) + [.copy(text)]))
-        } else {
-            Text(markedWords(text, marks: marks, flash: flash)).lineSpacing(3)
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { textFrame = $0 }
-        }
+    /// The owner's words: as text with marked words underlined, and the system's read-only text view over them for native selection.
+    fileprivate var words: some View {
+        let _ = typeSize
+        return Text(markedWords(text, marks: marks, flash: flash)).lineSpacing(3)
+            .overlay { SelectableRun(document: plainDocument(text), whole: true, selecting: selection) }
+    }
+
+    fileprivate var selection: MessageSelecting {
+        MessageSelecting(tint: .white, selectAll: true, fullText: text,
+                         reply: replying.map { r in { w, p in p ? r.quote(w, true, false) : r.reply() } },
+                         mark: replying.map { r in { w, p in r.quote(w, p, true) } })
     }
 }
 
-/// Her's words, in Markdown, in her bubble on the left: selected in where they are, from touch and hold's Select Text.
+/// Her's words, in Markdown, in her bubble on the left: touch and hold selects all of them in place with handles at both ends.
 struct HerWords: View {
     let text: String
     @Environment(\.herReplying) private var replying
-    @State private var press: CGPoint?
-    @State private var selecting = false
-    /// Taller than half the page: touch and hold selects in it, with no menu over a shrunk preview of it.
-    @State private var long = false
 
     var body: some View {
-        let words = MarkdownText(text: text, style: .bubble, selecting: selecting ? selection : nil)
+        MarkdownText(text: text, style: .bubble, selecting: selection)
             .herFill()
             .padding(.horizontal, 14).padding(.vertical, 9)
             .herReply()
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { long = isLongMessage($0) }
-        Group {
-            if selecting {
-                words.selectingOutline(true, inset: 3)
-            } else {
-                words.herMessageActions(copy: text, select: { selecting = true }, held: long ? { at in
-                    press = at
-                    selecting = true
-                } : nil)
-                .recordsPress { press = $0 }
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("her-reply")
-        .herSide()
+            .herSwipeToReply()
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("her-reply")
+            .herSide()
     }
 
     private var selection: MessageSelecting {
-        MessageSelecting(press: press, reply: replying.map { r in { w, p in r.quote(w, p, false) } },
-                         mark: replying.map { r in { w, p in r.quote(w, p, true) } },
-                         end: { selecting = false },
-                         message: (replying.map { [MessageAction.reply($0.reply)] } ?? []) + [.copy(text)])
+        MessageSelecting(selectAll: true, fullText: text,
+                         reply: replying.map { r in { w, p in p ? r.quote(w, true, false) : r.reply() } },
+                         mark: replying.map { r in { w, p in r.quote(w, p, true) } })
     }
 }
 
@@ -838,11 +846,21 @@ extension View {
 
     /// Words that wrap take the whole of Her's side, so her bubbles of more than a line all end on one edge rather
     /// than at each one's longest line; words that fit on a line keep a bubble as wide as they are.
-    func herFill() -> some View {
-        ViewThatFits(in: .horizontal) {
-            self
-            frame(maxWidth: .infinity, alignment: .leading)
-        }
+    func herFill() -> some View { FillWhenWrapping { self } }
+}
+
+/// herFill's layout, of the one copy of the words. Not ViewThatFits between the words and the words made wide: that
+/// keeps two copies of all she said, and measures both at every layout.
+private struct FillWhenWrapping: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let words = subviews.first else { return .zero }
+        let size = words.sizeThatFits(proposal)
+        guard let width = proposal.width, words.sizeThatFits(ProposedViewSize(width: nil, height: proposal.height)).width > width else { return size }
+        return CGSize(width: max(width, size.width), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: proposal)
     }
 }
 
@@ -1097,7 +1115,7 @@ private struct HerFiles: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(f.name)
-                .task(id: f.source) { await chat.loadPicture(f) }
+                .task(id: "\(f.source)\u{0}\(chat.convUp)") { await chat.loadPicture(f) }
             }
             if !others.isEmpty {
                 VStack(spacing: 0) {
@@ -1168,12 +1186,17 @@ private struct HerQuestion: View {
     let text: String
     let options: [String]
     let open: Bool
+    @Environment(\.herReplying) private var replying
     @State private var sending = false
 
     var body: some View {
         let asking = open && !options.isEmpty
         VStack(alignment: .leading, spacing: 0) {
-            MarkdownText(text: text, style: .bubble).herFill().padding(.horizontal, 14).padding(.vertical, 9)
+            MarkdownText(text: text, style: .bubble,
+                         selecting: MessageSelecting(reply: replying.map { r in { w, p in r.quote(w, p, false) } },
+                                                     mark: replying.map { r in { w, p in r.quote(w, p, true) } },
+                                                     message: (replying.map { [MessageAction.reply($0.reply)] } ?? []) + [.copy(text)]))
+                .herFill().padding(.horizontal, 14).padding(.vertical, 9)
             if asking {
                 VStack(spacing: 0) {
                     ForEach(options, id: \.self) { label in
@@ -1195,7 +1218,7 @@ private struct HerQuestion: View {
         }
         .frame(maxWidth: asking ? .infinity : nil, alignment: .leading)
         .herReply()
-        .herMessageActions(copy: text)
+        .herSwipeToReply()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("her-question")
         .herSide()

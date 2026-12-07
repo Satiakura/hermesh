@@ -1,6 +1,7 @@
 package herlink
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -217,46 +218,46 @@ func TestStartNamesHerConversation(t *testing.T) {
 
 func TestDescribe(t *testing.T) {
 	l := testLink(t)
-	summary, rule := l.Describe(nil, "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix the test","agent":"codex"}`))
+	summary, rule := l.Describe(context.Background(), "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix the test","agent":"codex"}`))
 	if summary != "Start Codex in mini/app\n\nfix the test" || !slices.Equal(rule, []string{"mesh", "mini/app"}) {
 		t.Errorf("start: %q %v", summary, rule)
 	}
 	// When agent is omitted and project_list has not run, Describe does not falsely claim Claude Code.
-	summary, rule = l.Describe(nil, "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix the test"}`))
+	summary, rule = l.Describe(context.Background(), "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix the test"}`))
 	if summary != "Start a coding agent in mini/app\n\nfix the test" || !slices.Equal(rule, []string{"mesh", "mini/app"}) {
 		t.Errorf("start without agent: %q %v", summary, rule)
 	}
 	// Once project_list reported the project's available agents, Describe names the project's default agent.
 	l.rememberProjects([]byte(`{"ok":true,"projects":[{"project":"mini/app","project_id":"app","agents":[{"name":"codex"}]}]}`))
-	summary, _ = l.Describe(nil, "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix the test"}`))
+	summary, _ = l.Describe(context.Background(), "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix the test"}`))
 	if summary != "Start Codex in mini/app\n\nfix the test" {
 		t.Errorf("start with cached project agent: %q", summary)
 	}
 	// A session she did not start: no rule, so it is asked each time.
-	summary, rule = l.Describe(nil, "b", "session_send", json.RawMessage(`{"session_id":"s_other","message":"hello"}`))
+	summary, rule = l.Describe(context.Background(), "b", "session_send", json.RawMessage(`{"session_id":"s_other","message":"hello"}`))
 	if summary != "Write to session s_other\n\nhello" || rule != nil {
 		t.Errorf("unknown session: %q %v", summary, rule)
 	}
 	l.remember(json.RawMessage(`{"project":"mini/app"}`), []byte(`{"ok":true,"session":{"session_id":"s_mine","title":"Fix the test","agent":"codex"}}`), "")
-	summary, rule = l.Describe(nil, "b", "session_send", json.RawMessage(`{"session_id":"s_mine","message":"hello"}`))
+	summary, rule = l.Describe(context.Background(), "b", "session_send", json.RawMessage(`{"session_id":"s_mine","message":"hello"}`))
 	if summary != "Write to \"Fix the test\" (Codex, mini/app)\n\nhello" || !slices.Equal(rule, []string{"mesh", "mini/app"}) {
 		t.Errorf("her session: %q %v", summary, rule)
 	}
-	summary, _ = l.Describe(nil, "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix overlap","files":["/her/bots/b/files/uploads/shot.png"]}`))
+	summary, _ = l.Describe(context.Background(), "b", "session_start", json.RawMessage(`{"project":"mini/app","prompt":"fix overlap","files":["/her/bots/b/files/uploads/shot.png"]}`))
 	if summary != "Start Codex in mini/app\n\nfix overlap\n\nFiles: shot.png" {
 		t.Errorf("start with files: %q", summary)
 	}
-	summary, _ = l.Describe(nil, "b", "session_send", json.RawMessage(`{"session_id":"s_mine","message":"more","files":["/x/a.png","/x/b.log"]}`))
+	summary, _ = l.Describe(context.Background(), "b", "session_send", json.RawMessage(`{"session_id":"s_mine","message":"more","files":["/x/a.png","/x/b.log"]}`))
 	if summary != "Write to \"Fix the test\" (Codex, mini/app)\n\nmore\n\nFiles: a.png, b.log" {
 		t.Errorf("send with files: %q", summary)
 	}
-	summary, _ = l.Describe(nil, "b", "session_answer", json.RawMessage(`{"session_id":"s_mine","choose":["main"]}`))
+	summary, _ = l.Describe(context.Background(), "b", "session_answer", json.RawMessage(`{"session_id":"s_mine","choose":["main"]}`))
 	if summary != "Answer the question in \"Fix the test\" (Codex, mini/app)\n\nmain" {
 		t.Errorf("answer: %q", summary)
 	}
 	// What it remembers is kept across starts.
 	again := New(machine.HerLinkConfig{DataDir: l.cfg.DataDir}).(*Link)
-	if _, rule := again.Describe(nil, "b", "session_send", json.RawMessage(`{"session_id":"s_mine","message":"x"}`)); rule == nil {
+	if _, rule := again.Describe(context.Background(), "b", "session_send", json.RawMessage(`{"session_id":"s_mine","message":"x"}`)); rule == nil {
 		t.Error("the session was forgotten")
 	}
 }
@@ -413,15 +414,12 @@ func TestEnvironmentFormattingAndOfflinePreservation(t *testing.T) {
 	env0 := l.Group().Environment
 	for _, want := range []string{
 		"- studio-m3 (macos, this computer): agents [codex, antigravity]; projects [studio-m3/nebula-pay (worktree), studio-m3/homebook (in_place, git), studio-m3/ops-playbook (in_place)]",
-		"`mesh` tools",
-		"`session_start`",
+		"`mesh` group",
+		"`tool_search`",
 	} {
 		if !strings.Contains(env0, want) {
 			t.Fatalf("local environment lacks %q:\n%s", want, env0)
 		}
-	}
-	if strings.Contains(env0, "tool_search") {
-		t.Fatalf("local environment should not direct Her to tool_search for resident mesh tools:\n%s", env0)
 	}
 
 	// Seeing a remote machine via project_list adds it and persists across restarts.
@@ -637,46 +635,23 @@ func TestObservationToolsSchemaArgumentsAndTruncation(t *testing.T) {
 		}
 	}
 
-	// session_events maps compact=true alongside session_id.
+	// session_events maps compact, turn, seq and kind cleanly alongside session_id.
 	eventsTool, _ := find("session_events")
-	args, err = l.arguments(eventsTool, "Bot 1", "", "c5", json.RawMessage(`{"session_id":"s_123","compact":true,"limit":30}`))
+	args, err = l.arguments(eventsTool, "Bot 1", "", "c5", json.RawMessage(`{"session_id":"s_123","compact":true,"turn":2,"kind":"errors","limit":30}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	got = strings.Join(args, " ")
-	for _, want := range []string{"session events", "--compact=true", "--limit=30", "-- s_123"} {
+	for _, want := range []string{"session events", "--compact=true", "--turn=2", "--kind=errors", "--limit=30", "-- s_123"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("session_events args %q lack %q", got, want)
 		}
 	}
-
-	// truncateSessionListResults leaves <=300 rune results byte-identical and truncates >300 rune UTF-8 results.
-	shortDoc := []byte(`{"ok":true,"sessions":[{"session_id":"s_1","result":"short conclusion"}]}`)
-	if out := truncateSessionListResults(shortDoc, 300); string(out) != string(shortDoc) {
-		t.Fatalf("short doc should remain byte-identical, got %s", out)
-	}
-	longResult := strings.Repeat("排查结论", 80) + "TAIL_MARKER"
-	rawLong, _ := json.Marshal(map[string]any{
-		"ok": true,
-		"sessions": []map[string]any{
-			{"session_id": "s_long", "result": longResult},
-			{"session_id": "s_short", "result": "unchanged"},
-		},
-	})
-	trimmed := truncateSessionListResults(rawLong, 300)
-	var parsed struct {
-		Sessions []struct {
-			SessionID string `json:"session_id"`
-			Result    string `json:"result"`
-		} `json:"sessions"`
-	}
-	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+	args, err = l.arguments(eventsTool, "Bot 1", "", "c6", json.RawMessage(`{"session_id":"s_123","seq":14}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(parsed.Sessions[0].Result, "TAIL_MARKER") || !strings.HasSuffix(parsed.Sessions[0].Result, "… (truncated; call session_get for full result)") {
-		t.Fatalf("unexpected truncated result: %q", parsed.Sessions[0].Result)
-	}
-	if parsed.Sessions[1].Result != "unchanged" {
-		t.Fatalf("short sibling session was altered: %q", parsed.Sessions[1].Result)
+	if got := strings.Join(args, " "); !strings.Contains(got, "--seq=14") {
+		t.Errorf("session_events seq arg: %q", got)
 	}
 }

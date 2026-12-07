@@ -57,6 +57,7 @@ private func kind(_ it: TranscriptItem) -> String {
     case .message: "message"
     case .modelSwitch: "modelSwitch"
     case .workspace: "workspace"
+    case .migration: "migration"
     }
 }
 
@@ -264,6 +265,8 @@ private func kind(_ it: TranscriptItem) -> String {
         ["0", "999", "1千", "1.5千", "9.9千", "1万", "1万", "10万", "41.2万", "180万", "1000万", "9999.9万", "1億", "10億", "1兆", "18446744.1兆"])
     #expect(counts.map { tokensText($0, language: "ko-KR") } ==
         ["0", "999", "1,000", "1,500", "9,949", "9,950", "1만", "10만", "41.2만", "180만", "1000만", "9999.9만", "1억", "10억", "1조", "18446744.1조"])
+    #expect([999, 1_500, 412_345, 999_999, 1_000_000, 1_800_000, 999_950_000, 1_500_000_000, 999_950_000_000, 1_200_000_000_000].map { tokensText($0, language: "de-DE") } ==
+        ["999", "1K", "412K", "999K", "1 Mio.", "1,8 Mio.", "1 Mrd.", "1,5 Mrd.", "1 Bio.", "1,2 Bio."])
     #expect([412_345, 1_800_000, 1_250_000, 1_000_000, 12].map { tokensText($0, language: "en") } == ["412K", "1.8M", "1.2M", "1M", "12"])
     let large: [UInt64] = [999_949_999, 999_950_000, 1_000_000_000, 1_500_000_000, 999_949_999_999, 999_950_000_000, 1_200_000_000_000, .max]
     #expect(large.map { tokensText($0, language: "en") } == ["999.9M", "1B", "1B", "1.5B", "999.9B", "1T", "1.2T", "18446744.1T"])
@@ -300,6 +303,54 @@ private func kind(_ it: TranscriptItem) -> String {
     f.kind = .unknown
     f.hint = "check the logs"
     #expect(failureAdvice(f) == "check the logs")
+
+    let dirtyProj: Hermesh_Session_V1_SessionProjection = .with {
+        $0.runs = [.with { $0.runID = "r2"; $0.ordinal = 2; $0.status = .failed }]
+        $0.items = [
+            item(1, "r2", .workspace) {
+                $0.status = "failed"
+                $0.text = "/repo has uncommitted changes; commit or stash them before switching to main"
+                $0.workspace = .with {
+                    $0.mode = .inPlace
+                    $0.action = .switch
+                    $0.branch = "main"
+                    $0.previousBranch = "fix/permission-mode-memory"
+                }
+            },
+        ]
+    }
+    let dirtySw = failedWorkspaceSwitch(dirtyProj)
+    #expect(dirtySw == FailedWorkspaceSwitch(currentBranch: "fix/permission-mode-memory", targetBranch: "main", busy: false))
+    if let dirtySw {
+        let copy = workspaceSwitchFailureCopy(dirtySw)
+        #expect(copy.headline == "Couldn’t switch to main")
+        #expect(copy.hint.contains("uncommitted changes"))
+        #expect(copy.stayLabel == "Continue on fix/permission-mode-memory")
+    }
+
+    let busyProj: Hermesh_Session_V1_SessionProjection = .with {
+        $0.runs = [.with { $0.runID = "r2"; $0.ordinal = 2; $0.status = .failed }]
+        $0.items = [
+            item(1, "r2", .workspace) {
+                $0.status = "failed"
+                $0.text = #"session "手机权限授权逻辑" is waiting for input in /repo now; finish or stop it before switching branches"#
+                $0.workspace = .with {
+                    $0.mode = .inPlace
+                    $0.action = .switch
+                    $0.branch = "main"
+                    $0.previousBranch = "fix/permission-mode-memory"
+                }
+            },
+        ]
+    }
+    let busySw = failedWorkspaceSwitch(busyProj)
+    #expect(busySw == FailedWorkspaceSwitch(currentBranch: "fix/permission-mode-memory", targetBranch: "main", busy: true))
+    if let busySw {
+        let copy = workspaceSwitchFailureCopy(busySw)
+        #expect(copy.headline == "Couldn’t switch to main")
+        #expect(copy.hint.contains("Another session is currently using this folder"))
+        #expect(copy.stayLabel.isEmpty)
+    }
 }
 
 @Test func transcriptShowsMessagesWithTheOwnersAgentsAndAskers() {
@@ -813,4 +864,51 @@ private func kind(_ it: TranscriptItem) -> String {
     #expect(switchEndpointLabel(switches[0].to, crossProvider: false) == "Opus 4.6")
     #expect(switchEndpointLabel(switches[1].from, crossProvider: true) == "Claude Code · Opus 4.6")
     #expect(switchEndpointLabel(switches[1].to, crossProvider: true) == "Codex · gpt-5.4")
+}
+
+@Test func turnRepliesJoinsTurnProseAtTurnEnd() {
+    var shell = ToolCall()
+    shell.callID = "c1"
+    shell.kind = "shell"
+    shell.summary = "ls"
+    let steps = groupSteps([
+        .turn(seq: 1, turn: 1, at: nil),
+        .agent(seq: 2, text: "first part\n"),
+        .tool(ToolItem(seq: 3, call: shell, result: nil, running: false)),
+        .agent(seq: 4, text: "  indented final"),
+        .tool(ToolItem(seq: 5, call: shell, result: nil, running: false)),
+        .turn(seq: 6, turn: 2, at: nil),
+        .agent(seq: 7, text: "next turn start"),
+        .tool(ToolItem(seq: 8, call: shell, result: nil, running: false)),
+        .agent(seq: 9, text: "next turn end"),
+    ])
+    #expect(turnReplies(steps, running: true) == [4: "first part\n\n  indented final"])
+    #expect(turnReplies(steps, running: false) == [
+        4: "first part\n\n  indented final",
+        9: "next turn start\n\nnext turn end",
+    ])
+}
+
+@Test func sessionTranscriptEmitsEnvironmentMigrationRow() {
+    var proj = Hermesh_Session_V1_SessionProjection()
+    proj.items = [
+        .with {
+            $0.itemID = "mig-item-1"
+            $0.seq = 2
+            $0.kind = .environmentMigration
+            $0.migration = .with {
+                $0.fromMachineName = "Mac mini"
+                $0.toMachineName = "Linux Studio"
+                $0.fromAgent = "claude"
+                $0.toAgent = "codex"
+            }
+        }
+    ]
+    let rows = sessionTranscript(proj)
+    #expect(rows.map(kind) == ["migration"])
+    if case .migration(let mig) = rows.first {
+        #expect(mig.itemID == "mig-item-1")
+        #expect(mig.info.fromMachineName == "Mac mini")
+        #expect(mig.info.toMachineName == "Linux Studio")
+    }
 }

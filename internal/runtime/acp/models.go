@@ -52,6 +52,7 @@ var (
 		"OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "DASHSCOPE_BASE_URL",
 		"GOOSE_PROVIDER", "GOOSE_MODEL",
 		"COPILOT_PROVIDER_TYPE", "COPILOT_PROVIDER_BASE_URL",
+		"MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MAVIS_REGION",
 	}
 	acpSecretVars = []string{
 		"GEMINI_API_KEY", "GOOGLE_API_KEY",
@@ -59,6 +60,7 @@ var (
 		"DASHSCOPE_API_KEY", "QWEN_API_KEY",
 		"KIMI_API_KEY", "MOONSHOT_API_KEY",
 		"DEEPSEEK_API_KEY", "XAI_API_KEY",
+		"MCODE_PROVIDER_API_KEY", "MINIMAX_API_KEY",
 		"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN",
 		"COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY",
 		"AUGMENT_SESSION_AUTH",
@@ -99,6 +101,7 @@ func modelContext(bin string, env []string) string {
 type modelChoice struct {
 	Value   string        `json:"value"`
 	Name    string        `json:"name"`
+	Group   string        `json:"group"`
 	Options []modelChoice `json:"options"`
 }
 
@@ -111,17 +114,46 @@ type configOption struct {
 }
 
 func (o configOption) values() []modelChoice {
-	var out []modelChoice
-	var walk func([]modelChoice)
-	walk = func(cs []modelChoice) {
+	type entry struct {
+		choice modelChoice
+		group  string
+	}
+	var raw []entry
+	var walk func([]modelChoice, string)
+	walk = func(cs []modelChoice, group string) {
 		for _, c := range cs {
-			if c.Value != "" && !slices.ContainsFunc(out, func(x modelChoice) bool { return x.Value == c.Value }) {
-				out = append(out, c)
+			if c.Value != "" && !slices.ContainsFunc(raw, func(x entry) bool { return x.choice.Value == c.Value }) {
+				raw = append(raw, entry{choice: c, group: group})
 			}
-			walk(c.Options)
+			nextGroup := group
+			if len(c.Options) > 0 {
+				if c.Name != "" {
+					nextGroup = c.Name
+				} else if c.Group != "" {
+					nextGroup = c.Group
+				}
+			}
+			walk(c.Options, nextGroup)
 		}
 	}
-	walk(o.Options)
+	walk(o.Options, "")
+	groupsByName := map[string]map[string]bool{}
+	for _, e := range raw {
+		if e.choice.Name != "" && e.group != "" {
+			if groupsByName[e.choice.Name] == nil {
+				groupsByName[e.choice.Name] = map[string]bool{}
+			}
+			groupsByName[e.choice.Name][e.group] = true
+		}
+	}
+	out := make([]modelChoice, len(raw))
+	for i, e := range raw {
+		c := e.choice
+		if c.Name != "" && len(groupsByName[c.Name]) > 1 && e.group != "" {
+			c.Name = c.Name + " · " + e.group
+		}
+		out[i] = c
+	}
 	return out
 }
 
@@ -272,6 +304,11 @@ func (p *Provider) learn(key string, o sessionOptions, initial bool) {
 	}
 	if !initial {
 		own = old.own
+		if own.Model != "" && !slices.ContainsFunc(models, func(x runtime.Model) bool { return x.ID == own.Model }) {
+			if k := slices.IndexFunc(old.models, func(x runtime.Model) bool { return x.ID == own.Model }); k >= 0 {
+				models = append([]runtime.Model{old.models[k]}, models...)
+			}
+		}
 	}
 	p.list = &modelList{context: key, models: models, own: own, state: runtime.ModelsKnown, at: time.Now(), seen: seen}
 }

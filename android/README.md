@@ -86,6 +86,9 @@ In Her, use **Add attachment** to choose photos or files and review them
 before sending. You can queue attachments offline in a conversation this
 device has already verified. The message stays assigned to that conversation
 after restart, even if the assistant has since opened a different main chat.
+Queued messages are delivered in order within each conversation. A held message
+does not block other conversations. If the destination no longer exists or
+sharing was refused, review and discard the held message from the outbox.
 Quoted replies need a live connection to verify the quoted text.
 On a compatible host, **Her environment → Clear conversation** previews the
 idle main chat. Confirm to move that chat and its own attachments into Her's

@@ -40,6 +40,8 @@ type Proc struct {
 	err     error
 
 	tree      *tracked      // descendants, wherever they moved
+	cg        *cgroupScope  // Linux transient systemd scope, when active
+	env       []string      // subprocess environment (for systemctl --user)
 	linesDone chan struct{} // Lines reached the end of stdout
 	lastOut   atomic.Int64  // unix nanos of the last stdout line
 	scanMu    sync.Mutex
@@ -49,6 +51,9 @@ type Proc struct {
 	diagErrSeq uint64
 	diagErrSet bool
 	diagStderr string
+
+	claimedMu sync.Mutex
+	claimed   map[int]int64
 }
 
 // useSpawn selects posix_spawn where supported (tests force os/exec, the
@@ -71,7 +76,8 @@ func startProc(bin string, args []string, dir string, env []string) (*Proc, erro
 		}
 		mSpawnFallback.Inc()
 	}
-	cmd := exec.Command(bin, args...)
+	runBin, runArgs, cg := wrapCgroup(bin, args, dir, env)
+	cmd := exec.Command(runBin, runArgs...)
 	cmd.Dir = dir
 	cmd.Env = env
 	setGroup(cmd)
@@ -86,7 +92,7 @@ func startProc(bin string, args []string, dir string, env []string) (*Proc, erro
 		return nil, err
 	}
 	cmd.Stdout = outW
-	p := &Proc{stdin: stdin, stdout: outR, stderr: newRing(64 << 10), done: make(chan struct{}), linesDone: make(chan struct{})}
+	p := &Proc{stdin: stdin, stdout: outR, stderr: newRing(64 << 10), cg: cg, env: env, done: make(chan struct{}), linesDone: make(chan struct{})}
 	cmd.Stderr = p.stderr
 	cmd.WaitDelay = drainGrace // bounds the stderr copy
 	start := time.Now()
@@ -289,7 +295,10 @@ func evictSpawnSlot(target *spawnSlot) {
 // process group, lets stderr (waitStderr) and the stdout reader reach the
 // end within drainGrace, then closes stdout.
 func (p *Proc) afterExit(waitStderr func(), stdout io.Closer) {
+	p.tree.snapshotNow()
+	_ = p.cg.oomKilled(p.pid, p.env, true)
 	killGroup(p.pid)
+	p.cg.cleanup(p.pid, p.env)
 	p.tree.stop() // descendants in groups of their own (agents' tools)
 	releaseGroup(p.pid)
 	if waitStderr != nil {
@@ -430,8 +439,8 @@ func (p *Proc) SampleLiveness() (time.Time, uint64, bool) {
 }
 
 // SnapshotBaseline records the agent's current descendant processes as its
-// standing baseline (e.g. MCP stdio servers or detached daemons) so
-// HasActiveDescendants only reports newly-spawned tool commands.
+// standing sidecar baseline (e.g. MCP stdio servers or language servers) so
+// both foreground checks and task process monitors ignore them.
 func (p *Proc) SnapshotBaseline() {
 	if p == nil || p.tree == nil {
 		return
@@ -442,6 +451,35 @@ func (p *Proc) SnapshotBaseline() {
 	default:
 	}
 	p.tree.snapshotBaseline()
+}
+
+// SnapshotDaemonBaseline excludes currently alive non-sidecar descendants from
+// foreground turn checks (HasActiveDescendants / Diagnose) while keeping them
+// visible to LiveTaskDescendants so daemon crashes/exits are still detected.
+func (p *Proc) SnapshotDaemonBaseline() {
+	if p == nil || p.tree == nil {
+		return
+	}
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	p.tree.snapshotDaemonBaseline()
+}
+
+// LiveTaskDescendants returns all currently alive non-sidecar descendant
+// processes of the agent (both COMMAND and DAEMON tasks).
+func (p *Proc) LiveTaskDescendants() []TaskDescendant {
+	if p == nil || p.tree == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return nil
+	default:
+	}
+	return p.tree.liveTaskDescendants()
 }
 
 // HasActiveDescendants reports whether the agent process currently has any
@@ -548,17 +586,36 @@ func clip(s string, n int) string {
 	return s
 }
 
+// OOMKilled reports whether the Linux cgroup memory guardrail killed a process
+// inside this Proc's scope.
+func (p *Proc) OOMKilled() bool {
+	if p == nil || p.cg == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return p.cg.oomKilled(0, p.env, true)
+	default:
+		return p.cg.oomKilled(p.pid, p.env, false)
+	}
+}
+
 // Stop closes stdin, then terminates the process group: SIGTERM, wait,
 // SIGKILL, and a few extra sweeps for stragglers.
 func (p *Proc) Stop(grace time.Duration) {
+	p.cg.markStopping()
 	p.writeMu.Lock()
 	p.stdin.Close()
 	p.writeMu.Unlock()
 	select {
 	case <-p.done:
+		return
 	case <-time.After(grace):
 	}
+	p.tree.snapshotNow()
 	KillGroup(p.Pgid())
+	p.cg.cleanup(p.pid, p.env)
+	p.tree.stop()
 	<-p.done
 }
 
@@ -666,8 +723,6 @@ func LookPath(bin string, path string, extra ...string) string {
 	}
 	return ""
 }
-
-var errNotRunning = errors.New("provider process is not running")
 
 // mSpawn is the time to create an agent process (with os/exec this grows
 // under concurrency: Go serializes forks process-wide).

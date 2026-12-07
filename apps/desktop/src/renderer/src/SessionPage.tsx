@@ -61,7 +61,6 @@ import {
   queuedRunsOf,
   queuedRunText,
   reasoningOf,
-  replyEnds,
   sessionFailure,
   sessionFocusText,
   sessionLiveReplies,
@@ -70,6 +69,7 @@ import {
   liveReasoningText,
   sessionTranscript,
   statusTitle,
+  turnReplies,
   updatedDate,
   windowTodoSteps,
   type IndexedTodoStep,
@@ -86,10 +86,12 @@ import { keys, ownKeys } from "./platform";
 import { openRemoteDesktop } from "./screen/ScreenPanel";
 import { canShowRemoteDesktopInMenu } from "./screenModel";
 import { TitleInput, archive, archiveMenuLabel, canArchive, confirmDelete, grantLabel, togglePin, unarchive } from "./Sidebar";
+import { abandonableMigrationId, continueOnMenuEntry, isMigrationActivePhase, migrationDropBadgeText, migrationShortReasonText, preflightForDesktop } from "./migration";
 import { errorText, useStore, type RewindTurnChoice } from "./store";
 import { importAgent, importsFrom, useImportables, waiting } from "./importJobs";
 import { Background, BackgroundLine, openBackground } from "./session/Background";
 import { ChatFrame, Failed, PromptNote, QuoteShow, Row, Stale, Unread, UserBubble, rowHeights, rowsOf, type ChatRow } from "./session/Chat";
+import { MigrationBanner, PendingMigrationBanner } from "./session/MigrationBanner";
 import { addQuote, flashWords, MarkedWords, QuotesTray, SelectionPill, sendsAlone, type Quote } from "./quoting";
 import type { VirtualRows } from "./session/useVirtualRows";
 import { keepAttachmentBlob } from "./session/attachments";
@@ -122,7 +124,6 @@ import {
   pendingCheckoutBranch,
   remember,
   rememberBranch,
-  rememberEffort,
   rememberHer,
   rememberMode,
   rememberSelection,
@@ -147,7 +148,10 @@ import { FilesHomeContext, type FilesHome } from "./session/files/files";
 import { preloadCodeView } from "./session/files/FileView";
 import { SidePanel } from "./session/files/SidePanel";
 import { panelOf, setOpen as setPanelOpen, usePanelOpen } from "./session/files/panel";
+import type { PermissionMode } from "@hermesh/her-protocol";
 import { environments } from "./her/environments";
+import { noteHerMode, peekHerMode } from "./her/connection";
+import { keptFrom } from "./her/kept";
 import { AgentEmptyAsk, Aurora, BothEmptyAsk, hasRememberedWho, HerAsk, herMachine, nextWhoForKey, Presence, rememberedWho, rememberHerMachine, rememberWho, type Who } from "./session/Presence";
 import { markHerSwitchHintSeen, recordHerSwitchHintIgnoredSend, recordHerSwitchHintShown, shouldShowHerSwitchHint } from "./session/herSwitchHint";
 import "./session/composer.css";
@@ -171,6 +175,47 @@ function herSelection(providers: ProviderInstance[] = [], machineId = "", prev?:
 function isDefaultHerSelection(her: ProviderInstance, sel: ModelSelection): boolean {
   const def = defaultModelSelectionFor(her);
   return sel.model === def.model && (reasoningOf([her], sel)?.value ?? "") === (reasoningOf([her], def)?.value ?? "");
+}
+
+function runtimeModeFromHerPermission(mode?: string): RuntimeMode | undefined {
+  switch (mode) {
+    case "manual":
+      return RuntimeMode.SUPERVISED;
+    case "accept-edits":
+      return RuntimeMode.AUTO_EDITS;
+    case "auto":
+      return RuntimeMode.AUTO;
+    case "bypass-permissions":
+      return RuntimeMode.FULL_ACCESS;
+    default:
+      return undefined;
+  }
+}
+
+function herPermissionFromRuntimeMode(rm: RuntimeMode): PermissionMode | undefined {
+  switch (rm) {
+    case RuntimeMode.SUPERVISED:
+      return "manual";
+    case RuntimeMode.AUTO_EDITS:
+      return "accept-edits";
+    case RuntimeMode.AUTO:
+      return "auto";
+    case RuntimeMode.FULL_ACCESS:
+      return "bypass-permissions";
+    default:
+      return undefined;
+  }
+}
+
+function herProviderPermissionMode(providers: ProviderInstance[]): RuntimeMode | undefined {
+  const her = providers.find((p) => p.instanceId === HER);
+  const opt = her?.workspaceOptions.find((o) => o.id === "permission_mode");
+  const val = opt?.currentValue?.kind.case === "stringValue" ? opt.currentValue.kind.value : undefined;
+  return runtimeModeFromHerPermission(val);
+}
+
+function herInitialMode(machineId: string, providers: ProviderInstance[] = []): RuntimeMode {
+  return runtimeModeFromHerPermission(peekHerMode(machineId).mode) ?? herProviderPermissionMode(providers) ?? RuntimeMode.AUTO;
 }
 
 /** An agent for a new session on the machine: an explicitly asked provider first, else as last time in this project or on this machine, else the one already chosen, else Claude, Codex, Gemini, or the first that works. */
@@ -337,6 +382,8 @@ export function SessionPage() {
   const [managingRunId, setManagingRunId] = useState<string>("");
   const [retryingTurn, setRetryingTurn] = useState<boolean>(false);
   const [moreMenu, setMoreMenu] = useState<{ anchor: HTMLElement; keyboard: boolean } | null>(null);
+  const [envMenu, setEnvMenu] = useState<{ anchor: HTMLElement; keyboard: boolean } | null>(null);
+  const [abandoningMove, setAbandoningMove] = useState(false);
   useEffect(() => {
     setEditingRunId("");
     setEditingText("");
@@ -361,6 +408,8 @@ export function SessionPage() {
   const pendingAgentRef = useRef<string | undefined>(undefined);
   const [herTipVisible, setHerTipVisible] = useState(false);
   const herTipShownVisitRef = useRef(false);
+  const userPickedHerModeRef = useRef(false);
+  const herModeSyncRef = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
     herTipShownVisitRef.current = false;
     setHerTipVisible(false);
@@ -424,9 +473,10 @@ export function SessionPage() {
     const knownProviders = targetMid === providersMachineId && providers.length > 0 ? providers : (lastProviders(targetMid)?.providers ?? []);
     if (her) {
       if (explicitHer) rememberWho("her");
+      userPickedHerModeRef.current = false;
       setProjectId(SCRATCH_PROJECT);
       setPlace({ worktree: false, base: "", on: "", fromRemote: false });
-      setRuntimeMode(RuntimeMode.AUTO);
+      setRuntimeMode(herInitialMode(her.machineId, knownProviders));
       setModelSel(herSelection(knownProviders, her.machineId));
     } else {
       if (hasExplicitAgentTarget) {
@@ -461,10 +511,13 @@ export function SessionPage() {
     userPickedWhoRef.current = true;
     rememberHerMachine(mid);
     if (mid === effectiveMachineId) return;
+    userPickedHerModeRef.current = false;
     setMachineId(mid);
     setProjectId(SCRATCH_PROJECT);
     setPlace({ worktree: false, base: "", on: "", fromRemote: false });
-    setModelSel(herSelection([], mid));
+    const knownProviders = lastProviders(mid)?.providers ?? [];
+    setRuntimeMode(herInitialMode(mid, knownProviders));
+    setModelSel(herSelection(knownProviders, mid));
   };
 
   // Who a new session goes to (docs/her-conversations.md §3.1): Her while her model is chosen, else an agent. Her is
@@ -475,10 +528,13 @@ export function SessionPage() {
   const hasSelectedHerEnv = herEnvs.some((m) => m.machineId === machineId);
   useEffect(() => {
     if (activeSessionId || who !== "her" || !herAt || hasSelectedHerEnv) return;
+    userPickedHerModeRef.current = false;
     setMachineId(herAt.machineId);
     setProjectId(SCRATCH_PROJECT);
     setPlace({ worktree: false, base: "", on: "", fromRemote: false });
-    setModelSel(herSelection([], herAt.machineId));
+    const knownProviders = lastProviders(herAt.machineId)?.providers ?? [];
+    setRuntimeMode(herInitialMode(herAt.machineId, knownProviders));
+    setModelSel(herSelection(knownProviders, herAt.machineId));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId, who, herAt?.machineId, hasSelectedHerEnv]);
   // The headline rises once the owner switched, not as the page opens.
@@ -492,11 +548,13 @@ export function SessionPage() {
     if (next === "her") {
       markHerSwitchHintSeen();
       setHerTipVisible(false);
+      userPickedHerModeRef.current = false;
+      const knownProviders = herAt!.machineId === effectiveMachineId ? providers : (lastProviders(herAt!.machineId)?.providers ?? []);
       setMachineId(herAt!.machineId);
       setProjectId(SCRATCH_PROJECT);
       setPlace({ worktree: false, base: "", on: "", fromRemote: false });
-      setRuntimeMode(RuntimeMode.AUTO);
-      setModelSel(herSelection(herAt!.machineId === effectiveMachineId ? providers : [], herAt!.machineId));
+      setRuntimeMode(herInitialMode(herAt!.machineId, knownProviders));
+      setModelSel(herSelection(knownProviders, herAt!.machineId));
       return;
     }
     const last = remembered();
@@ -545,6 +603,8 @@ export function SessionPage() {
       ((listedSession.progress?.lastEventSeq ?? 0n) === (projSession.progress?.lastEventSeq ?? 0n) &&
         updatedDate(listedSession) > updatedDate(projSession)));
   const currentSession = projSession ? (listedAhead ? listedSession : projSession) : listedSession;
+  const isHerSession =
+    currentSession?.agent === HER || currentSession?.modelSelection?.instanceId === HER;
   const effectiveMachineId = activeSessionId ? currentSession?.machineId ?? machineId : machineId;
   const effectiveProjectId = activeSessionId ? currentSession?.projectId ?? projectId : projectId;
   const targetMachine = st.machines.find((m) => m.machineId === effectiveMachineId);
@@ -620,6 +680,13 @@ export function SessionPage() {
         setMaxCeiling(res.maxRuntimeMode);
       }
       if (activeSessionId) return; // an existing session keeps its own (from GetSession)
+      const herMode = herProviderPermissionMode(res.providers);
+      if (!userPickedHerModeRef.current && herMode !== undefined) {
+        setModelSel((curSel) => {
+          if (curSel.instanceId === HER) setRuntimeMode(herMode);
+          return curSel;
+        });
+      }
       // To Her: the model chosen on this page, else the last Her model chosen on this machine, else Her's default.
       const pr = findProject(effectiveMachineId, effectiveProjectId);
       setModelSel((prev) =>
@@ -661,6 +728,33 @@ export function SessionPage() {
       clearTimeout(timer);
     };
   }, [effectiveMachineId, effectiveProjectId, activeSessionId, isNewSession, remoteExistingSession, following, reachable, agentsStamp]);
+
+  useEffect(() => {
+    if (activeSessionId || who !== "her" || !effectiveMachineId) return;
+    const live = peekHerMode(effectiveMachineId).mode;
+    if (live) {
+      const m = runtimeModeFromHerPermission(live);
+      if (m !== undefined && !userPickedHerModeRef.current) setRuntimeMode(m);
+      return;
+    }
+    const probed = herProviderPermissionMode(providers);
+    if (probed !== undefined) {
+      if (!userPickedHerModeRef.current) setRuntimeMode(probed);
+      return;
+    }
+    let cancelled = false;
+    local
+      .getHerConversation({ machineId: effectiveMachineId })
+      .then((r) => {
+        if (cancelled || userPickedHerModeRef.current) return;
+        const m = runtimeModeFromHerPermission(keptFrom(r)?.view?.info.permission_mode);
+        if (m !== undefined) setRuntimeMode(m);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, who, effectiveMachineId, providers]);
 
   const projectionRef = useRef<SessionProjection | null>(projection);
   projectionRef.current = projection?.session?.sessionId === activeSessionId ? projection : (activeSessionId ? keptProjections.get(activeSessionId) ?? null : null);
@@ -971,8 +1065,24 @@ export function SessionPage() {
     }
     if (patch.rm !== undefined) {
       setRuntimeMode(patch.rm);
-      if (!activeSessionId && who !== "her" && effectiveMachineId) {
-        rememberMode(effectiveMachineId, effectiveProjectId, patch.rm);
+      if (!activeSessionId && who === "her" && effectiveMachineId) {
+        userPickedHerModeRef.current = true;
+        const herMode = herPermissionFromRuntimeMode(patch.rm);
+        if (herMode) {
+          noteHerMode(effectiveMachineId, herMode);
+          const mid = effectiveMachineId;
+          const botId = peekHerMode(mid).botId ?? "";
+          const job = herModeSyncRef.current
+            .catch(() => {})
+            .then(() => local.setHerAssistantMode({ machineId: mid, botId, permissionMode: herMode }));
+          herModeSyncRef.current = job.catch(() => {});
+          job.catch((e) => st.show(errorText(e)));
+        }
+      } else if (effectiveMachineId && (!activeSessionId || !isHerSession)) {
+        rememberMode(effectiveMachineId, effectiveProjectId, patch.rm, undefined, !activeSessionId);
+      } else if (activeSessionId && isHerSession && effectiveMachineId) {
+        const herMode = herPermissionFromRuntimeMode(patch.rm);
+        if (herMode) noteHerMode(effectiveMachineId, herMode);
       }
     }
     if (patch.im) setInteractionMode(patch.im);
@@ -1001,6 +1111,13 @@ export function SessionPage() {
     const sentQuotes = activeSessionId ? (quotesBy[activeSessionId] ?? []) : [];
     if (!text && attachments.length === 0 && !sendsAlone(sentQuotes)) return;
     if (activeSessionId) {
+      const liveMig = st.migrations[activeSessionId];
+      if (isMigrationActivePhase(liveMig?.phase) && text) {
+        clearDraft(sessionDraftKey(activeSessionId));
+        setSlashOpenKey(null);
+        st.queueMigrationPrompt(activeSessionId, text);
+        return;
+      }
       if (text === "/rewind" && attachments.length === 0 && canRewindOrFork && rewindTurnChoices.length > 0) {
         clearDraft(sessionDraftKey(activeSessionId));
         setSlashOpenKey(null);
@@ -1076,6 +1193,9 @@ export function SessionPage() {
     setBusySend(true);
     const began = Date.now();
     try {
+      if (start.req.modelSelection?.instanceId === HER) {
+        await herModeSyncRef.current;
+      }
       const res = await sessionApi.startSession(start.req);
       // An agent's choices are kept for the next session; Her's stay hers (rememberWho).
       if (start.req.modelSelection?.instanceId === HER) {
@@ -1425,7 +1545,7 @@ export function SessionPage() {
               rememberTarget(machineId, pid);
               setProjectId(pid);
               setPlace({ worktree: wt, base: "", on: "", fromRemote: false });
-              setRuntimeMode(RuntimeMode.AUTO);
+              setRuntimeMode(rememberedMode(machineId, pid) ?? RuntimeMode.AUTO);
               const knownProviders = machineId === providersMachineId && providers.length > 0 ? providers : (lastProviders(machineId)?.providers ?? []);
               setModelSel(
                 agentSelection(knownProviders, machineId, pid, []) ??
@@ -1617,7 +1737,7 @@ export function SessionPage() {
   // The conversation, reduced from SessionProjection (core transcript.ts) and drawn with unified conversation rows.
   const steps = useMemo(() => groupSteps(sessionTranscript(activeProjection)), [activeProjection]);
   const todoSteps = useMemo(() => activeTodoSteps(activeProjection), [activeProjection]);
-  const ends = useMemo(() => replyEnds(steps, running), [steps, running]);
+  const ends = useMemo(() => turnReplies(steps, running), [steps, running]);
   const failure = sessionFailure(currentSession);
   const failedRun = failure
     ? activeProjection?.runs.findLast((r) => r.status !== RunStatus.QUEUED && r.status !== RunStatus.ROLLED_BACK && (r.status === RunStatus.FAILED || r.errorMessage !== ""))
@@ -1858,8 +1978,6 @@ export function SessionPage() {
     });
   };
   const archived = currentSession?.status === SessionStatus.ARCHIVED;
-  const isHerSession =
-    currentSession?.agent === HER || currentSession?.modelSelection?.instanceId === HER;
   const canRewindOrFork = Boolean(
     activeSessionId &&
       currentSession &&
@@ -1894,6 +2012,13 @@ export function SessionPage() {
     });
     if (!shown) curSt.show(tc("quoting.gone"));
   }, [tc]);
+  const checkpointsByRun = useMemo(() => {
+    const map = new Map<string, NonNullable<SessionProjection["checkpoints"]>[number]>();
+    for (const cp of activeProjection?.checkpoints ?? []) {
+      if (cp.runId) map.set(cp.runId, cp);
+    }
+    return map;
+  }, [activeProjection?.checkpoints]);
   const checkpointBeforeTurn = useCallback(
     (turn: number) => {
       const maxOrd = Math.max(0, turn - 1);
@@ -2137,12 +2262,68 @@ export function SessionPage() {
             {activeSessionId ? "…" : starting ? (firstLine(starting.req.initialPrompt ?? "") || t("launch.title")) : t("launch.title")}
           </h2>
         )}
-        {activeSessionId && currentSession && (
-          <span className="th-where" data-testid="session-where">
-            <Icon name={targetMachine?.local ? "laptop" : "server"} />
-            {targetMachine?.machineName ?? currentSession.machineId} · {currentSession.projectId === SCRATCH_PROJECT ? t("launch.scratch") : currentSession.projectId}
-          </span>
-        )}
+        {activeSessionId && currentSession && (() => {
+          const otherMachines = st.machines.filter((m) => m.machineId !== currentSession.machineId);
+          const canSwitchEnv = !archived && otherMachines.length > 0;
+          return (
+            <span className="th-where" data-testid="session-where">
+              {canSwitchEnv ? (
+                <button
+                  type="button"
+                  className="th-env-btn no-drag"
+                  aria-haspopup="menu"
+                  aria-expanded={Boolean(envMenu)}
+                  title={ts("migration.envPillLabel")}
+                  data-testid="toolbar-env-pill"
+                  onClick={(e) => setEnvMenu(envMenu ? null : { anchor: e.currentTarget, keyboard: e.detail === 0 })}
+                >
+                  <Icon name={targetMachine?.local ? "laptop" : "server"} />
+                  <span>{targetMachine?.machineName ?? currentSession.machineId}</span>
+                  <span className="th-env-caret" aria-hidden="true">▾</span>
+                </button>
+              ) : (
+                <>
+                  <Icon name={targetMachine?.local ? "laptop" : "server"} />
+                  {targetMachine?.machineName ?? currentSession.machineId}
+                </>
+              )}
+              {" · "}
+              {currentSession.projectId === SCRATCH_PROJECT ? t("launch.scratch") : currentSession.projectId}
+            </span>
+          );
+        })()}
+        {envMenu && activeSessionId && currentSession && (() => {
+          const onlineOthers = st.machines
+            .filter((m) => m.machineId !== currentSession.machineId && (m.online || m.local))
+            .sort((a, b) => Number(b.local) - Number(a.local) || a.machineName.localeCompare(b.machineName));
+          const envItems: MenuEntry[] =
+            onlineOthers.length === 0
+              ? [{ id: "env:none", label: tc("migration.noOnlineEnv"), disabled: true }]
+              : onlineOthers.map((m) => {
+                  const pre = preflightForDesktop(currentSession, m.machineId, st.machines, st.projects);
+                  const name = m.machineName || m.machineId;
+                  const blocked = pre.level === "blocked";
+                  return {
+                    id: `env:${m.machineId}`,
+                    label: pre.level === "resolve" ? `${name}…` : name,
+                    icon: m.local ? "laptop" : "server",
+                    disabled: blocked,
+                    hint: blocked ? migrationShortReasonText(pre) : undefined,
+                    title: blocked ? migrationDropBadgeText(pre, name) : undefined,
+                    run: () => st.requestMigrateSession(currentSession, m.machineId),
+                  };
+                });
+          return (
+            <PopMenu
+              anchor={envMenu.anchor}
+              keyboard={envMenu.keyboard}
+              align="left"
+              label={tc("migration.continueOn")}
+              items={envItems}
+              onClose={() => setEnvMenu(null)}
+            />
+          );
+        })()}
       </div>
       {activeSessionId && allBgTasks.length > 0 && !background && (
         <button
@@ -2194,7 +2375,8 @@ export function SessionPage() {
           data-testid="toolbar-panel-btn"
           onClick={() => {
             if (st.screenMachineId) st.set({ screenMachineId: null });
-            setPanelOpen(panelOf(activeSessionId), true);
+            const hasChanges = (currentSession?.progress?.diffStat?.filesChanged ?? 0) > 0;
+            setPanelOpen(panelOf(activeSessionId), true, hasChanges);
           }}
         >
           <Icon name="panelRight" />
@@ -2204,6 +2386,9 @@ export function SessionPage() {
         const trustedDevice = Boolean(st.status?.initialized) && !st.status?.machineOnly;
         const canRemote = canShowRemoteDesktopInMenu(targetMachine, trustedDevice);
         const waits = !archived && isArchivable(currentSession) && !canArchive(st, currentSession);
+        const continueOn = !archived
+          ? continueOnMenuEntry(currentSession, st.machines, st.projects, (targetId) => st.requestMigrateSession(currentSession, targetId))
+          : null;
         const moreItems: (MenuEntry | null)[] = [
           ...(canRemote && targetMachine
             ? [
@@ -2216,6 +2401,7 @@ export function SessionPage() {
                 null,
               ]
             : []),
+          ...(continueOn ? [continueOn, null] : []),
           ...(!archived
             ? [
                 {
@@ -2322,10 +2508,50 @@ export function SessionPage() {
     );
   }
 
+  const activeMigration = activeSessionId ? st.migrations[activeSessionId] : undefined;
+  const isMigratingNow = isMigrationActivePhase(activeMigration?.phase);
+  const pendingMigId = abandonableMigrationId(currentSession?.lineage, !!activeMigration);
+  const pendingMigTargetId = currentSession?.lineage?.pendingMigrationTargetMachineId || "";
+  const pendingMigTargetName =
+    st.machines.find((m) => m.machineId === pendingMigTargetId)?.machineName ||
+    pendingMigTargetId;
+
   return (
     <div className={`spage ${filesOpen || background ? "bgopen" : ""}`}>
       <div className="scol">
         <GlassBar className="ctool drag" flat={!activeSessionId || !underBar}>{header}</GlassBar>
+        {activeMigration && (
+          <MigrationBanner
+            job={activeMigration}
+            onCancel={() => void st.cancelMigration(activeMigration.migrationId)}
+            onRetry={() => {
+              if (!currentSession) return;
+              st.startMigration({
+                session: currentSession,
+                targetMachineId: activeMigration.targetMachineId,
+                targetProjectId: activeMigration.targetProjectId,
+                targetModel: activeMigration.targetModel,
+                runningPolicy: activeMigration.runningPolicy,
+                excludePaths: activeMigration.excludePaths,
+                allowLargeTransfer: activeMigration.allowLargeTransfer,
+                queuedPrompt: activeMigration.queuedPrompt,
+              });
+            }}
+            onDismiss={() => st.dismissMigration(activeSessionId!)}
+          />
+        )}
+        {pendingMigId && currentSession && (
+          <PendingMigrationBanner
+            targetMachineName={pendingMigTargetName}
+            busy={abandoningMove}
+            onAbandon={() => {
+              setAbandoningMove(true);
+              void st.abortPendingMigration(currentSession.sessionId, pendingMigId)
+                .catch((e) => st.show(errorText(e)))
+                .finally(() => setAbandoningMove(false));
+            }}
+          />
+        )}
         {!activeSessionId && starting ? (
           // From Send until the machine answers, as the session's page will be: the owner's message, faded, with where it
           // is under it ("Sending…" once that takes 400 ms), or why it was not sent, with Try Again and Edit.
@@ -2419,7 +2645,7 @@ export function SessionPage() {
                         note={<PromptNote kind="waiting" machine={targetMachine?.machineName ?? currentSession.machineId} onDiscard={discardOffline} />}
                       />
                     ) : (
-                      <Row it={r.it} rowKey={r.key} end={r.end} live={r.live} sessionId={activeSessionId!} machineId={currentSession?.machineId} providers={providers} clients={st.clients} starter={session?.createdBy ?? "owner"} previous={r.previous} onOpenWakeTask={handleOpenWakeTask} onRewindTurn={canRewindOrFork ? handleRewindTurn : undefined} onForkTurn={canRewindOrFork ? handleForkTurn : undefined} />
+                      <Row it={r.it} rowKey={r.key} end={r.end} copyText={r.copyText} live={r.live} sessionId={activeSessionId!} machineId={currentSession?.machineId} providers={providers} clients={st.clients} starter={session?.createdBy ?? "owner"} previous={r.previous} checkpoint={r.it.kind === "agent" && r.end && r.it.runId ? checkpointsByRun.get(r.it.runId) : undefined} onOpenWakeTask={handleOpenWakeTask} onRewindTurn={canRewindOrFork ? handleRewindTurn : undefined} onForkTurn={canRewindOrFork ? handleForkTurn : undefined} />
                     )
                   }
                   head={
@@ -2458,7 +2684,7 @@ export function SessionPage() {
                             resetAt={resetAt}
                             agent={quotaProvider || failedProvider || undefined}
                             switchFail={switchFail}
-                            onStayOnBranch={switchFail && canRecoverHere ? () => void continueFailedTurn(undefined, switchFail.currentBranch) : undefined}
+                            onStayOnBranch={switchFail && !switchFail.busy && canRecoverHere ? () => void continueFailedTurn(undefined, switchFail.currentBranch) : undefined}
                           />
                         )}
                       </>
@@ -2487,7 +2713,13 @@ export function SessionPage() {
                             liveSteer={canLiveSteer}
                             waitingInput={waitingInput}
                             sending={busySend}
-                            placeholder={running ? (canLiveSteer ? t("composer.placeholderSteer") : t("composer.placeholderRunning")) : t("composer.placeholderIdle")}
+                            placeholder={
+                              isMigratingNow && activeMigration
+                                ? ts("migration.composerPlaceholder", { name: activeMigration.targetMachineName })
+                                : running
+                                  ? (canLiveSteer ? t("composer.placeholderSteer") : t("composer.placeholderRunning"))
+                                  : t("composer.placeholderIdle")
+                            }
                             attachments={attachments}
                             onAttach={handleAttachFiles}
                             onRemove={(sha) => removeDraftAttachment(draftKey, sha)}
@@ -2519,7 +2751,7 @@ export function SessionPage() {
         )}
       </div>
       {activeSessionId && background && !splitOpen && <Background tasks={allBgTasks} onStop={handleStopBackgroundTask} />}
-      {activeSessionId && filesHome && <SidePanel key={activeSessionId} home={filesHome} running={running} ready={!filesHome.machine || filesHome.local || following} />}
+      {activeSessionId && filesHome && <SidePanel key={activeSessionId} home={filesHome} running={running} ready={!filesHome.machine || filesHome.local || following} checkpoints={activeProjection?.checkpoints} />}
     </div>
   );
 }

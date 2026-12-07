@@ -16,8 +16,9 @@ import { lastProjects, remembered } from "./session/choices";
 import { UpdateReminder } from "./update";
 import { ImportReminder } from "./importReminder";
 import { sessions as sessionApi } from "./api";
+import { PopMenu, type MenuEntry } from "./components";
 import { AppMenuButton } from "./MainWindow";
-import { DeviceIcon, Icon } from "./icons";
+import { EnvironmentBadge, Icon } from "./icons";
 import { setSidebar } from "./layout";
 import { syncRunningAnimations, TitleShine } from "./runningMotion";
 import { unreadCount } from "./her/environments";
@@ -25,6 +26,7 @@ import { expiringClients } from "./overview/Attention";
 import { keys, ownKeys } from "./platform";
 import { openRemoteDesktop } from "./screen/ScreenPanel";
 import { canShowRemoteDesktopInMenu } from "./screenModel";
+import { continueOnMenuEntry, continueOnNativeMenuItem, isMigrationActivePhase, migrationDropBadgeText, preflightForDesktop, type MigrationJob } from "./migration";
 import { useNow, useStore, type Store } from "./store";
 import { forgetSessionDraft } from "./session/draftMemory";
 import { accountFootModel, type AccountFootModel } from "./accountFoot";
@@ -227,6 +229,7 @@ export function listSections(
     machines,
     her: herClients(st),
     alwaysActive: true,
+    includeEmptyMachines: st.view.group === "machine",
     pinnedOrder: st.pinnedOrder,
     activeOrder: st.activeOrder,
     sectionOrder: st.sectionOrder,
@@ -413,6 +416,7 @@ function Sessions({ now }: { now: Date }) {
         unread={st.unreadSessions.has(s.sessionId)}
         sender={senderName(st, s.createdBy)}
         meta={view.metadata}
+        migration={st.migrations[s.sessionId]}
         renaming={st.renaming === s.sessionId}
         store={latest}
         hover={hoverCtrl}
@@ -589,18 +593,40 @@ function Sessions({ now }: { now: Date }) {
     let started = false;
     let scrollRaf = 0;
     let ghost: HTMLElement | null = null;
+    let ghostBadge: HTMLElement | null = null;
     let dropLine: HTMLElement | null = null;
     let pinDropEl: HTMLElement | null = null;
+    let envHoverEl: HTMLElement | null = null;
+    let pendingEnvId: string | null = null;
+    let envHoverTimer: ReturnType<typeof setTimeout> | null = null;
     type DropTarget =
       | { kind: "pin-dropzone" }
       | { kind: "unpin" }
       | { kind: "section"; secId: string; slot: number }
+      | { kind: "migrate-machine"; machineId: string; status: "ready" | "resolve" | "blocked" }
       | null;
     let target: DropTarget = null;
+
+    const clearEnvHighlight = () => {
+      if (envHoverTimer) {
+        clearTimeout(envHoverTimer);
+        envHoverTimer = null;
+      }
+      pendingEnvId = null;
+      if (envHoverEl) {
+        envHoverEl.classList.remove("drop-ready", "drop-resolve", "drop-blocked");
+        envHoverEl = null;
+      }
+      if (ghostBadge) {
+        ghostBadge.style.display = "none";
+        ghostBadge.className = "drag-badge";
+      }
+    };
 
     const hideIndicators = () => {
       if (dropLine) dropLine.style.display = "none";
       pinDropEl?.classList.remove("over");
+      clearEnvHighlight();
       target = null;
     };
 
@@ -674,6 +700,52 @@ function Sessions({ now }: { now: Date }) {
 
       const curKids = sentFrom(latest.current, sObj);
       const natSecId = naturalSectionKey(latest.current.view, sObj, new Date(), curKids);
+
+      // Cross-environment drag-and-drop when grouped by machine (3-state preflight + 140ms hover debounce).
+      if (latest.current.view.group === "machine") {
+        const machineGroups = [...container.querySelectorAll<HTMLElement>('[data-sec-id^="machine:"]')];
+        const hitGroup = machineGroups.find((g) => {
+          const gr = g.getBoundingClientRect();
+          return clientY >= gr.top && clientY <= gr.bottom;
+        });
+        if (hitGroup) {
+          const hitSecId = hitGroup.dataset.secId!;
+          const targetMachineId = hitSecId.slice("machine:".length);
+          if (targetMachineId && targetMachineId !== sObj.machineId) {
+            dropLine.style.display = "none";
+            const pre = preflightForDesktop(sObj, targetMachineId, latest.current.machines, latest.current.projects);
+            if (pre.level === "same") return;
+            const targetName = latest.current.machines.find((m) => m.machineId === targetMachineId)?.machineName || targetMachineId;
+            target = { kind: "migrate-machine", machineId: targetMachineId, status: pre.level };
+            const applyHighlight = () => {
+              if (envHoverEl && envHoverEl !== hitGroup) {
+                envHoverEl.classList.remove("drop-ready", "drop-resolve", "drop-blocked");
+              }
+              envHoverEl = hitGroup;
+              hitGroup.classList.remove("drop-ready", "drop-resolve", "drop-blocked");
+              hitGroup.classList.add(`drop-${pre.level}`);
+              if (ghostBadge) {
+                ghostBadge.textContent = migrationDropBadgeText(pre, targetName);
+                ghostBadge.className = `drag-badge ${pre.level}`;
+                ghostBadge.style.display = "inline-flex";
+              }
+            };
+            if (envHoverEl === hitGroup) {
+              applyHighlight();
+            } else if (pendingEnvId !== targetMachineId) {
+              clearEnvHighlight();
+              pendingEnvId = targetMachineId;
+              envHoverTimer = setTimeout(() => {
+                envHoverTimer = null;
+                if (pendingEnvId === targetMachineId) applyHighlight();
+              }, 140);
+            }
+            return;
+          }
+        }
+      }
+      clearEnvHighlight();
+
       const natGroup = container.querySelector<HTMLElement>(`[data-sec-id="${CSS.escape(natSecId)}"]`);
       if (natGroup && !natGroup.querySelector(".grp-h.shut")) {
         const gRect = natGroup.getBoundingClientRect();
@@ -733,6 +805,10 @@ function Sessions({ now }: { now: Date }) {
         ghost.style.width = `${rect.width}px`;
         ghost.style.left = `${rect.left}px`;
         ghost.style.top = `${rect.top}px`;
+        ghostBadge = document.createElement("div");
+        ghostBadge.className = "drag-badge";
+        ghostBadge.style.display = "none";
+        ghost.appendChild(ghostBadge);
         document.body.appendChild(ghost);
 
         dropLine = document.createElement("div");
@@ -755,6 +831,7 @@ function Sessions({ now }: { now: Date }) {
       if (!started) return;
       document.body.classList.remove("is-dragging");
       dragEl.classList.remove("dragging-src");
+      clearEnvHighlight();
       ghost?.remove();
       dropLine?.remove();
       pinDropEl?.remove();
@@ -776,6 +853,14 @@ function Sessions({ now }: { now: Date }) {
     const finish = () => {
       const wasStarted = started;
       const chosen = target;
+      const flyBackGhost = chosen?.kind === "migrate-machine" && chosen.status === "blocked" ? ghost : null;
+      if (flyBackGhost) {
+        ghost = null;
+        flyBackGhost.classList.add("drag-flyback");
+        flyBackGhost.style.top = `${rect.top}px`;
+        flyBackGhost.style.left = `${rect.left}px`;
+        setTimeout(() => flyBackGhost.remove(), 220);
+      }
       cleanup();
       if (!wasStarted) return;
       const swallowClick = (ce: MouseEvent) => {
@@ -788,6 +873,13 @@ function Sessions({ now }: { now: Date }) {
       const curSt = latest.current;
       const curSess = curSt.sessions.find((x) => x.sessionId === id);
       if (!curSess || !chosen) return;
+
+      if (chosen.kind === "migrate-machine") {
+        if (chosen.status !== "blocked") {
+          curSt.requestMigrateSession(curSess, chosen.machineId);
+        }
+        return;
+      }
 
       const curSections = listSections(curSt, new Date());
       if (chosen.kind === "pin-dropzone") {
@@ -845,17 +937,79 @@ function Sessions({ now }: { now: Date }) {
                 onClick={() => toggleGroup(id, open)}
               >
                 {sec.grouping === "machine" && (
-                  <DeviceIcon machine={groupMachine} className={`grp-dev ${groupMachine && !groupMachine.online ? "off" : ""}`} />
+                  <EnvironmentBadge machine={groupMachine} size="sm" className="grp-dev" />
                 )}
                 <span className="grp-t">{sectionTitle(st, sec)}</span>
                 <span className="grp-tail">
-                  {mark === "running" ? <span className="busy" role="img" aria-label={t("status.running")}><i aria-hidden="true" /></span> : mark && <TreeMark mark={mark} />}
+                  {mark === "running" ? <RunWave label={t("status.running")} /> : mark && <TreeMark mark={mark} />}
                   <Icon name="caret" className="sm grp-caret" />
                 </span>
               </button>
               <NewInSection sec={sec} />
             </div>
-            {open && sec.sessions.length === 0 && <div className="side-none">{t("sidebar.noneNow")}</div>}
+            {open && sec.grouping === "machine" && (() => {
+              const incoming = Object.values(st.migrations).filter(
+                (m) => m.targetMachineId === sec.key && isMigrationActivePhase(m.phase),
+              );
+              if (incoming.length === 0) return null;
+              return incoming.map((job) => {
+                const srcSess = sessions.find((x) => x.sessionId === job.sourceSessionId);
+                const title = srcSess ? displayTitle(srcSess) : job.sourceSessionId;
+                const pct =
+                  job.phase === "transferring"
+                    ? Math.min(82, 15 + Math.round((job.bytesTransferred / Math.max(job.bytesTotal, 1)) * 67))
+                    : job.phase === "restoring"
+                      ? 90
+                      : job.phase === "finalizing"
+                        ? 96
+                        : 12;
+                const sub =
+                  job.phase === "waiting" || job.phase === "preparing"
+                    ? t("migration.rowPreparingIn")
+                    : job.phase === "restoring" || job.phase === "finalizing"
+                      ? t("migration.rowRestoringIn")
+                      : t("migration.rowMovingIn", { pct });
+                const isSel = sel.kind === "session" && sel.id === job.sourceSessionId;
+                return (
+                  <div
+                    key={`mig-in:${job.migrationId}`}
+                    className={`srow mig-in ${isSel ? "sel" : ""}`}
+                    role="listitem"
+                    data-testid="migration-incoming-row"
+                    onClick={() => st.select(job.sourceSessionId)}
+                  >
+                    <span className="slogo">
+                      <span className="mig-row-spin" aria-hidden="true" />
+                    </span>
+                    <div className="smain">
+                      <div className="sl1">
+                        <span className="stitle">{title}</span>
+                        {job.phase !== "finalizing" && (
+                          <button
+                            type="button"
+                            className="mig-in-cancel"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void st.cancelMigration(job.migrationId);
+                            }}
+                          >
+                            {t("migration.rowCancel")}
+                          </button>
+                        )}
+                      </div>
+                      <div className="sl2">
+                        <span className="sl2t mig-in-sub">{sub}</span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              });
+            })()}
+            {open && sec.sessions.length === 0 && !(sec.grouping === "machine" && Object.values(st.migrations).some((m) => m.targetMachineId === sec.key && isMigrationActivePhase(m.phase))) && (
+              <div className="side-none">
+                {sec.grouping === "machine" ? t("migration.emptyMachineDrop") : t("sidebar.noneNow")}
+              </div>
+            )}
             {open && slice.visible.map((s) => withTree(s, sec))}
             {open && slice.hiddenCount > 0 && (
               <button className="grp-more" onClick={() => showMore(id, limit, slice.hiddenCount)}>
@@ -1091,13 +1245,14 @@ function sideListTrackerFor(scroller: Element): SideListRunTracker {
 }
 
 /**
- * A session in the sidebar (docs/her-team.md §16): the coding agent's logo (with a brand-blue orbit while it runs),
- * the title (shimmering while it runs), and one mark (an orange dot while it waits for the owner, a red one when it
- * failed, a brand-blue dot when freshly completed and unread, or a delivered Git icon when pushed/merged); with
- * metadata, who sent the work to which agent, the project and the time. Quick archive/unarchive (when applicable)
- * and ⋯ in the mark's place on hover; right-click for the native menu.
+ * A session in the sidebar (docs/her-team.md §16): Her's avatar when it is a conversation with Her (coding sessions
+ * stay text-only), the title (shimmering left to right while it runs), and one trailing mark (an orange dot while it
+ * waits for the owner, a red one when it failed, a brand-blue three-dot wave while it runs, a brand-blue dot when
+ * freshly completed and unread, or a delivered Git icon when pushed/merged); with metadata, who sent the work to which
+ * agent, the project and the time. Quick archive/unarchive (when applicable) and ⋯ in the mark's place on hover;
+ * right-click for the native menu.
  */
-export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, meta, renaming, store, hover, child, twist, treeRunning, treeMark, onTwist }: {
+export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, meta, renaming, store, hover, child, twist, treeRunning, treeMark, onTwist, migration }: {
   s: Session; sel: boolean; unread?: boolean; sender: string; meta: boolean; renaming: boolean; store: RefObject<Store>; hover?: RefObject<RowHoverController>;
   /** Work under a conversation with Her: no pin of its own, and it goes where the conversation goes. */
   child?: boolean;
@@ -1106,6 +1261,7 @@ export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, met
   treeRunning?: boolean;
   treeMark?: "waiting" | "failed" | "unread";
   onTwist?: (id: string) => void;
+  migration?: MigrationJob;
 }) {
   const { t } = useTranslation("common");
   const archived = s.status === SessionStatus.ARCHIVED;
@@ -1130,13 +1286,15 @@ export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, met
     return () => hover.current.unmount(s.sessionId, el);
   }, [hover, s.sessionId]);
   // Where the ⋯ menu opens (under its button), while it is open.
-  const [menu, setMenu] = useState<{ x: number; y: number; key: boolean } | null>(null);
+  const [menu, setMenu] = useState<{ anchor: HTMLElement; key: boolean } | null>(null);
   const [pendingTitle, setPendingTitle] = useState<string | null>(null);
   const shownTitle = pendingTitle ?? displayTitle(s);
+  const migActive = isMigrationActivePhase(migration?.phase);
+  const migFailed = migration?.phase === "failed";
   return (
     <div
       ref={rowElRef}
-      className={`srow ${renaming ? "renaming" : "has-act"} ${sel ? "sel" : ""} ${menu ? "menu-open" : ""} ${archived ? "arch" : ""} ${twist ? "tree" : ""}`}
+      className={`srow ${renaming ? "renaming" : "has-act"} ${sel ? "sel" : ""} ${menu ? "menu-open" : ""} ${archived ? "arch" : ""} ${twist ? "tree" : ""} ${migActive ? "migrating" : ""} ${migFailed ? "mig-failed" : ""}`}
       role="listitem"
       data-session-id={s.sessionId}
       data-child={child || undefined}
@@ -1176,10 +1334,11 @@ export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, met
           <Icon name="chevD" className="sm" />
         </button>
       )}
-      <span className={`slogo ${running ? "run" : ""}`} role={runLabel ? "img" : undefined} aria-label={runLabel}>
-        {running && <i className="slogo-orbit" aria-hidden="true" />}
-        <AgentLogo agent={s.agent} size={16} />
-      </span>
+      {isHerConversation(s) && (
+        <span className="slogo" aria-hidden="true">
+          <AgentLogo agent={s.agent} size={16} />
+        </span>
+      )}
       <div className="smain">
         <div className="sl1">
           {renaming ? (
@@ -1197,7 +1356,7 @@ export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, met
           ) : (
             <RowTitle s={s} title={shownTitle} running={running} />
           )}
-          {!renaming && <span className="smeta">{treeMark ? <TreeMark mark={treeMark} /> : <RowMark s={s} unread={unread} />}</span>}
+          {!renaming && <span className="smeta">{treeMark ? <TreeMark mark={treeMark} /> : <RowMark s={s} unread={unread} runLabel={runLabel} />}</span>}
           {!renaming && (
             <span className="rowacts">
               {(archived || canArchive(store.current, s)) && (() => {
@@ -1239,8 +1398,7 @@ export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, met
                 onClick={(e) => {
                   e.stopPropagation();
                   hover?.current.dismiss();
-                  const r = e.currentTarget.getBoundingClientRect();
-                  setMenu(menu ? null : { x: r.right, y: r.bottom + 4, key: e.detail === 0 });
+                  setMenu(menu ? null : { anchor: e.currentTarget, key: e.detail === 0 });
                 }}
               >
                 <Icon name="more" />
@@ -1249,12 +1407,20 @@ export const SessionRow = memo(function SessionRow({ s, sel, unread, sender, met
           )}
           {menu && <RowMenu s={s} at={menu} store={store} onClose={() => setMenu(null)} />}
         </div>
-        {meta && (
+        {(meta || migActive || migFailed) && (
           <div className="sl2">
-            <span className="sl2t">
-              {isHerConversation(s) ? t("sidebar.sentToHer") : child ? `${codingAgentShort(s.agent)} · ${s.projectId}` : `${sender} → ${codingAgentShort(s.agent)} · ${s.projectId}`}
+            <span className={`sl2t ${migFailed ? "mig-err" : ""}`}>
+              {migActive && migration
+                ? t("migration.rowMovingOut", { name: migration.targetMachineName })
+                : migFailed
+                  ? t("migration.rowFailed")
+                  : isHerConversation(s)
+                    ? t("sidebar.sentToHer")
+                    : child
+                      ? `${codingAgentShort(s.agent)} · ${s.projectId}`
+                      : `${sender} → ${codingAgentShort(s.agent)} · ${s.projectId}`}
             </span>
-            <RowTime s={s} />
+            {meta && !migActive && !migFailed && <RowTime s={s} />}
           </div>
         )}
       </div>
@@ -1268,9 +1434,11 @@ async function sessionMenu(st: Store, s: Session) {
   const child = !!st.view.nest && [...childrenOf(st.sessions, st.view).values()].some((kids) => kids.includes(s));
   const m = st.machines.find((x) => x.machineId === s.machineId);
   const canRemote = canShowRemoteDesktopInMenu(m, Boolean(st.status?.initialized) && !st.status?.machineOnly);
+  const continueOn = !archived && !child ? continueOnNativeMenuItem(s, st.machines, st.projects) : null;
   const id = await window.hermesh?.popupMenu([
     { id: "open", label: i18n.t("common:sessionMenu.open") },
     ...(canRemote ? [{ id: "remoteDesktop", label: i18n.t("common:sessionMenu.remoteDesktop") }] : []),
+    ...(continueOn ? [{ separator: true as const }, continueOn] : []),
     { separator: true },
     ...(!archived && !child ? [{ id: s.pinned ? "unpin" : "pin", label: i18n.t(s.pinned ? "common:sessionMenu.unpin" : "common:sessionMenu.pin") }] : []),
     { id: "rename", label: i18n.t("common:sessionMenu.rename") },
@@ -1298,6 +1466,10 @@ async function sessionMenu(st: Store, s: Session) {
       return confirmDelete(st, s);
     case "copy":
       return navigator.clipboard.writeText(s.sessionId);
+    default:
+      if (id?.startsWith("migrate:")) {
+        return st.requestMigrateSession(s, id.slice("migrate:".length));
+      }
   }
 }
 
@@ -1306,10 +1478,8 @@ async function sessionMenu(st: Store, s: Session) {
  * separator. Drawn like the view menu, right-aligned under its button;
  * clicks stay in the menu, not the row.
  */
-function RowMenu({ s, at, store, onClose }: { s: Session; at: { x: number; y: number; key: boolean }; store: RefObject<Store>; onClose: () => void }) {
+function RowMenu({ s, at, store, onClose }: { s: Session; at: { anchor: HTMLElement; key: boolean }; store: RefObject<Store>; onClose: () => void }) {
   const { t } = useTranslation("common");
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: -9999, top: at.y });
   const archived = s.status === SessionStatus.ARCHIVED;
   const st = store.current;
   const child = !!st.view.nest && [...childrenOf(st.sessions, st.view).values()].some((kids) => kids.includes(s));
@@ -1317,8 +1487,12 @@ function RowMenu({ s, at, store, onClose }: { s: Session; at: { x: number; y: nu
   const waits = !archived && isArchivable(s) && !canArchive(st, s);
   const m = st.machines.find((x) => x.machineId === s.machineId);
   const canRemote = canShowRemoteDesktopInMenu(m, Boolean(st.status?.initialized) && !st.status?.machineOnly);
-  const items: ({ id: string; label: string; icon?: string; run: () => void; disabled?: boolean; danger?: boolean; title?: string } | null)[] = [
+  const continueOn = !archived && !child
+    ? continueOnMenuEntry(s, st.machines, st.projects, (targetId) => store.current.requestMigrateSession(s, targetId))
+    : null;
+  const items: (MenuEntry | null)[] = [
     ...(canRemote ? [{ id: "remoteDesktop", label: t("sessionMenu.remoteDesktop"), icon: "display", run: () => openRemoteDesktop(store.current, s.machineId) }, null] : []),
+    ...(continueOn ? [continueOn, null] : []),
     ...(!archived && !child ? [{ id: s.pinned ? "unpin" : "pin", label: t(s.pinned ? "sessionMenu.unpin" : "sessionMenu.pin"), run: () => togglePin(store.current, s) }] : []),
     { id: "rename", label: t("sessionMenu.rename"), run: () => store.current.set({ renaming: s.sessionId }) },
     archived
@@ -1327,57 +1501,15 @@ function RowMenu({ s, at, store, onClose }: { s: Session; at: { x: number; y: nu
     null,
     { id: "delete", label: t("sessionMenu.delete"), run: () => confirmDelete(store.current, s), danger: true },
   ];
-  useLayoutEffect(() => {
-    const el = ref.current!;
-    const top = at.y + el.offsetHeight > innerHeight - 8 ? at.y - el.offsetHeight - 32 : at.y;
-    setPos({ left: Math.max(8, at.x - el.offsetWidth), top });
-    (at.key ? el.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)") : el)?.focus();
-  }, [at]);
-  useEffect(() => {
-    // Its own button toggles it (on click), so a press there isn't outside.
-    const outside = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && !(e.target as Element).closest?.(".rowact[aria-expanded=true]") && onClose();
-    document.addEventListener("mousedown", outside);
-    window.addEventListener("blur", onClose);
-    return () => {
-      document.removeEventListener("mousedown", outside);
-      window.removeEventListener("blur", onClose);
-    };
-  }, [onClose]);
-  const onKeyDown = (e: ReactKeyboardEvent) => {
-    e.stopPropagation();
-    const all = [...(ref.current?.querySelectorAll<HTMLElement>("[role=menuitem]:not(:disabled)") ?? [])];
-    const i = all.indexOf(document.activeElement as HTMLElement);
-    const go = { ArrowDown: (i + 1) % all.length, ArrowUp: i <= 0 ? all.length - 1 : i - 1 }[e.key];
-    if (go !== undefined) {
-      e.preventDefault();
-      all[go]?.focus();
-    } else if (e.key === "Escape" || e.key === "Tab") {
-      e.preventDefault();
-      onClose();
-    }
-  };
   return (
-    <div className="vmenu" role="menu" aria-label={t("sessionMenu.more")} tabIndex={-1} ref={ref} style={pos} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onKeyDown={onKeyDown} onContextMenu={(e) => e.stopPropagation()}>
-      {items.map((it, i) =>
-        it ? (
-          <button
-            key={it.id}
-            className={`mi ${it.danger ? "danger" : ""}`}
-            role="menuitem"
-            tabIndex={-1}
-            disabled={it.disabled}
-            title={it.title}
-            onMouseMove={(e) => e.currentTarget.focus()}
-            onClick={() => (onClose(), it.run())}
-          >
-            {it.icon && <Icon name={it.icon} />}
-            <span>{it.label}</span>
-          </button>
-        ) : (
-          <div key={i} className="msep" role="separator" />
-        ),
-      )}
-    </div>
+    <PopMenu
+      label={t("sessionMenu.more")}
+      items={items}
+      anchor={at.anchor}
+      keyboard={at.key}
+      align="right"
+      onClose={onClose}
+    />
   );
 }
 
@@ -1451,13 +1583,29 @@ function TreeMark({ mark }: { mark: "waiting" | "failed" | "unread" }) {
   return <span className="dot-u" role="img" aria-label={t("status.unreadCompleted")} />;
 }
 
-/** A row's one mark, its state in words for screen readers; priority: waiting > failed > unread completed > Git mark. */
-function RowMark({ s, unread }: { s: Session; unread?: boolean }) {
+/** Brand-blue three-dot wave for active sessions and collapsed active groups, phase-locked to document.timeline. */
+function RunWave({ label }: { label: string }) {
+  const ref = useRef<HTMLSpanElement | null>(null);
+  useLayoutEffect(() => {
+    if (ref.current) syncRunningAnimations(ref.current);
+  }, []);
+  return (
+    <span ref={ref} className="run-dots" role="img" aria-label={label}>
+      <i aria-hidden="true" />
+      <i aria-hidden="true" />
+      <i aria-hidden="true" />
+    </span>
+  );
+}
+
+/** A row's one mark, its state in words for screen readers; priority: waiting > failed > offline > running > unread completed > Git mark. */
+function RowMark({ s, unread, runLabel }: { s: Session; unread?: boolean; runLabel?: string }) {
   const { t } = useTranslation("common");
   if (s.status === SessionStatus.WAITING_INPUT || isQueuePaused(s)) return <span className="dot-w" role="img" aria-label={t(isQueuePaused(s) ? "status.queuePaused" : "status.waiting")} />;
   if (isFailed(s)) return <span className="dot-r" role="img" aria-label={t(s.status === SessionStatus.CRASHED ? "status.crashed" : "status.failed")} />;
-  // Its machine cannot be read now: say so, there is no mark for it.
-  if (s.status === SessionStatus.UNSPECIFIED) return <>{statusTitle(s.status)}</>;
+  // Its machine cannot be read now: show a compact offline indicator matching iOS instead of raw status text.
+  if (s.status === SessionStatus.UNSPECIFIED) return <span className="row-off" role="img" aria-label={statusTitle(s.status)}><Icon name="wifiOff" className="sm" /></span>;
+  if (runLabel) return <RunWave label={runLabel} />;
   if (unread) return <span className="dot-u" role="img" aria-label={t("status.unreadCompleted")} />;
   const gitMark = sessionGitMark(s);
   if (gitMark === "pushed") return <span className="gmark pushed" role="img" aria-label={t("git.pushed")}><Icon name="gitPushed" /></span>;

@@ -200,6 +200,9 @@ fn step_tools(both: bool) -> Vec<Arc<dyn Tool>> {
 /// judges its steps after the first (§12.1).
 pub(crate) type Judge = Arc<dyn Fn(Vec<Authority>) -> futures::future::BoxFuture<'static, Gate> + Send + Sync>;
 
+/// The optional sub-agent ID and the tool call ID within its root session.
+type LiveWaitKey = (Option<String>, String);
+
 /// Sensitive `site_login` state shared across a main session and all of its sub-agents (keyed by `root_id`).
 #[derive(Default)]
 struct RootSensitive {
@@ -213,7 +216,7 @@ struct RootSensitive {
     /// (`cua_*`) across the root session and all sub-agents.
     takeovers: Mutex<std::collections::HashSet<String>>,
     /// Exact pages handed to the user, keyed within the root and its sub-agents.
-    live_waits: Mutex<HashMap<(Option<String>, String), Weak<LiveWait>>>,
+    live_waits: Mutex<HashMap<LiveWaitKey, Weak<LiveWait>>>,
 }
 
 pub(crate) struct LiveWait {
@@ -392,7 +395,7 @@ impl Browsers {
 
 impl BrowserHandle {
     /// `embedded`: a desktop app shows browsers, where the built-in browser is on by default.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "found before reasons were required; grouping the arguments is a separate change")]
     pub(crate) fn new(
         pool: Arc<BrowserPool>,
         system: Arc<crate::system::SystemCell>,
@@ -455,7 +458,7 @@ impl BrowserHandle {
         self.repl.lock().clone()
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "not called anywhere; left as found")]
     pub(crate) fn set_repl_launcher(&self, launcher: her_browser_repl::Launcher) {
         *self.repl_launcher.lock() = launcher;
         self.repl.lock().take();

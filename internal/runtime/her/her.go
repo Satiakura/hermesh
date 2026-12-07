@@ -53,6 +53,11 @@ type attachmentConversation interface {
 	StageAttachment(context.Context, string, []byte) (string, error)
 }
 
+// ModeProber optionally returns Her's current permission mode alongside her models in a single probe.
+type ModeProber interface {
+	ProbeState(ctx context.Context) (models []*sessionv1.ModelCatalogEntry, permissionMode string, err error)
+}
+
 type Driver struct {
 	Bridge Bridge
 }
@@ -63,11 +68,14 @@ func (d *Driver) Kind() string { return "her" }
 
 func (d *Driver) Capabilities(_ string) *sessionv1.ProviderCapabilities {
 	return &sessionv1.ProviderCapabilities{
-		MidTurnSteer:   true,
-		NativeResume:   true,
-		SupportsImages: true,
-		SupportsFiles:  true,
+		InSessionModeSwitch: true,
+		MidTurnSteer:        true,
+		NativeResume:        true,
+		SupportsImages:      true,
+		SupportsFiles:       true,
 		SupportedRuntimeModes: []identityv1.RuntimeMode{
+			identityv1.RuntimeMode_RUNTIME_MODE_SUPERVISED,
+			identityv1.RuntimeMode_RUNTIME_MODE_AUTO_EDITS,
 			identityv1.RuntimeMode_RUNTIME_MODE_AUTO,
 			identityv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS,
 		},
@@ -82,13 +90,30 @@ func (d *Driver) Probe(ctx context.Context, _ *sessionv1.ProviderInstanceConfig,
 			CompatibilityMessage: "Her is not enabled on this machine",
 		}
 	}
-	models, _ := d.Bridge.Models(ctx)
+	var models []*sessionv1.ModelCatalogEntry
+	var permMode string
+	if mp, ok := d.Bridge.(ModeProber); ok {
+		models, permMode, _ = mp.ProbeState(ctx)
+	} else {
+		models, _ = d.Bridge.Models(ctx)
+	}
+	var wsOpts []*sessionv1.OptionDescriptor
+	if permMode != "" {
+		wsOpts = []*sessionv1.OptionDescriptor{{
+			Id:           "permission_mode",
+			Label:        "Permission mode",
+			Role:         "permission_mode",
+			Type:         sessionv1.OptionDescriptorType_OPTION_DESCRIPTOR_TYPE_SELECT,
+			CurrentValue: &sessionv1.OptionValue{Kind: &sessionv1.OptionValue_StringValue{StringValue: permMode}},
+		}}
+	}
 	return runtime.ProbeResult{
-		Installed:     true,
-		Authenticated: len(models) > 0,
-		AuthLabel:     "Her",
-		Compatibility: sessionv1.CompatibilityStatus_COMPATIBILITY_STATUS_SUPPORTED,
-		Models:        models,
+		Installed:        true,
+		Authenticated:    len(models) > 0,
+		AuthLabel:        "Her",
+		Compatibility:    sessionv1.CompatibilityStatus_COMPATIBILITY_STATUS_SUPPORTED,
+		Models:           models,
+		WorkspaceOptions: wsOpts,
 	}
 }
 
@@ -333,8 +358,27 @@ func (s *session) SetSelection(ctx context.Context, sel *sessionv1.ModelSelectio
 	return s.conv.Op(ctx, op)
 }
 
-func (s *session) SetModes(context.Context, identityv1.RuntimeMode, sessionv1.InteractionMode) error {
-	return nil
+func herPermissionMode(rm identityv1.RuntimeMode) string {
+	switch rm {
+	case identityv1.RuntimeMode_RUNTIME_MODE_SUPERVISED:
+		return "manual"
+	case identityv1.RuntimeMode_RUNTIME_MODE_AUTO_EDITS:
+		return "accept-edits"
+	case identityv1.RuntimeMode_RUNTIME_MODE_AUTO:
+		return "auto"
+	case identityv1.RuntimeMode_RUNTIME_MODE_FULL_ACCESS:
+		return "bypass-permissions"
+	default:
+		return ""
+	}
+}
+
+func (s *session) SetModes(ctx context.Context, rm identityv1.RuntimeMode, _ sessionv1.InteractionMode) error {
+	m := herPermissionMode(rm)
+	if m == "" {
+		return nil
+	}
+	return s.conv.Op(ctx, map[string]any{"type": "set_permission_mode", "mode": m})
 }
 
 // SetTitle names her conversation as the session is named (runtime.Titler).
@@ -381,7 +425,12 @@ func (s *session) Close() error {
 		for _, cancel := range s.asks {
 			cancel()
 		}
+		settled := s.settledAgents
+		s.settledAgents = nil
 		s.mu.Unlock()
+		for _, bg := range settled {
+			s.emit(bg)
+		}
 		close(s.closed)
 		_ = s.conv.Close()
 		s.emitMu.Lock()

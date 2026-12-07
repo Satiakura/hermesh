@@ -68,6 +68,32 @@ final class HerPlace {
         chats[key(machineID, conversation)]
     }
 
+    func peekBotID(_ machineID: String) -> String? {
+        guard !machineID.isEmpty else { return nil }
+        return existingChat(machineID)?.bot?.id
+    }
+
+    func peekPermissionMode(_ machineID: String) -> String? {
+        guard !machineID.isEmpty else { return nil }
+        if let m = existingChat(machineID)?.session?.permissionMode, !m.isEmpty {
+            return m
+        }
+        for chat in chats.values where chat.machineID == machineID {
+            if let m = chat.session?.permissionMode, !m.isEmpty {
+                return m
+            }
+        }
+        return nil
+    }
+
+    func notePermissionMode(_ machineID: String, _ mode: String) {
+        guard !machineID.isEmpty, !mode.isEmpty else { return }
+        for chat in chats.values where chat.machineID == machineID {
+            chat.live?.permissionMode = mode
+            chat.kept?.session?.permissionMode = mode
+        }
+    }
+
     func stop() {
         for chat in chats.values { chat.stop() }
         chats.removeAll()
@@ -237,6 +263,7 @@ final class HerChat {
             #endif
             #if targetEnvironment(simulator)
             if DemoService.herReentryRepro { return demo.reentryHer }
+            if DemoService.selectionRegression { return demo.selectionHer }
             if DemoService.perfSuite { return demo.perfHer }
             #endif
             return demo.herReview
@@ -700,6 +727,8 @@ final class HerChat {
         }
         do {
             _ = try await conv.call("session/op", ["session_id": .string(id), "op": o])
+            return true
+        } catch let rpc as HerRPCError where rpc.kind == "approval_not_pending" && (o["type"].string == "approval" || o["type"].string == "agent_approval") {
             return true
         } catch {
             report(error)

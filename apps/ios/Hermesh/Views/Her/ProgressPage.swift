@@ -366,7 +366,6 @@ private struct Well<Content: View>: View {
 private struct StepBeat: View {
     let count: Int
     @Environment(\.accessibilityReduceMotion) private var still
-    @State private var low = false
     private static let heights: [CGFloat] = [8, 12, 8, 16, 11, 8, 16, 12, 16, 11, 8, 14]
 
     var body: some View {
@@ -374,17 +373,27 @@ private struct StepBeat: View {
         HStack(alignment: .bottom, spacing: 3) {
             ForEach(0..<n, id: \.self) { i in
                 let last = i == n - 1
-                Capsule().fill(Color.accentColor.opacity(last ? 1 : 0.34))
-                    .frame(width: 4, height: Self.heights[(count - n + i + Self.heights.count) % Self.heights.count])
-                    .scaleEffect(x: 1, y: last && low ? 0.45 : 1, anchor: .bottom)
+                let height = Self.heights[(count - n + i + Self.heights.count) % Self.heights.count]
+                if last && !still {
+                    // The beat is the render server's (LayerLoop): the page shows it for as long as she works.
+                    LayerLoop { c in
+                        let bar = CALayer()
+                        bar.backgroundColor = c.color(c.accent)
+                        bar.cornerRadius = c.size.width / 2
+                        bar.anchorPoint = CGPoint(x: 0.5, y: 1)
+                        bar.bounds = CGRect(origin: .zero, size: c.size)
+                        bar.position = CGPoint(x: c.size.width / 2, y: c.size.height)
+                        c.host.addSublayer(bar)
+                        c.loop(c.basic("transform.scale.y", from: 1, to: 0.45, duration: 0.9, timing: .easeInOut, reverses: true), on: bar, key: "beat", period: 1.8)
+                    }
+                    .frame(width: 4, height: height)
+                } else {
+                    Capsule().fill(Color.accentColor.opacity(last ? 1 : 0.34)).frame(width: 4, height: height)
+                }
             }
         }
         .frame(height: 18, alignment: .bottom)
         .accessibilityHidden(true)
-        .onAppear {
-            guard !still else { return }
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { low = true }
-        }
     }
 }
 
@@ -785,12 +794,12 @@ struct ProgressAgentPage: View {
 /// A row of a sub-agent's record, as a session's conversation has its rows: a message to it or its own words, how a
 /// task of its ended, or its thoughts and calls in a row, one group. end: the last words of a round.
 private enum AgentRow: Identifiable {
-    case step(HerStep)
+    case step(HerStep, copyText: String?)
     case work(key: String, [HerStep])
 
     var id: String {
         switch self {
-        case .step(let s): s.key
+        case .step(let s, _): s.key
         case .work(let key, _): key
         }
     }
@@ -802,14 +811,34 @@ private func agentRows(_ all: [HerStep], running: Bool, failed: Bool) -> [AgentR
     let steps = { if case .said? = all.first?.kind { Array(all.dropFirst()) } else { all } }()
     let last = failed ? steps.lastIndex { if case .ended = $0.kind { true } else { false } } : nil
     var out: [AgentRow] = []
+    var roundTexts: [String] = []
+    var roundLastIdx: Int?
+    func flushRound() {
+        if let idx = roundLastIdx, !roundTexts.isEmpty, case .step(let prev, _) = out[idx] {
+            out[idx] = .step(prev, copyText: roundTexts.joined(separator: "\n\n"))
+        }
+        roundTexts.removeAll(keepingCapacity: true)
+        roundLastIdx = nil
+    }
     for (i, s) in steps.enumerated() where i != last {
         switch s.kind {
         case .thinking, .tool:
             if case .work(let key, let items) = out.last { out[out.count - 1] = .work(key: key, items + [s]) } else { out.append(.work(key: s.key, [s])) }
+        case .said:
+            flushRound()
+            out.append(.step(s, copyText: nil))
+        case .text(let text):
+            let trimmed = text.replacingOccurrences(of: #"^\n+|\n+$"#, with: "", options: .regularExpression)
+            if !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                roundTexts.append(trimmed)
+                roundLastIdx = out.count
+            }
+            out.append(.step(s, copyText: nil))
         default:
-            out.append(.step(s))
+            out.append(.step(s, copyText: nil))
         }
     }
+    if !running { flushRound() }
     return out
 }
 
@@ -824,17 +853,20 @@ private struct AgentRowView: View {
             ToolFold(summary: herWorkSummary(items), running: items.contains(where: atWorkNow), ids: items.map(\.key)) { key in
                 if let s = items.first(where: { $0.key == key }) { WorkLine(step: s, inCard: true) }
             }
-        case .step(let s):
+        case .step(let s, let copyText):
             switch s.kind {
             case .said(let text):
                 // What Her told it after it began: as what was sent to it.
                 PromptBubble(text: text, sent: nil) { EmptyView() }
             case .text(let text):
-                MarkdownText(text: text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .contextMenu { CopyMenu(text: text, sent: nil) }
-                    .padding(.bottom, 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    MarkdownText(text: text, selecting: MessageSelecting(message: [.copy(text)]))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let copyText, !copyText.isEmpty {
+                        ReplyCopyButton(text: copyText)
+                    }
+                }
+                .padding(.bottom, copyText != nil ? 2 : 8)
             case .ended(let outcome, let error):
                 if outcome == "failed" {
                     FailLine(title: String(localized: "It failed, and stopped here"), message: error?.message ?? "")

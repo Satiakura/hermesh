@@ -598,6 +598,9 @@ public enum SigningPreview {
             return Card(type: type, title: String(localized: "Limit what threads may do on \(target)", bundle: .hermeshKit), who: who,
                         lines: [String(localized: "At most: \(mode)", bundle: .hermeshKit)],
                         why: String(localized: "Once approved, whoever starts them, its threads ask before anything beyond this.", bundle: .hermeshKit))
+        case .updateMachine:
+            return Card(type: type, title: String(localized: "Update Hermesh on \(target)", bundle: .hermeshKit), who: who, lines: [],
+                        why: String(localized: "Downloads and installs the latest signed Hermesh release on this environment.", bundle: .hermeshKit))
         case .none:
             throw Refusal.unsupported(type)
         }
@@ -728,6 +731,7 @@ public func codingAgentTitle(_ name: String) -> String {
     case "qoder-cn": return "Qoder CN"
     case "deepseek": return "DeepSeek Harness"
     case "codebuddy": return "CodeBuddy Code"
+    case "minimax": return "MiniMax Code"
     case "grok": return "Grok"
     default: return name
     }

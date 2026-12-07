@@ -243,7 +243,6 @@ func (o *Owner) leaveAsMachine(ctx context.Context, forceLocal bool) error {
 	defer o.setLeavingPhase("")
 	o.mu.Lock()
 	n := o.localMachine
-	hasRunCtx := o.runCtx != nil && o.runCtx.Err() == nil
 	o.mu.Unlock()
 	if n != nil && !forceLocal {
 		n.Local().InterruptActive(ctx)
@@ -267,7 +266,7 @@ func (o *Owner) leaveAsMachine(ctx context.Context, forceLocal bool) error {
 	defer o.localStartMu.Unlock()
 	o.mu.Lock()
 	n = o.localMachine
-	hasRunCtx = o.runCtx != nil && o.runCtx.Err() == nil
+	hasRunCtx := o.runCtx != nil && o.runCtx.Err() == nil
 	o.mu.Unlock()
 	if n != nil && !o.cfg.NoLocalMachine {
 		_, err := n.DemoteToLocal()
@@ -304,7 +303,7 @@ func onlyMachineProjects(ctx context.Context, l *machine.Local) (*localv1.ListPr
 	out := &localv1.ListProjectsResponse{}
 	for _, p := range res.Projects {
 		out.Projects = append(out.Projects, &localv1.Project{MachineId: id, ProjectId: p.ProjectId, DefaultBaseRef: p.DefaultBaseRef, Workspace: p.Workspace,
-			Description: p.Description, Agents: p.Agents, Path: p.Path, Repo: p.Repo})
+			Description: p.Description, Agents: p.Agents, Path: p.Path, Repo: p.Repo, RepoIdentity: p.RepoIdentity})
 	}
 	return out, nil
 }

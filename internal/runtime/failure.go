@@ -11,10 +11,12 @@ import (
 
 // Failure explains why a turn or a session start failed.
 type Failure struct {
-	Kind       sessionv1.FailureKind
-	Message    string
-	HTTPStatus int
-	RetryAfter time.Duration
+	Kind         sessionv1.FailureKind
+	Message      string
+	Hint         string
+	NonRetryable bool
+	HTTPStatus   int
+	RetryAfter   time.Duration
 }
 
 // GetKind returns the kind (UNSPECIFIED for nil).
@@ -74,6 +76,7 @@ var kinds = map[sessionv1.FailureKind]kindInfo{
 	sessionv1.FailureKind_FAILURE_KIND_START_FAILED:         {false, "the agent could not be started; run `hermeshd doctor` on the machine"},
 	sessionv1.FailureKind_FAILURE_KIND_INTERRUPTED:          {false, "the turn was stopped on purpose; send a message to go on in this session"},
 	sessionv1.FailureKind_FAILURE_KIND_BASE_REF_UNAVAILABLE: {false, "check the base ref name, and that the branch or tag is on the project's remote (the machine fetches it from there), then send another message in the same session to retry the original task"},
+	sessionv1.FailureKind_FAILURE_KIND_WORKSPACE:            {false, "resolve the workspace or Git branch conflict in the project folder, then retry or send another message in the same session"},
 	sessionv1.FailureKind_FAILURE_KIND_UNKNOWN:              {false, ""},
 }
 
@@ -112,7 +115,12 @@ func (f *Failure) Proto() *sessionv1.Failure {
 		k = sessionv1.FailureKind_FAILURE_KIND_UNKNOWN
 	}
 	msg, _ := Truncate(Redact(strings.TrimSpace(f.Message)), 2<<10)
-	return &sessionv1.Failure{Kind: k, Message: msg, Retryable: kinds[k].retryable, Hint: kinds[k].hint,
+	retryable := kinds[k].retryable && !f.NonRetryable
+	hint := kinds[k].hint
+	if f.Hint != "" {
+		hint = f.Hint
+	}
+	return &sessionv1.Failure{Kind: k, Message: msg, Retryable: retryable, Hint: hint,
 		RetryAfterSeconds: uint32(f.RetryAfter / time.Second), HttpStatus: uint32(f.HTTPStatus)}
 }
 

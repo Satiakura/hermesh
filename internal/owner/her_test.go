@@ -881,6 +881,7 @@ func TestHerSignin(t *testing.T) {
 	}{
 		{"ja-JP,ja;q=0.9,en;q=0.8", "このウィンドウを閉じて Hermesh に戻ってください。"},
 		{"ko-KR,ko;q=0.9,en;q=0.8", "이제 이 창을 닫고 Hermesh로 돌아가도 됩니다."},
+		{"de-DE,de;q=0.9,en;q=0.8", "Du kannst dieses Fenster jetzt schließen und zu Hermesh zurückkehren."},
 		{"en-US,ja;q=0.9", "You can close this window and go back to Hermesh."},
 	} {
 		if page := signinPageFor(tc.accept); !strings.Contains(page, tc.want) {
@@ -951,7 +952,7 @@ func TestHerSigninKeepsItsPort(t *testing.T) {
 	if moved == kept {
 		t.Fatal("a port something else holds")
 	}
-	if id, redirect = s.start("/callback"); port(redirect) != moved {
+	if _, redirect = s.start("/callback"); port(redirect) != moved {
 		t.Fatalf("the new port %s is not kept: %s", moved, port(redirect))
 	}
 }

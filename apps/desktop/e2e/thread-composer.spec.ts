@@ -372,7 +372,7 @@ test("a new session's branch: a worktree from another branch, and the project's 
     await plus.getByRole("menuitemradio", { name: /受控审批/ }).click();
     await pickFrom(page.getByRole("button", { name: "项目" }), page.getByTestId("project-item-scratch"));
     await bar.getByRole("button", { name: "添加附件" }).click();
-    await expect(plus.getByRole("menuitemradio", { checked: true })).toContainText("智能自动");
+    await expect(plus.getByRole("menuitemradio", { checked: true })).toContainText("受控审批");
     await plus.getByRole("menuitemradio", { name: /完全权限/ }).click();
     await pickFrom(page.getByRole("button", { name: "项目" }), page.getByTestId(`project-item-${name}`));
     await page.locator(".side-nav").getByRole("button", { name: /^概览/ }).click();
@@ -580,7 +580,8 @@ test("a new session aimed at a machine gone offline: its projects and models as 
     // Back on New Session aimed at work-mac: the notice sits under the environment picker, not over the composer.
     await page.getByTestId("nav-new-thread").click();
     await page.getByRole("button", { name: "环境" }).click();
-    await expect(page.getByTestId("machine-item-work-mac")).toContainText("离线 · 消息会排队到它上线", { timeout: 60_000 });
+    await expect(page.getByTestId("machine-item-work-mac").locator("[data-env-state]")).toHaveAttribute("data-env-state", "offline", { timeout: 60_000 });
+    await expect(page.getByTestId("machine-item-work-mac").locator("[data-env-lit]")).toHaveAttribute("data-env-lit", "false");
     await page.getByTestId("machine-item-work-mac").click();
     await expect(page.locator(".th-ask-after").getByTestId("connection-line")).toHaveText("work-mac 离线 · 消息会排队到它上线", { timeout: 15_000 });
     await expect(page.locator(".cmp-col").getByTestId("connection-line")).toHaveCount(0);

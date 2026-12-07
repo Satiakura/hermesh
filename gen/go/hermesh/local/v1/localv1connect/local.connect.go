@@ -116,6 +116,12 @@ const (
 	// LocalServiceSetMachinePausedProcedure is the fully-qualified name of the LocalService's
 	// SetMachinePaused RPC.
 	LocalServiceSetMachinePausedProcedure = "/hermesh.local.v1.LocalService/SetMachinePaused"
+	// LocalServiceUpdateMachineProcedure is the fully-qualified name of the LocalService's
+	// UpdateMachine RPC.
+	LocalServiceUpdateMachineProcedure = "/hermesh.local.v1.LocalService/UpdateMachine"
+	// LocalServiceReportLocalUpdateProcedure is the fully-qualified name of the LocalService's
+	// ReportLocalUpdate RPC.
+	LocalServiceReportLocalUpdateProcedure = "/hermesh.local.v1.LocalService/ReportLocalUpdate"
 	// LocalServiceMaintainProviderProcedure is the fully-qualified name of the LocalService's
 	// MaintainProvider RPC.
 	LocalServiceMaintainProviderProcedure = "/hermesh.local.v1.LocalService/MaintainProvider"
@@ -254,6 +260,12 @@ const (
 	// LocalServiceRegisterPushProcedure is the fully-qualified name of the LocalService's RegisterPush
 	// RPC.
 	LocalServiceRegisterPushProcedure = "/hermesh.local.v1.LocalService/RegisterPush"
+	// LocalServiceMigrateSessionProcedure is the fully-qualified name of the LocalService's
+	// MigrateSession RPC.
+	LocalServiceMigrateSessionProcedure = "/hermesh.local.v1.LocalService/MigrateSession"
+	// LocalServiceCancelSessionMigrationProcedure is the fully-qualified name of the LocalService's
+	// CancelSessionMigration RPC.
+	LocalServiceCancelSessionMigrationProcedure = "/hermesh.local.v1.LocalService/CancelSessionMigration"
 )
 
 // LocalServiceClient is a client for the hermesh.local.v1.LocalService service.
@@ -332,6 +344,10 @@ type LocalServiceClient interface {
 	ListMachines(context.Context, *v1.ListMachinesRequest) (*v1.ListMachinesResponse, error)
 	RenameMachine(context.Context, *v1.RenameMachineRequest) (*v1.RenameMachineResponse, error)
 	SetMachinePaused(context.Context, *v1.SetMachinePausedRequest) (*v1.SetMachinePausedResponse, error)
+	// Asks a machine to update Hermesh to the latest signed release (a setting, no Touch ID).
+	UpdateMachine(context.Context, *v1.UpdateMachineRequest) (*v1.UpdateMachineResponse, error)
+	// Reports the desktop app updater's available version or remote-update outcome to its local hermeshd.
+	ReportLocalUpdate(context.Context, *v1.ReportLocalUpdateRequest) (*v1.ReportLocalUpdateResponse, error)
 	// What a coding agent's sessions on a machine run with when the client
 	// starting one names no model (a setting, no Touch ID).
 	MaintainProvider(context.Context, *v1.MaintainProviderRequest) (*v1.MaintainProviderResponse, error)
@@ -450,6 +466,9 @@ type LocalServiceClient interface {
 	// push token and notice key, signed with its device key and sent to the
 	// relay, which hands them to the owner's machines.
 	RegisterPush(context.Context, *v1.RegisterPushRequest) (*v1.RegisterPushResponse, error)
+	// Cross-environment session migration (docs/session-migration.md).
+	MigrateSession(context.Context, *v1.MigrateSessionRequest) (*connect.ServerStreamForClient[v1.MigrateSessionProgress], error)
+	CancelSessionMigration(context.Context, *v1.CancelSessionMigrationRequest) (*v1.CancelSessionMigrationResponse, error)
 }
 
 // NewLocalServiceClient constructs a client for the hermesh.local.v1.LocalService service. By
@@ -641,6 +660,18 @@ func NewLocalServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			httpClient,
 			baseURL+LocalServiceSetMachinePausedProcedure,
 			connect.WithSchema(localServiceMethods.ByName("SetMachinePaused")),
+			connect.WithClientOptions(opts...),
+		),
+		updateMachine: connect.NewClient[v1.UpdateMachineRequest, v1.UpdateMachineResponse](
+			httpClient,
+			baseURL+LocalServiceUpdateMachineProcedure,
+			connect.WithSchema(localServiceMethods.ByName("UpdateMachine")),
+			connect.WithClientOptions(opts...),
+		),
+		reportLocalUpdate: connect.NewClient[v1.ReportLocalUpdateRequest, v1.ReportLocalUpdateResponse](
+			httpClient,
+			baseURL+LocalServiceReportLocalUpdateProcedure,
+			connect.WithSchema(localServiceMethods.ByName("ReportLocalUpdate")),
 			connect.WithClientOptions(opts...),
 		),
 		maintainProvider: connect.NewClient[v1.MaintainProviderRequest, v1.MaintainProviderResponse](
@@ -943,6 +974,18 @@ func NewLocalServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(localServiceMethods.ByName("RegisterPush")),
 			connect.WithClientOptions(opts...),
 		),
+		migrateSession: connect.NewClient[v1.MigrateSessionRequest, v1.MigrateSessionProgress](
+			httpClient,
+			baseURL+LocalServiceMigrateSessionProcedure,
+			connect.WithSchema(localServiceMethods.ByName("MigrateSession")),
+			connect.WithClientOptions(opts...),
+		),
+		cancelSessionMigration: connect.NewClient[v1.CancelSessionMigrationRequest, v1.CancelSessionMigrationResponse](
+			httpClient,
+			baseURL+LocalServiceCancelSessionMigrationProcedure,
+			connect.WithSchema(localServiceMethods.ByName("CancelSessionMigration")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -978,6 +1021,8 @@ type localServiceClient struct {
 	listMachines             *connect.Client[v1.ListMachinesRequest, v1.ListMachinesResponse]
 	renameMachine            *connect.Client[v1.RenameMachineRequest, v1.RenameMachineResponse]
 	setMachinePaused         *connect.Client[v1.SetMachinePausedRequest, v1.SetMachinePausedResponse]
+	updateMachine            *connect.Client[v1.UpdateMachineRequest, v1.UpdateMachineResponse]
+	reportLocalUpdate        *connect.Client[v1.ReportLocalUpdateRequest, v1.ReportLocalUpdateResponse]
 	maintainProvider         *connect.Client[v1.MaintainProviderRequest, v1.MaintainProviderResponse]
 	setAgentDefaults         *connect.Client[v1.SetAgentDefaultsRequest, v1.SetAgentDefaultsResponse]
 	setAgentEnabled          *connect.Client[v1.SetAgentEnabledRequest, v1.SetAgentEnabledResponse]
@@ -1028,6 +1073,8 @@ type localServiceClient struct {
 	watchSessions            *connect.Client[v1.WatchSessionsRequest, v1.WatchSessionsResponse]
 	queryWork                *connect.Client[v1.QueryWorkRequest, v1.QueryWorkResponse]
 	registerPush             *connect.Client[v1.RegisterPushRequest, v1.RegisterPushResponse]
+	migrateSession           *connect.Client[v1.MigrateSessionRequest, v1.MigrateSessionProgress]
+	cancelSessionMigration   *connect.Client[v1.CancelSessionMigrationRequest, v1.CancelSessionMigrationResponse]
 }
 
 // GetStatus calls hermesh.local.v1.LocalService.GetStatus.
@@ -1286,6 +1333,24 @@ func (c *localServiceClient) RenameMachine(ctx context.Context, req *v1.RenameMa
 // SetMachinePaused calls hermesh.local.v1.LocalService.SetMachinePaused.
 func (c *localServiceClient) SetMachinePaused(ctx context.Context, req *v1.SetMachinePausedRequest) (*v1.SetMachinePausedResponse, error) {
 	response, err := c.setMachinePaused.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
+// UpdateMachine calls hermesh.local.v1.LocalService.UpdateMachine.
+func (c *localServiceClient) UpdateMachine(ctx context.Context, req *v1.UpdateMachineRequest) (*v1.UpdateMachineResponse, error) {
+	response, err := c.updateMachine.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
+// ReportLocalUpdate calls hermesh.local.v1.LocalService.ReportLocalUpdate.
+func (c *localServiceClient) ReportLocalUpdate(ctx context.Context, req *v1.ReportLocalUpdateRequest) (*v1.ReportLocalUpdateResponse, error) {
+	response, err := c.reportLocalUpdate.CallUnary(ctx, connect.NewRequest(req))
 	if response != nil {
 		return response.Msg, err
 	}
@@ -1734,6 +1799,20 @@ func (c *localServiceClient) RegisterPush(ctx context.Context, req *v1.RegisterP
 	return nil, err
 }
 
+// MigrateSession calls hermesh.local.v1.LocalService.MigrateSession.
+func (c *localServiceClient) MigrateSession(ctx context.Context, req *v1.MigrateSessionRequest) (*connect.ServerStreamForClient[v1.MigrateSessionProgress], error) {
+	return c.migrateSession.CallServerStream(ctx, connect.NewRequest(req))
+}
+
+// CancelSessionMigration calls hermesh.local.v1.LocalService.CancelSessionMigration.
+func (c *localServiceClient) CancelSessionMigration(ctx context.Context, req *v1.CancelSessionMigrationRequest) (*v1.CancelSessionMigrationResponse, error) {
+	response, err := c.cancelSessionMigration.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
 // LocalServiceHandler is an implementation of the hermesh.local.v1.LocalService service.
 type LocalServiceHandler interface {
 	GetStatus(context.Context, *v1.GetStatusRequest) (*v1.GetStatusResponse, error)
@@ -1810,6 +1889,10 @@ type LocalServiceHandler interface {
 	ListMachines(context.Context, *v1.ListMachinesRequest) (*v1.ListMachinesResponse, error)
 	RenameMachine(context.Context, *v1.RenameMachineRequest) (*v1.RenameMachineResponse, error)
 	SetMachinePaused(context.Context, *v1.SetMachinePausedRequest) (*v1.SetMachinePausedResponse, error)
+	// Asks a machine to update Hermesh to the latest signed release (a setting, no Touch ID).
+	UpdateMachine(context.Context, *v1.UpdateMachineRequest) (*v1.UpdateMachineResponse, error)
+	// Reports the desktop app updater's available version or remote-update outcome to its local hermeshd.
+	ReportLocalUpdate(context.Context, *v1.ReportLocalUpdateRequest) (*v1.ReportLocalUpdateResponse, error)
 	// What a coding agent's sessions on a machine run with when the client
 	// starting one names no model (a setting, no Touch ID).
 	MaintainProvider(context.Context, *v1.MaintainProviderRequest) (*v1.MaintainProviderResponse, error)
@@ -1928,6 +2011,9 @@ type LocalServiceHandler interface {
 	// push token and notice key, signed with its device key and sent to the
 	// relay, which hands them to the owner's machines.
 	RegisterPush(context.Context, *v1.RegisterPushRequest) (*v1.RegisterPushResponse, error)
+	// Cross-environment session migration (docs/session-migration.md).
+	MigrateSession(context.Context, *v1.MigrateSessionRequest, *connect.ServerStream[v1.MigrateSessionProgress]) error
+	CancelSessionMigration(context.Context, *v1.CancelSessionMigrationRequest) (*v1.CancelSessionMigrationResponse, error)
 }
 
 // NewLocalServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -2115,6 +2201,18 @@ func NewLocalServiceHandler(svc LocalServiceHandler, opts ...connect.HandlerOpti
 		LocalServiceSetMachinePausedProcedure,
 		svc.SetMachinePaused,
 		connect.WithSchema(localServiceMethods.ByName("SetMachinePaused")),
+		connect.WithHandlerOptions(opts...),
+	)
+	localServiceUpdateMachineHandler := connect.NewUnaryHandlerSimple(
+		LocalServiceUpdateMachineProcedure,
+		svc.UpdateMachine,
+		connect.WithSchema(localServiceMethods.ByName("UpdateMachine")),
+		connect.WithHandlerOptions(opts...),
+	)
+	localServiceReportLocalUpdateHandler := connect.NewUnaryHandlerSimple(
+		LocalServiceReportLocalUpdateProcedure,
+		svc.ReportLocalUpdate,
+		connect.WithSchema(localServiceMethods.ByName("ReportLocalUpdate")),
 		connect.WithHandlerOptions(opts...),
 	)
 	localServiceMaintainProviderHandler := connect.NewUnaryHandlerSimple(
@@ -2417,6 +2515,18 @@ func NewLocalServiceHandler(svc LocalServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(localServiceMethods.ByName("RegisterPush")),
 		connect.WithHandlerOptions(opts...),
 	)
+	localServiceMigrateSessionHandler := connect.NewServerStreamHandlerSimple(
+		LocalServiceMigrateSessionProcedure,
+		svc.MigrateSession,
+		connect.WithSchema(localServiceMethods.ByName("MigrateSession")),
+		connect.WithHandlerOptions(opts...),
+	)
+	localServiceCancelSessionMigrationHandler := connect.NewUnaryHandlerSimple(
+		LocalServiceCancelSessionMigrationProcedure,
+		svc.CancelSessionMigration,
+		connect.WithSchema(localServiceMethods.ByName("CancelSessionMigration")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/hermesh.local.v1.LocalService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case LocalServiceGetStatusProcedure:
@@ -2479,6 +2589,10 @@ func NewLocalServiceHandler(svc LocalServiceHandler, opts ...connect.HandlerOpti
 			localServiceRenameMachineHandler.ServeHTTP(w, r)
 		case LocalServiceSetMachinePausedProcedure:
 			localServiceSetMachinePausedHandler.ServeHTTP(w, r)
+		case LocalServiceUpdateMachineProcedure:
+			localServiceUpdateMachineHandler.ServeHTTP(w, r)
+		case LocalServiceReportLocalUpdateProcedure:
+			localServiceReportLocalUpdateHandler.ServeHTTP(w, r)
 		case LocalServiceMaintainProviderProcedure:
 			localServiceMaintainProviderHandler.ServeHTTP(w, r)
 		case LocalServiceSetAgentDefaultsProcedure:
@@ -2579,6 +2693,10 @@ func NewLocalServiceHandler(svc LocalServiceHandler, opts ...connect.HandlerOpti
 			localServiceQueryWorkHandler.ServeHTTP(w, r)
 		case LocalServiceRegisterPushProcedure:
 			localServiceRegisterPushHandler.ServeHTTP(w, r)
+		case LocalServiceMigrateSessionProcedure:
+			localServiceMigrateSessionHandler.ServeHTTP(w, r)
+		case LocalServiceCancelSessionMigrationProcedure:
+			localServiceCancelSessionMigrationHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2706,6 +2824,14 @@ func (UnimplementedLocalServiceHandler) RenameMachine(context.Context, *v1.Renam
 
 func (UnimplementedLocalServiceHandler) SetMachinePaused(context.Context, *v1.SetMachinePausedRequest) (*v1.SetMachinePausedResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.local.v1.LocalService.SetMachinePaused is not implemented"))
+}
+
+func (UnimplementedLocalServiceHandler) UpdateMachine(context.Context, *v1.UpdateMachineRequest) (*v1.UpdateMachineResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.local.v1.LocalService.UpdateMachine is not implemented"))
+}
+
+func (UnimplementedLocalServiceHandler) ReportLocalUpdate(context.Context, *v1.ReportLocalUpdateRequest) (*v1.ReportLocalUpdateResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.local.v1.LocalService.ReportLocalUpdate is not implemented"))
 }
 
 func (UnimplementedLocalServiceHandler) MaintainProvider(context.Context, *v1.MaintainProviderRequest) (*v1.MaintainProviderResponse, error) {
@@ -2906,4 +3032,12 @@ func (UnimplementedLocalServiceHandler) QueryWork(context.Context, *v1.QueryWork
 
 func (UnimplementedLocalServiceHandler) RegisterPush(context.Context, *v1.RegisterPushRequest) (*v1.RegisterPushResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.local.v1.LocalService.RegisterPush is not implemented"))
+}
+
+func (UnimplementedLocalServiceHandler) MigrateSession(context.Context, *v1.MigrateSessionRequest, *connect.ServerStream[v1.MigrateSessionProgress]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.local.v1.LocalService.MigrateSession is not implemented"))
+}
+
+func (UnimplementedLocalServiceHandler) CancelSessionMigration(context.Context, *v1.CancelSessionMigrationRequest) (*v1.CancelSessionMigrationResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hermesh.local.v1.LocalService.CancelSessionMigration is not implemented"))
 }

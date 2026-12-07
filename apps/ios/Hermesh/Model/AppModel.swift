@@ -84,6 +84,7 @@ enum SheetKind: Identifiable, Hashable {
     case account
     case pairing(String) // pairing code
     case sessionInfo(String)
+    case sessionChanges(String, Int) // session id, turn ordinal (0 = all)
     case renew(String) // grant id
     case scope(String) // grant id
     /// mcp: opened on MCP (after turning it on from there).
@@ -96,6 +97,8 @@ enum SheetKind: Identifiable, Hashable {
     case addDevice
     case addProject(String, forSession: Bool = false) // machine id; from a new session, which takes it
     case search
+    /// Cross-environment session move confirmation & resolver (session id, target machine id).
+    case migrateSession(String, String)
     /// An agent's doorbell: see and change it.
     case wake(String, String, Wake) // client id, the agent's name
 
@@ -274,7 +277,7 @@ final class AppModel {
     /// The Her entry: the environment shown, and each one's chat.
     let her: HerPlace
     let isDemo: Bool
-    var demoAppearance = "system"
+    var demoAppearance = ProcessInfo.processInfo.arguments.contains("-DemoDarkAppearance") ? "dark" : "system"
 
     /// Why what shows is not current, while it is not (the sync line).
     var sync: Sync? {
@@ -397,6 +400,12 @@ final class AppModel {
     var collapsedTrees: Set<String> = [] { didSet { save(collapsedTrees, "collapsedTrees") } }
     var pinnedOrder: [String] = [] { didSet { save(pinnedOrder, "pinnedOrder") } }
     var activeOrder: [String] = [] { didSet { save(activeOrder, "activeOrder") } }
+    var sectionOrder: [String: [String]] = [:] { didSet { save(sectionOrder, "sectionOrder") } }
+    @ObservationIgnored var draggingSessionID: String?
+    var sessionDropHighlight: SessionDropHighlight?
+    var migrations: [String: SessionMigrationJob] = [:]
+    @ObservationIgnored var migrationTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var migrationClearTasks: [String: Task<Void, Never>] = [:]
     var toast: Toast?
     var problem: String?
     /// Pairing requests the owner put off ("Deny"): hidden until they expire.
@@ -436,6 +445,7 @@ final class AppModel {
         collapsedTrees = Self.saved("collapsedTrees") ?? []
         pinnedOrder = Self.saved("pinnedOrder") ?? []
         activeOrder = Self.saved("activeOrder") ?? []
+        sectionOrder = Self.saved("sectionOrder") ?? [:]
         menuRail = Self.saved("menuRail") ?? false
         menuWidth = Self.saved("menuWidth") ?? 322
         herLater = Self.saved("herLater") ?? false
@@ -972,6 +982,10 @@ final class AppModel {
             open(.session(session))
         } else if let machine = info["her"] as? String {
             openHer(machineID: machine)
+        } else if let machine = info["machine"] as? String, !machine.isEmpty {
+            sheet = nil
+            open(.machines)
+            path = [.machine(machine)]
         }
     }
 
@@ -1110,11 +1124,6 @@ final class AppModel {
     private func apply(_ r: Hermesh_Local_V1_WatchResponse) {
         let known = machines
         if r.reset {
-            machines = []
-            clients = []
-            devices = []
-            projects = []
-            pairings = []
             cursor = relistedCursor(loaded: cursor, first: r.hasNext ? r.next : nil)
             noOlder = !r.hasNext && cursor == nil
             watched = true
@@ -1127,8 +1136,9 @@ final class AppModel {
         }
         let wasRelay = status.relayConnected
         if r.hasStatus {
-            status = r.status
-            relayDownSince = status.relayConnected ? nil : relayDownSince ?? Date()
+            if status != r.status { status = r.status }
+            let nextDown = status.relayConnected ? nil : relayDownSince ?? Date()
+            if relayDownSince != nextDown { relayDownSince = nextDown }
             if !wasRelay && status.relayConnected {
                 her.wakeRetries()
             }
@@ -1144,9 +1154,15 @@ final class AppModel {
         let prevReachable = Set(known.filter { $0.online && $0.unreachable.isEmpty }.map(\.machineID))
         let prevSyncedReady = Set(known.filter { $0.online && $0.unreachable.isEmpty && !$0.syncing }.map(\.machineID))
         let prevMachineIDs = Set(known.map(\.machineID))
-        machines = upsert(machines, holdingState(r.machines, known: heldKnown, relayConnected: status.relayConnected), removed: r.removedMachineIds, key: \.machineID).sorted {
+        // Each list is set only when it changed: setting one has every view that reads it drawn again, changed or
+        // not, and a message comes at every event of a session that is running.
+        let nextMachines = upsert(r.reset ? [] : machines, holdingState(r.machines, known: heldKnown, relayConnected: status.relayConnected), removed: r.removedMachineIds, key: \.machineID).sorted {
             let cmp = $0.machineName.localizedCaseInsensitiveCompare($1.machineName)
             return cmp == .orderedSame ? $0.machineName < $1.machineName : cmp == .orderedAscending
+        }
+        if nextMachines != machines {
+            machines = nextMachines
+            reconcileMachineUpdates()
         }
         let activeMachineIDs = Set(machines.map(\.machineID))
         knownMachineStatus = knownMachineStatus.filter { activeMachineIDs.contains($0.key) }
@@ -1161,24 +1177,29 @@ final class AppModel {
         let newlyReadyMachineIDs = machines
             .filter { $0.online && $0.unreachable.isEmpty && !$0.syncing && !prevSyncedReady.contains($0.machineID) }
             .map(\.machineID)
-        clients = upsert(clients, r.clients, removed: r.removedGrantIds, key: \.grantID).sorted { $0.label < $1.label }
-        devices = upsert(devices, r.devices, removed: r.removedDeviceKeyIds, key: \.keyID)
-        projects = upsert(projects, r.projects, removed: r.removedProjects.map { "\($0.machineID)/\($0.projectID)" }, key: { "\($0.machineID)/\($0.projectID)" })
+        let nextClients = upsert(r.reset ? [] : clients, r.clients, removed: r.removedGrantIds, key: \.grantID).sorted { $0.label < $1.label }
+        if nextClients != clients { clients = nextClients }
+        let nextDevices = upsert(r.reset ? [] : devices, r.devices, removed: r.removedDeviceKeyIds, key: \.keyID)
+        if nextDevices != devices { devices = nextDevices }
+        let nextProjects = upsert(r.reset ? [] : projects, r.projects, removed: r.removedProjects.map { "\($0.machineID)/\($0.projectID)" }, key: { "\($0.machineID)/\($0.projectID)" })
+        if nextProjects != projects { projects = nextProjects }
         for p in r.pairings { lookedUpPairings.removeValue(forKey: p.code) }
         for code in r.removedPairingCodes { lookedUpPairings.removeValue(forKey: code) }
         lookedUpPairings = lookedUpPairings.filter { !$0.value.hasExpiresAt || $0.value.expiresAt.date > Date() }
-        var nextPairings = upsert(pairings, r.pairings, removed: r.removedPairingCodes, key: \.code)
+        var nextPairings = upsert(r.reset ? [] : pairings, r.pairings, removed: r.removedPairingCodes, key: \.code)
         for p in lookedUpPairings.values where !nextPairings.contains(where: { $0.code == p.code }) {
             nextPairings.append(p)
         }
-        pairings = nextPairings.filter { !dismissedPairings.contains($0.code) }
-        unreachable = machines.filter { !$0.unreachable.isEmpty }.map { m in
+        nextPairings = nextPairings.filter { !dismissedPairings.contains($0.code) }
+        if nextPairings != pairings { pairings = nextPairings }
+        let nextUnreachable = machines.filter { !$0.unreachable.isEmpty }.map { m in
             var u = Unreachable()
             u.machineID = m.machineID
             u.machineName = m.machineName
             u.error = m.unreachable
             return u
         }
+        if nextUnreachable != unreachable { unreachable = nextUnreachable }
         if r.reset {
             let readNow = Set(machines.filter { $0.online && $0.unreachable.isEmpty && !$0.syncing }.map(\.machineID))
             heldSessions = mergeSessions(resetSessions(heldSessions, r.sessions, next: r.hasNext ? r.next : nil, readNow: readNow), [], deleted: r.deletedSessionIds)
@@ -1468,12 +1489,29 @@ final class AppModel {
     func setPinned(_ s: Session, _ pinned: Bool) async {
         guard let api else { return }
         let curPinned = heldSessions.filter { $0.pinned && $0.status != .archived }.map(\.sessionID)
-        var base = pinnedOrder.filter { curPinned.contains($0) }
+        var base = (sectionOrder["pinned:pinned"] ?? pinnedOrder).filter { curPinned.contains($0) }
         for id in curPinned where !base.contains(id) { base.append(id) }
-        pinnedOrder = pinned ? reorderIDs(base, movedID: s.sessionID, slot: 0) : pinnedOrder.filter { $0 != s.sessionID }
+        if pinned {
+            let next = reorderIDs(base, movedID: s.sessionID, slot: 0)
+            pinnedOrder = next
+            sectionOrder["pinned:pinned"] = next
+        } else {
+            pinnedOrder.removeAll { $0 == s.sessionID }
+            sectionOrder["pinned:pinned"]?.removeAll { $0 == s.sessionID }
+        }
         do {
             replace(try await api.setPinned(s.sessionID, pinned))
         } catch { report(error) }
+    }
+
+    var hasCustomSessionOrder: Bool {
+        !activeOrder.isEmpty || !pinnedOrder.isEmpty || !sectionOrder.isEmpty
+    }
+
+    func resetCustomSessionOrder() {
+        activeOrder = []
+        pinnedOrder = []
+        sectionOrder = [:]
     }
 
     func moveSessions(in section: SessionSection, from offsets: IndexSet, to destination: Int) {
@@ -1481,8 +1519,53 @@ final class AppModel {
         ids.move(fromOffsets: offsets, toOffset: destination)
         if section.key == SessionBucket.pinned.rawValue {
             pinnedOrder = ids
-        } else if section.key == SessionBucket.active.rawValue {
-            activeOrder = ids
+            sectionOrder["pinned:pinned"] = ids
+        } else {
+            sectionOrder[section.id] = ids
+            if section.id == "status:active" {
+                activeOrder = ids
+            }
+        }
+    }
+
+    func reorderSession(_ movedID: String, into section: SessionSection, visibleTopIDs: [String], slot: Int) {
+        func insertAt(_ otherIDs: [String], movedID: String, slot: Int) -> [String] {
+            var next = otherIDs.filter { $0 != movedID }
+            next.insert(movedID, at: max(0, min(next.count, slot)))
+            return next
+        }
+        if section.key == SessionBucket.pinned.rawValue {
+            let curPinnedIDs = section.sessions.map(\.sessionID)
+            let nextPinned = insertAt(curPinnedIDs, movedID: movedID, slot: slot)
+            withAnimation(.snappy(duration: 0.24)) {
+                pinnedOrder = nextPinned
+                sectionOrder["pinned:pinned"] = nextPinned
+                collapsed.remove("pinned:pinned")
+            }
+            if let s = session(movedID), !s.pinned, let api {
+                Task {
+                    do { replace(try await api.setPinned(movedID, true)) } catch { report(error) }
+                }
+            }
+        } else {
+            let reorderedVisible = insertAt(visibleTopIDs, movedID: movedID, slot: slot)
+            let hiddenIDs = section.sessions.map(\.sessionID).filter { $0 != movedID && !reorderedVisible.contains($0) }
+            let nextOrder = reorderedVisible + hiddenIDs
+            withAnimation(.snappy(duration: 0.24)) {
+                sectionOrder[section.id] = nextOrder
+                if section.id == "status:active" {
+                    activeOrder = nextOrder
+                }
+                if let s = session(movedID), s.pinned {
+                    pinnedOrder.removeAll { $0 == movedID }
+                    sectionOrder["pinned:pinned"]?.removeAll { $0 == movedID }
+                }
+            }
+            if let s = session(movedID), s.pinned, let api {
+                Task {
+                    do { replace(try await api.setPinned(movedID, false)) } catch { report(error) }
+                }
+            }
         }
     }
 
@@ -1777,6 +1860,120 @@ final class AppModel {
             machines = (try? await api.machines()) ?? machines
             show(paused ? String(localized: "“\(m.machineName)” takes no new sessions") : String(localized: "“\(m.machineName)” takes new sessions again"))
         } catch { report(error) }
+    }
+
+    struct PendingMachineUpdate: Equatable {
+        var fromVersion: String
+        var phase: String
+        var startedAt: Date
+        var settledAt: Date?
+        var ignoredFailedReqID: String = ""
+    }
+
+    var pendingMachineUpdates: [String: PendingMachineUpdate] = [:]
+    private var notifiedUpdateFailures: Set<String> = []
+
+    func machineUpdatePhase(_ m: Machine) -> String? {
+        if m.online, ["waiting", "updating"].contains(m.status.update.phase) {
+            return m.status.update.phase
+        }
+        if let p = pendingMachineUpdates[m.machineID], Date().timeIntervalSince(p.startedAt) < 180 {
+            return p.phase
+        }
+        return nil
+    }
+
+    func runningTasksCount(on m: Machine) -> Int {
+        let activeSessions = sessions.filter {
+            $0.machineID == m.machineID && ($0.isActive || $0.status == .waitingInput)
+        }.count
+        return max(activeSessions, Int(m.status.runningSessions))
+    }
+
+    func updateMachine(_ m: Machine, whenIdle: Bool) async {
+        guard let api else { return }
+        let ver = m.status.version.isEmpty ? m.version : m.status.version
+        let initialPhase = whenIdle && runningTasksCount(on: m) > 0 ? "waiting" : "updating"
+        let ignoredFailed = m.status.update.phase == "failed" ? m.status.update.requestID : ""
+        pendingMachineUpdates[m.machineID] = PendingMachineUpdate(
+            fromVersion: ver,
+            phase: initialPhase,
+            startedAt: Date(),
+            ignoredFailedReqID: ignoredFailed
+        )
+        do {
+            try await api.updateMachine(m.machineID, whenIdle: whenIdle)
+        } catch {
+            pendingMachineUpdates.removeValue(forKey: m.machineID)
+            report(error)
+        }
+    }
+
+    private func reconcileMachineUpdates() {
+        let now = Date()
+        for m in machines {
+            let ver = m.status.version.isEmpty ? m.version : m.status.version
+            let upd = m.status.update
+            if m.online, ["waiting", "updating"].contains(upd.phase) {
+                let existing = pendingMachineUpdates[m.machineID]
+                pendingMachineUpdates[m.machineID] = PendingMachineUpdate(
+                    fromVersion: existing?.fromVersion ?? ver,
+                    phase: upd.phase,
+                    startedAt: now,
+                    settledAt: nil
+                )
+                continue
+            }
+            if m.online, upd.phase == "failed", !upd.error.isEmpty {
+                if let existing = pendingMachineUpdates[m.machineID], existing.ignoredFailedReqID == upd.requestID {
+                    // Retry RPC still in flight; ignore the previous attempt's failure snapshot.
+                    continue
+                }
+                let wasPending = pendingMachineUpdates.removeValue(forKey: m.machineID) != nil
+                let key = "\(m.machineID):\(upd.requestID):\(upd.error)"
+                if wasPending, !notifiedUpdateFailures.contains(key) {
+                    notifiedUpdateFailures.insert(key)
+                    show(String(localized: "“\(m.machineName)” update failed: \(upd.error)"))
+                    postLocalUpdateNotice(kind: "machine_update_failed", machine: m, text: upd.error)
+                }
+                continue
+            }
+            guard var pending = pendingMachineUpdates[m.machineID] else { continue }
+            if m.online, !ver.isEmpty, !pending.fromVersion.isEmpty, isNewerVersion(ver, than: pending.fromVersion) {
+                pendingMachineUpdates.removeValue(forKey: m.machineID)
+                show(String(localized: "“\(m.machineName)” updated to Hermesh \(ver)"))
+                postLocalUpdateNotice(kind: "machine_updated", machine: m, text: ver)
+            } else if !m.online || m.status.version.isEmpty {
+                if now.timeIntervalSince(pending.startedAt) >= 180 {
+                    pendingMachineUpdates.removeValue(forKey: m.machineID)
+                } else if pending.settledAt != nil {
+                    pending.settledAt = nil
+                    pendingMachineUpdates[m.machineID] = pending
+                }
+            } else if upd.phase.isEmpty {
+                let settled = pending.settledAt ?? now
+                if now.timeIntervalSince(settled) > 8 {
+                    pendingMachineUpdates.removeValue(forKey: m.machineID)
+                } else if pending.settledAt == nil {
+                    pending.settledAt = settled
+                    pendingMachineUpdates[m.machineID] = pending
+                }
+            }
+        }
+    }
+
+    private func postLocalUpdateNotice(kind: String, machine m: Machine, text: String) {
+        guard Push.shared.token == nil else { return }
+        var notice = Notice()
+        notice.kind = kind
+        notice.machineID = m.machineID
+        notice.machine = m.machineName
+        notice.text = text
+        let content = UNMutableNotificationContent()
+        content.sound = .default
+        NoticeText.fill(content, with: notice)
+        let req = UNNotificationRequest(identifier: "machine-update-\(m.machineID)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
     }
 
     func maintainProvider(machine: String, operation: Hermesh_Identity_V1_MaintainProvider) async {

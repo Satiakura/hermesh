@@ -1,6 +1,7 @@
 import HermeshProto
 import HermeshSessions
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Full Sessions Hub page: opened as a root page on iPhone Duo (`Root.sessions` from the `</>` tab in the vertical
 /// `UITabBar`) or pushed from Overview's See All (`Route.sessions`, `isRoot: false`). Pairs a live network-aware
@@ -10,6 +11,7 @@ import SwiftUI
 struct SessionsHubView: View {
     var isRoot = true
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var phase
     @Environment(\.barsOnTheSide) private var sideBars
     @Environment(\.physicalVerticalBars) private var physicalVerticalBars
@@ -333,15 +335,16 @@ struct SessionsHubView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Environments")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.medium))
+                    .tracking(0.2)
+                    .foregroundStyle(Color.primary.opacity(colorScheme == .dark ? 0.40 : 0.44))
                 Spacer()
                 Button {
                     model.sheet = .addMachine
                 } label: {
                     Image(systemName: "plus")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.primary.opacity(colorScheme == .dark ? 0.44 : 0.46))
                         .frame(width: 32, height: 28)
                         .contentShape(.rect)
                 }
@@ -432,19 +435,12 @@ struct SessionsHubView: View {
         let selected = selectedMachineID == m.machineID
         let st = pillState(for: m)
         let isOffline: Bool = if case .offline = st { true } else { false }
-        let isMuted = isOffline && !selected
-        let isConnecting: Bool = if case .connecting = st { true } else { false }
+        let isMuted = !badgeState(for: st).isLit && !selected
         let statusTag: (text: String, color: Color)? = switch st {
         case .online(_, let running):
             running > 0 ? ("· \(running)", .secondary) : nil
-        case .connecting(let reconnecting):
-            ("· \(String(localized: reconnecting ? "Reconnecting" : "Connecting…"))", .orange)
-        case .paused:
-            ("· \(String(localized: "Paused"))", .orange)
-        case .unreachable:
-            ("· \(String(localized: "Unreachable"))", .red)
-        case .offline:
-            ("· \(String(localized: "Offline"))", .secondary)
+        default:
+            nil
         }
         let a11yState: String = switch st {
         case .online: String(localized: "Online")
@@ -453,15 +449,24 @@ struct SessionsHubView: View {
         case .unreachable: String(localized: "Unreachable")
         case .offline: String(localized: "Offline")
         }
-        let pillFill: Color = if selected {
+        let pillDropColor: Color? = if case .machinePill(let mID, let allowed) = model.sessionDropHighlight, mID == m.machineID {
+            allowed ? Color.accentColor : Color.orange
+        } else {
+            nil
+        }
+        let pillFill: Color = if let pillDropColor {
+            pillDropColor.opacity(0.14)
+        } else if selected {
             Color(.secondarySystemFill)
         } else if isOffline {
             Color(.tertiarySystemFill).opacity(0.35)
         } else {
             .clear
         }
-        let strokeColor: Color = selected ? Color.accentColor.opacity(0.55) : Color(.separator)
-        let strokeStyle = isOffline ? StrokeStyle(lineWidth: 1, dash: [3.5, 3.5]) : StrokeStyle(lineWidth: 1)
+        let strokeColor: Color = pillDropColor ?? (selected ? Color.accentColor.opacity(0.55) : Color(.separator))
+        let strokeStyle = pillDropColor != nil
+            ? StrokeStyle(lineWidth: 1.5)
+            : (isOffline ? StrokeStyle(lineWidth: 1, dash: [3.5, 3.5]) : StrokeStyle(lineWidth: 1))
 
         return Button {
             withAnimation(.snappy) {
@@ -469,12 +474,13 @@ struct SessionsHubView: View {
             }
         } label: {
             HStack(spacing: 7) {
-                MachineDeviceIcon(machine: m, size: 12)
-                    .foregroundStyle(isMuted ? .secondary : .primary)
-                    .overlay(alignment: .topLeading) {
-                        pillIndicator(st)
-                            .offset(x: -3, y: -3)
-                    }
+                EnvironmentBadge(
+                    machine: m,
+                    explicitState: badgeState(for: st),
+                    size: .sm,
+                    tiled: false,
+                    animationsPaused: animPaused
+                )
                 Text(verbatim: m.machineName)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(isMuted ? .secondary : .primary)
@@ -483,7 +489,6 @@ struct SessionsHubView: View {
                         .font(.caption)
                         .foregroundStyle(tag.color)
                         .monospacedDigit()
-                        .shimmer(isConnecting, paused: animPaused)
                 }
             }
             .padding(.horizontal, 14)
@@ -492,10 +497,10 @@ struct SessionsHubView: View {
             .overlay {
                 Capsule().strokeBorder(strokeColor, style: strokeStyle)
             }
-            .opacity(isMuted ? 0.72 : 1)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
+        .overlay { SessionDropTargetOverlay(model: model, target: .machinePill(m)) }
         .contextMenu {
             Button("Connection Diagnostics", systemImage: "waveform.path.ecg") {
                 diagnosticsMachine = m
@@ -510,32 +515,13 @@ struct SessionsHubView: View {
         .accessibilityIdentifier("hub-env-\(m.machineName)")
     }
 
-    @ViewBuilder private func pillIndicator(_ st: PillConnectionState) -> some View {
+    private func badgeState(for st: PillConnectionState) -> EnvironmentConnectionState {
         switch st {
-        case .online(let highLatency, _):
-            let color: Color = highLatency ? .orange : .green
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-                .overlay { Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.4) }
-                .shadow(color: color.opacity(0.45), radius: 2.5)
-        case .connecting:
-            PulsingMachineDot(color: .orange, paused: animPaused)
-        case .paused:
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 7, height: 7)
-                .overlay { Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.4) }
-        case .unreachable:
-            Circle()
-                .fill(Color.red)
-                .frame(width: 7, height: 7)
-                .overlay { Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.4) }
-        case .offline:
-            Circle()
-                .fill(Color(.systemBackground))
-                .frame(width: 7, height: 7)
-                .overlay { Circle().strokeBorder(Color.secondary, lineWidth: 1.5) }
+        case .online(let highLatency, _): highLatency ? .slow : .online
+        case .connecting: .connecting
+        case .paused: .paused
+        case .unreachable: .unreachable
+        case .offline: .offline
         }
     }
 
@@ -596,37 +582,5 @@ struct SessionsHubView: View {
 private extension View {
     @ViewBuilder func pushedTitle(_ title: LocalizedStringKey, active: Bool) -> some View {
         if active { navigationTitle(title) } else { self }
-    }
-}
-
-/// Timeline-driven breathing indicator dot for machines that are connecting, reconnecting, or syncing inside `List`
-/// (uses `TimelineView` rather than implicit `.repeatForever` so collection-view cell reuse never freezes the pulse).
-private struct PulsingMachineDot: View {
-    let color: Color
-    let paused: Bool
-    @Environment(\.accessibilityReduceMotion) private var still
-
-    var body: some View {
-        if still || paused {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-                .overlay { Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.4) }
-        } else {
-            TimelineView(.animation) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let p = (sin(t * .pi * 1.6) + 1) * 0.5 // smooth 1.25s breathing cycle
-                ZStack {
-                    Circle()
-                        .fill(color.opacity(0.32 * (1 - p)))
-                        .frame(width: 7 + 5 * p, height: 7 + 5 * p)
-                    Circle()
-                        .fill(color.opacity(0.45 + 0.55 * p))
-                        .frame(width: 7, height: 7)
-                        .overlay { Circle().strokeBorder(Color(.systemBackground), lineWidth: 1.3) }
-                }
-            }
-            .frame(width: 12, height: 12)
-        }
     }
 }

@@ -606,6 +606,33 @@ FROM her_bots b LEFT JOIN her_conversations c USING(machine_id) WHERE b.machine_
 	return bot, snapshot, err
 }
 
+// setHerKeptPermissionMode updates the locally kept Her conversation snapshot's permission_mode
+// when the owner switches Her's assistant mode from a page that does not hold bots/open.
+func (s *store) setHerKeptPermissionMode(machineID, botID, session, mode string) {
+	if s == nil || s.db == nil || machineID == "" || botID == "" || session == "" || mode == "" {
+		return
+	}
+	var raw []byte
+	if s.db.QueryRow(`SELECT snapshot FROM her_conversations WHERE machine_id=? AND main_bot_id=? AND main_session_id=?`,
+		machineID, botID, session).Scan(&raw) != nil || len(raw) == 0 {
+		return
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil {
+		return
+	}
+	var sess map[string]json.RawMessage
+	if json.Unmarshal(doc["session"], &sess) != nil || sess == nil {
+		return
+	}
+	sess["permission_mode"], _ = json.Marshal(mode)
+	doc["session"], _ = json.Marshal(sess)
+	if updated, err := json.Marshal(doc); err == nil {
+		_, _ = s.db.Exec(`UPDATE her_conversations SET snapshot=?
+WHERE machine_id=? AND main_bot_id=? AND main_session_id=? AND snapshot=?`, updated, machineID, botID, session, raw)
+	}
+}
+
 // dropHerKept forgets what is kept of the machine's Her.
 func (s *store) dropHerKept(machineID string) error {
 	for _, q := range []string{`DELETE FROM mobile_her_attachment_bindings WHERE machine_id=?`,

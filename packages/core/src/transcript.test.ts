@@ -378,6 +378,29 @@ test("failedWorkspaceSwitch detects in_place switch failure for the active faile
     stayLabel: "留在 main 继续",
   });
 
+  // Busy in_place folder (another session running or waiting for input) marks busy=true and omits stayLabel.
+  const busyProj = create(SessionProjectionSchema, {
+    session: { sessionId: "s" },
+    runs: [{ runId: "r2", ordinal: 2, status: RunStatus.FAILED }],
+    items: [
+      {
+        itemId: "w2",
+        runId: "r2",
+        seq: 1n,
+        kind: TurnItemKind.WORKSPACE,
+        status: "failed",
+        text: 'session "手机权限授权逻辑" is waiting for input in /repo now; finish or stop it before switching branches',
+        workspace: sw,
+      },
+    ],
+  });
+  expect(failedWorkspaceSwitch(busyProj)).toEqual({ currentBranch: "main", targetBranch: "feat/new", busy: true });
+  expect(workspaceSwitchFailureCopy({ currentBranch: "main", targetBranch: "feat/new", busy: true })).toEqual({
+    headline: "无法切到分支 feat/new",
+    hint: "当前目录正被另一个会话占用（位于分支 main）。请先完成或停止该会话，再点击重试。",
+    stayLabel: "",
+  });
+
   // A later run failing for a different reason should not resurrect an earlier switch failure.
   const laterFailedProj = create(SessionProjectionSchema, {
     session: { sessionId: "s" },
@@ -932,4 +955,37 @@ test("modelSwitch rows appear between records for model/provider changes and ski
   expect(switchEndpointLabel(switches[0].to, false)).toBe("Opus 4.6");
   expect(switchEndpointLabel(switches[1].from, true)).toBe("Claude Code · Opus 4.6");
   expect(switchEndpointLabel(switches[1].to, true)).toBe("Codex · gpt-5.4");
+});
+
+test("sessionTranscript emits quiet migration divider row for ENVIRONMENT_MIGRATION", () => {
+  const proj = create(SessionProjectionSchema, {
+    session: create(SessionSchema, { sessionId: "s_dst_1", status: SessionStatus.IDLE }),
+    items: [
+      item(1, "r1", TurnItemKind.USER_MESSAGE, { text: "start" }),
+      item(2, "", TurnItemKind.ENVIRONMENT_MIGRATION, {
+        migration: {
+          fromMachineId: "m_a",
+          fromMachineName: "MacBook",
+          toMachineId: "m_b",
+          toMachineName: "Cloud VPS",
+          fromAgent: "claude",
+          toAgent: "codex",
+          skippedIgnoredFiles: [".env"],
+        },
+      }),
+    ],
+  });
+  const rows = sessionTranscript(proj);
+  const migRows = rows.filter((r) => r.kind === "migration");
+  expect(migRows).toHaveLength(1);
+  expect(migRows[0]).toMatchObject({
+    kind: "migration",
+    info: {
+      fromMachineName: "MacBook",
+      toMachineName: "Cloud VPS",
+      fromAgent: "claude",
+      toAgent: "codex",
+      skippedIgnoredFiles: [".env"],
+    },
+  });
 });

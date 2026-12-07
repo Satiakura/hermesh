@@ -698,7 +698,7 @@ pub mod test_support {
 mod tests {
     use super::*;
     use super::test_support::{prepare_mobile_manual_login, sample_site_login};
-    use her_protocol::card::{AskedBy, CardBody};
+    use her_protocol::card::{AskedBy, CardBody, SiteLoginBody};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[tokio::test]

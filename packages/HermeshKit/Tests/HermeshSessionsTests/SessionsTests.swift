@@ -437,8 +437,8 @@ func ask(_ s: inout Session) {
     let generic = failureHeadline(.unspecified, agent: "Codex")
     let kinds = FailureKind.allCases.filter { ![.unspecified, .unknown, .interrupted].contains($0) }
     #expect(kinds.filter { failureHeadline($0, agent: "Codex") == generic }.isEmpty)
-    // Every one has its Chinese, Japanese, and Korean.
-    for locale in ["zh-Hans", "ja", "ko"] {
+    // Every one has its Chinese, Japanese, Korean, and German.
+    for locale in ["zh-Hans", "ja", "ko", "de"] {
         let lang = Bundle.module.localizations.first { $0.lowercased() == locale.lowercased() }
         let b = lang.flatMap { Bundle.module.path(forResource: $0, ofType: "lproj") }.flatMap(Bundle.init(path:))
         #expect(b != nil, "missing bundle for \(locale)")
@@ -455,6 +455,13 @@ func ask(_ s: inout Session) {
     failure.message = "Project movieclaw: base ref ios-v0.12.2 unavailable."
     #expect(failureHeadline(failure.kind, agent: "Codex") == "The worktree’s base ref was not found")
     #expect(failureAdvice(failure) == failure.message + " Check the base ref name, and that the branch or tag is on the project’s remote (the machine fetches it from there). Then send another message in this task to retry the original request.")
+
+    var wsFailure = Failure()
+    wsFailure.kind = .workspace
+    wsFailure.message = "/repo has uncommitted changes"
+    #expect(failureTitle(.workspace) == "Workspace unavailable")
+    #expect(failureHeadline(.workspace, agent: "Antigravity") == "Couldn’t set up the workspace")
+    #expect(failureAdvice(wsFailure).contains("Git branch"))
 }
 
 @Test func modelsReadAsTheirAgentNamesThem() {
@@ -468,6 +475,7 @@ func ask(_ s: inout Session) {
     #expect(modelTitle("claude-sonnet-4-20250514") == "Sonnet 4")
     #expect(modelTitle("claude-3-5-sonnet-20241022") == "claude-3-5-sonnet-20241022")
     #expect(modelTitle("gemini-3-pro") == "gemini-3-pro")
+    #expect(modelTitle(#"["deepseek-official","deepseek-v4-flash"]"#) == "deepseek-v4-flash")
 }
 
 @Test func theTeamsStateSaysWhatTheNameTagShows() {
@@ -821,4 +829,35 @@ func ask(_ s: inout Session) {
     await scheduler.inspect(["pr1"])
     #expect(calls.count == 4)
     scheduler.dispose()
+}
+
+@Test func sectionOrderReordersAnySectionAndIncludeEmptyMachinesExposesDropTargets() {
+    let d1 = session("d1", .idle, updated: -10, machine: "m1")
+    let d2 = session("d2", .idle, updated: -20, machine: "m1")
+    let d3 = session("d3", .idle, updated: -30, machine: "m1")
+
+    let byStatus = sessionSections(
+        [d1, d2, d3],
+        view: SessionListLayout(group: .status),
+        archived: false,
+        now: now,
+        sectionOrder: ["status:done": ["d3", "d1", "d2"]],
+        calendar: utc
+    )
+    #expect(byStatus.first { $0.key == "done" }?.sessions.map(\.sessionID) == ["d3", "d1", "d2"])
+
+    let byMachineWithEmpty = sessionSections(
+        [d1, d2],
+        view: SessionListLayout(group: .machine),
+        archived: false,
+        now: now,
+        machines: ["m1", "m2", "m3"],
+        includeEmptyMachines: true,
+        sectionOrder: ["machine:m1": ["d2", "d1"]],
+        calendar: utc
+    )
+    #expect(byMachineWithEmpty.map(\.key) == ["m1", "m2", "m3"])
+    #expect(byMachineWithEmpty[0].sessions.map(\.sessionID) == ["d2", "d1"])
+    #expect(byMachineWithEmpty[1].sessions.isEmpty)
+    #expect(byMachineWithEmpty[2].sessions.isEmpty)
 }

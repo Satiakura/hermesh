@@ -17,7 +17,7 @@ route = rules["route"]
 class RouteTests(unittest.TestCase):
     def test_components(self):
         cases = [
-            (["docs/x.md", "README.md", "README.zh-CN.md", "README.ja.md", "README.ko.md", "her/docs/x.md"], ""),
+            (["docs/x.md", "README.md", "README.zh-CN.md", "README.ja.md", "README.ko.md", "README.de.md", "her/docs/x.md"], ""),
             (["docs/a b.md", "docs/中文.md", "docs/$(touch x)\nnotes.md"], ""),
             (["packages/HermeshKit/Tests/HermeshHerTests/ChatTests.swift"], "hermeshkit"),
             (["packages/HermeshKit/test.sh", "docs/x.md"], "hermeshkit"),
@@ -28,6 +28,7 @@ class RouteTests(unittest.TestCase):
             (["apps/desktop/src/renderer/x.tsx"], "app"),
             (["apps/desktop/src/renderer/src/session/markdown/Table.tsx"], "app"),
             (["apps/desktop/src/main/ipc.ts"], "app windows_app"),
+            (["eslint.config.mjs", "eslint-suppressions.json"], "app"),
             (["apps/desktop/src/renderer/src/session/markdown/theme.ts"], "app ios windows_app"),
             (["apps/desktop/scripts/package-win.mjs", ".github/workflows/release.yml"], "packaging"),
             (["her/crates/her-core/src/a.rs"], ""),
@@ -212,6 +213,66 @@ class GitRouteTests(unittest.TestCase):
     def test_missing_parent(self):
         (self.repo / "docs" / "x.md").unlink()
         self.assertEqual(self.output(self.merge(depth=1)), {"mode": "full"})
+
+
+class MarkdownLinkTests(unittest.TestCase):
+    def test_public_and_agent_markdown_links_resolve(self):
+        root = ROUTER.parents[2]
+        import re
+        tracked = {
+            f for f in subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+            if (root / f).is_file()
+        }
+        checked = [
+            f for f in tracked
+            if f.endswith(".md")
+            and not f.startswith("third_party/")
+            and not f.startswith("her/crates/her-core/src/prompts/")
+            and not f.startswith("her/crates/her-core/src/agents/prompts/")
+        ]
+        for rel in sorted(checked):
+            text = (root / rel).read_text(encoding="utf-8")
+            text = re.sub(r"```.*?```", "", text, flags=re.S)
+            parent = (root / rel).parent
+            for m in re.finditer(r"\[[^\]]*\]\(([^)]+)\)", text):
+                target = m.group(1).strip().split()[0]
+                if target.startswith(("http://", "https://", "mailto:", "#", "app://", "hermesh://")):
+                    continue
+                path_part = target.split("#")[0]
+                if not path_part:
+                    continue
+                resolved = (parent / path_part).resolve().relative_to(root.resolve()).as_posix()
+                self.assertTrue(
+                    resolved in tracked or (root / resolved).is_dir(),
+                    f"{rel} links to missing target {target!r} ({resolved})",
+                )
+
+    def test_runtime_cli_and_release_messages_never_cite_deleted_docs(self):
+        root = ROUTER.parents[2]
+        import re
+        tracked = {
+            f for f in subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+            if (root / f).is_file()
+        }
+        code_targets = [
+            f for f in tracked
+            if (f.startswith(("internal/cli/", "cmd/", "apps/desktop/scripts/")) and f.endswith((".go", ".mjs")))
+            and not f.endswith("_test.go")
+            and ".test." not in f
+        ]
+        doc_ref = re.compile(r'"[^"\n]*(docs/[A-Za-z0-9_/-]+\.md)[^"\n]*"|`[^`\n]*(docs/[A-Za-z0-9_/-]+\.md)[^`\n]*`')
+        for rel in sorted(code_targets):
+            for line_no, line in enumerate((root / rel).read_text(encoding="utf-8").splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith(("//", "#", "/*", "*")):
+                    continue
+                for m in doc_ref.finditer(line):
+                    doc_path = m.group(1) or m.group(2)
+                    self.assertIn(
+                        doc_path,
+                        tracked,
+                        f"{rel}:{line_no} string literal references missing {doc_path!r}",
+                    )
 
 
 if __name__ == "__main__":

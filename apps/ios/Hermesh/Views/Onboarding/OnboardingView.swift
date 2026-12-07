@@ -53,6 +53,8 @@ struct OnboardingView: View {
     @State private var titleShown = OnboardingView.launchedOnce
     @Namespace private var markSpace
     @State private var showingDemo = false
+    /// The sample workspace has risen over the page (it is back under it before the workspace goes down again).
+    @State private var demoCovers = false
     @State private var scanning = false
     @State private var otherWays = false
     /// What a step explains on request (how joining works, what the key does).
@@ -79,11 +81,15 @@ struct OnboardingView: View {
 
     var body: some View {
         ZStack {
-            page(step)
-                .id(step)
-                .transition(.opacity.animation(.easeOut(duration: 0.16)))
+            // Under the sample workspace nothing of the first run shows, so nothing of it is kept moving: its story
+            // loops and its marks redraw every frame otherwise, for as long as the demo is open.
+            if !demoCovers {
+                page(step)
+                    .id(step)
+                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
+            }
         }
-        .background { InkBackground(spot: spot) }
+        .background { if demoCovers { Ink.background.ignoresSafeArea() } else { InkBackground(spot: spot) } }
         .environment(\.ink, true)
         .environment(\.colorScheme, .dark)
         .overlay(alignment: .bottom) {
@@ -120,6 +126,11 @@ struct OnboardingView: View {
             DemoView(connect: { showingDemo = false; scanning = true })
         }
         .onChange(of: showingDemo, initial: true) { _, shown in model.inDemo = shown }
+        .task(id: showingDemo) {
+            guard showingDemo else { demoCovers = false; return }
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { demoCovers = true }
+        }
     }
 
     /// Where the light behind the page sits.
@@ -1171,12 +1182,17 @@ struct HerStory: View {
     ]
 
     var body: some View {
-        let visibleCards = Array(cards.prefix(cardCount))
         VStack(alignment: .leading, spacing: 7) {
             wishBubble(visible: still || wishShown)
             VStack(spacing: 6) {
-                ForEach(visibleCards.indices, id: \.self) { i in
-                    sessionCard(visibleCards[i], state: still ? .done : cardStates[i], ticks: cardTicks[i])
+                if cardCount > 0 {
+                    sessionCard(cards[0], state: still ? .done : cardStates[0], ticks: cardTicks[0])
+                }
+                if cardCount > 1 {
+                    sessionCard(cards[1], state: still ? .done : cardStates[1], ticks: cardTicks[1])
+                }
+                if cardCount > 2 {
+                    sessionCard(cards[2], state: still ? .done : cardStates[2], ticks: cardTicks[2])
                 }
             }
             .padding(.trailing, 16)

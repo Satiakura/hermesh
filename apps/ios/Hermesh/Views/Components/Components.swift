@@ -28,7 +28,7 @@ struct AgentLogo: View {
 
     /// The logo asset for a coding agent id or a personal agent's name.
     static func asset(_ id: String) -> String? {
-        let known = ["claude", "codex", "gemini", "antigravity", "cursor", "copilot", "opencode", "qwen", "goose", "auggie", "kimi", "kiro", "qoder", "deepseek", "codebuddy", "grok", "grokbot", "muse", "openclaw"]
+        let known = ["claude", "codex", "gemini", "antigravity", "cursor", "copilot", "opencode", "qwen", "goose", "auggie", "kimi", "kiro", "qoder", "deepseek", "codebuddy", "minimax", "grok", "grokbot", "muse", "openclaw"]
         let byName = ["Claude": "claude", "Claude Code": "claude", "ChatGPT": "codex", "Codex": "codex", "Grok Bot": "grokbot", "Grok": "grok",
                       "Muse": "muse", "OpenClaw": "openclaw", "Cursor": "cursor", "Gemini": "gemini"]
         if known.contains(id) { return id }
@@ -175,10 +175,54 @@ extension View {
 
 /// Anchors a repeating CoreAnimation to the most recent global multiple of `period`
 /// in the layer's time space so independently mounted or recycled rows share one phase.
-private func syncedBeginTime(for layer: CALayer, period: CFTimeInterval) -> CFTimeInterval {
+func syncedBeginTime(for layer: CALayer, period: CFTimeInterval) -> CFTimeInterval {
     let now = layer.convertTime(CACurrentMediaTime(), from: nil)
     let aligned = floor(now / period) * period
     return aligned > 0 ? aligned : 1e-6
+}
+
+/// Brand-blue three-dot wave at the trailing end of a running session row or collapsed running group
+/// (matching the Mac sidebar's `.run-dots`): driven on the render server (`LayerLoop`, `0%` main-thread CPU)
+/// with 120° phase offsets so the crest travels left-to-right and the three dots never flatten into `⋯`.
+struct RunningWaveDots: View {
+    var compact = false
+    var paused = false
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    var body: some View {
+        let dot: CGFloat = compact ? 3.2 : 3.8
+        let gap: CGFloat = compact ? 2.2 : 2.6
+        let width: CGFloat = dot * 3 + gap * 2
+        let height: CGFloat = compact ? 12 : 14
+        LayerLoop(key: compact, paused: still || paused) { c in
+            let fill = c.color(c.accent)
+            let midY = c.size.height / 2
+            let up: CGFloat = compact ? 1.8 : 2.2
+            let down: CGFloat = compact ? 1.2 : 1.5
+            let startX = (c.size.width - width) / 2 + dot / 2
+            for i in 0 ..< 3 {
+                let d = CALayer()
+                d.bounds = CGRect(x: 0, y: 0, width: dot, height: dot)
+                d.cornerRadius = dot / 2
+                d.backgroundColor = fill
+                d.position = CGPoint(x: startX + CGFloat(i) * (dot + gap), y: midY)
+                d.opacity = c.moving ? 0.34 : 0.75
+                c.host.addSublayer(d)
+                if c.moving {
+                    let phase = CFTimeInterval(2 - i) * 0.2
+                    for (key, anim) in [
+                        ("lift", c.basic("position.y", from: midY + down, to: midY - up, duration: 0.6, timing: .sine, reverses: true)),
+                        ("scale", c.basic("transform.scale", from: 0.86, to: 1.14, duration: 0.6, timing: .sine, reverses: true)),
+                        ("glow", c.basic("opacity", from: 0.34, to: 1.0, duration: 0.6, timing: .sine, reverses: true)),
+                    ] {
+                        anim.timeOffset = phase
+                        c.loop(anim, on: d, key: key, period: 1.2)
+                    }
+                }
+            }
+        }
+        .frame(width: width, height: height)
+    }
 }
 
 private struct OrbitRingView: UIViewRepresentable {
@@ -750,18 +794,26 @@ private struct DismissKeyboardTapGesture: UIGestureRecognizerRepresentable {
     func updateUIGestureRecognizer(_ recognizer: UITapGestureRecognizer, context: Context) {}
 
     func handleUIGestureRecognizerAction(_ recognizer: UITapGestureRecognizer, context: Context) {
-        if recognizer.state == .ended {
-            hideKeyboard()
+        guard recognizer.state == .ended else { return }
+        if let firstView = UIResponder.herFirst as? UIView,
+           let touched = context.coordinator.touchedView,
+           touched.isDescendant(of: firstView) {
+            return
         }
+        hideKeyboard()
     }
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var touchedView: UIView?
+
         func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            touchedView = touch.view
             var v: UIView? = touch.view
             while let cur = v {
-                if cur is UITextField || cur is UITextView || cur is UIControl { return false }
+                if cur is UITextField || cur is UIControl { return false }
+                if let tv = cur as? UITextView, tv.isEditable || tv.isFirstResponder { return false }
                 v = cur.superview
             }
             if let win = touch.window {
@@ -779,8 +831,7 @@ private struct DismissKeyboardTapGesture: UIGestureRecognizerRepresentable {
 }
 
 func hideKeyboard() {
-    // A message's words being selected in are in a text view that takes no typing: no keyboard to put away.
-    guard let first = UIResponder.herFirst, first is UIKeyInput, (first as? UITextView)?.isEditable != false else { return }
+    guard let first = UIResponder.herFirst, first is UIKeyInput else { return }
     _ = first.resignFirstResponder()
 }
 

@@ -25,6 +25,7 @@ import {
   WorkspaceAction,
   type Actor,
   type AttachmentRef,
+  type EnvironmentMigrationInfo,
   type MessageQuote,
   type ErrorEvent,
   type Failure,
@@ -72,7 +73,12 @@ export type TranscriptItem =
   /** A model or provider switch recorded between turns (`MODEL_SWITCH` or cross-provider `HANDOFF`). */
   | ModelSwitchRow
   /** Where the session works, set up by its first turn: a worktree made, a branch switched to, or the folder kept. */
-  | WorkspaceRow;
+  | WorkspaceRow
+  /** Quiet single-line divider recording an environment migration. */
+  | MigrationRow;
+
+/** Quiet divider emitted when a session is migrated between environments. */
+export type MigrationRow = { kind: "migration"; seq: bigint; itemId: string; info: EnvironmentMigrationInfo };
 
 /** A model switch between records, showing the previous and target model selections. */
 export type ModelSwitchRow = { kind: "modelSwitch"; seq: bigint; from: ModelSelection; to: ModelSelection; at: Date | undefined };
@@ -153,7 +159,10 @@ export function workspaceFailedRun(proj: SessionProjection | null | undefined): 
 export type FailedWorkspaceSwitch = {
   currentBranch: string;
   targetBranch: string;
+  busy?: boolean;
 };
+
+const busyWorkspaceSwitchRE = /\bis (?:working|waiting for input) in\b/i;
 
 /** If the latest (or given) run failed while switching an in_place folder's branch, return its current and target branches. */
 export function failedWorkspaceSwitch(
@@ -170,15 +179,20 @@ export function failedWorkspaceSwitch(
   if (!it?.workspace || it.workspace.action !== WorkspaceAction.SWITCH || !it.workspace.previousBranch) {
     return undefined;
   }
-  return { currentBranch: it.workspace.previousBranch, targetBranch: it.workspace.branch };
+  const msg = it.failure?.message || it.text || "";
+  const out: FailedWorkspaceSwitch = { currentBranch: it.workspace.previousBranch, targetBranch: it.workspace.branch };
+  if (busyWorkspaceSwitchRE.test(msg)) out.busy = true;
+  return out;
 }
 
 /** Localized headline, advice hint, and primary action label for a failed in_place branch switch. */
 export function workspaceSwitchFailureCopy(sw: FailedWorkspaceSwitch): { headline: string; hint: string; stayLabel: string } {
   return {
     headline: t("workspace.switchFailedHeadline", { target: sw.targetBranch }),
-    hint: t("workspace.switchFailedHint", { current: sw.currentBranch }),
-    stayLabel: t("workspace.stayOnBranch", { branch: sw.currentBranch }),
+    hint: sw.busy
+      ? t("workspace.switchBusyHint", { current: sw.currentBranch })
+      : t("workspace.switchFailedHint", { current: sw.currentBranch }),
+    stayLabel: sw.busy ? "" : t("workspace.stayOnBranch", { branch: sw.currentBranch }),
   };
 }
 
@@ -470,6 +484,11 @@ export function sessionTranscript(proj: SessionProjection | null | undefined): T
         break;
       case TurnItemKind.SYSTEM_NOTICE:
         if (it.code === "forked_copy") out.push({ kind: "notice", seq, code: it.code });
+        break;
+      case TurnItemKind.ENVIRONMENT_MIGRATION:
+        if (it.migration) {
+          out.push({ kind: "migration", seq, itemId: it.itemId, info: it.migration });
+        }
         break;
       case TurnItemKind.ERROR:
         if (it.runId === setupFailed) break;

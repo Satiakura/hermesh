@@ -13,7 +13,7 @@ FLAGS = ("go", "go_macos", "go_e2e", "linux_docker", "screen_linux", "windows", 
 # can still request a deeper suite, such as a changed desktop or Go E2E test.
 COMPONENTS = {"go", "go_macos", "screen_linux", "windows", "windows_arm", "app",
               "windows_app", "mac_screen", "mac_signer", "ios", "hermeshkit", "packaging"}
-DOC_FILES = {"AGENTS.md", "LICENSE", "README.md", "README.zh-CN.md", "README.ja.md", "README.ko.md"}
+DOC_FILES = {"AGENTS.md", "LICENSE", "README.md", "README.zh-CN.md", "README.ja.md", "README.ko.md", "README.de.md"}
 # Desktop specs covered on Ubuntu (e2e/desktop_test.go linuxSpecs minus health,
 # which stays on macOS because Linux counts threads against RLIMIT_NPROC).
 LINUX_DESKTOP_SPECS = {
@@ -57,6 +57,7 @@ RULES = (
     (("apps/desktop/src/renderer/src/her/", "packages/her-client/"), ("app", "desktop_her", "her_integration")),
     (("apps/desktop/src/main/", "apps/desktop/src/preload/"), ("app", "windows_app")),
     (("apps/desktop/", "packages/core/", "packages/ui/"), ("app",)),
+    (("eslint.config.mjs", "eslint-suppressions.json", "scripts/ci/eslint-baseline.mjs"), ("app",)),
     (("her/apps/console/",), ("app", "her_integration")),
     (("internal/herhost/", "internal/herlink/"), ("app", "her_integration", "go")),
     (("her/crates/", "her/apps/chrome-extension/", "her/tools/", "her/examples/",

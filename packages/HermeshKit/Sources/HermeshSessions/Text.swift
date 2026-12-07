@@ -66,19 +66,27 @@ public func tokensText(_ n: UInt64, language: String = Bundle.main.preferredLoca
     }
     if cjkUnits == nil && n < 1_000_000 { return "\(n / 1000)K" }
 
-    let units: [(UInt64, String)] = cjkUnits ?? [(1_000_000, "M"), (1_000_000_000, "B"), (1_000_000_000_000, "T")]
+    let units: [(UInt64, String)] = if let cjkUnits {
+        cjkUnits
+    } else if lang == "de" {
+        [(1_000_000, " Mio."), (1_000_000_000, " Mrd."), (1_000_000_000_000, " Bio.")]
+    } else {
+        [(1_000_000, "M"), (1_000_000_000, "B"), (1_000_000_000_000, "T")]
+    }
     var (scale, suffix) = units[0]
     for (next, unit) in units.dropFirst() {
         if n < next - scale / 20 { break }
         (scale, suffix) = (next, unit)
     }
-    if suffix == "M" {
+    if suffix == "M" || suffix == " Mio." {
         let millions = String(format: "%.1f", Double(n) / 1e6)
-        return (millions.hasSuffix(".0") ? String(millions.dropLast(2)) : millions) + "M"
+        let num = millions.hasSuffix(".0") ? String(millions.dropLast(2)) : millions
+        return (lang == "de" ? num.replacingOccurrences(of: ".", with: ",") : num) + suffix
     }
     let step = scale / 10
     let tenths = n / step + (n % step >= step / 2 ? 1 : 0)
-    return (tenths % 10 == 0 ? "\(tenths / 10)" : "\(tenths / 10).\(tenths % 10)") + suffix
+    let sep = lang == "de" ? "," : "."
+    return (tenths % 10 == 0 ? "\(tenths / 10)" : "\(tenths / 10)\(sep)\(tenths % 10)") + suffix
 }
 
 /// "22 min left" until a question expires.
@@ -142,6 +150,7 @@ public func failureTitle(_ k: FailureKind, failure: Failure? = nil) -> String {
     case .timeout: String(localized: "Took too long", bundle: .module)
     case .startFailed: String(localized: "Couldn’t start the agent", bundle: .module)
     case .baseRefUnavailable: String(localized: "Base ref not found", bundle: .module)
+    case .workspace: String(localized: "Workspace unavailable", bundle: .module)
     default: String(localized: "Failed", bundle: .module)
     }
 }
@@ -172,6 +181,7 @@ public func failureHeadline(_ k: FailureKind, agent: String, failure: Failure? =
     case .timeout: String(localized: "This turn ran past its time limit", bundle: .module)
     case .startFailed: String(localized: "\(agent) couldn’t start", bundle: .module)
     case .baseRefUnavailable: String(localized: "The worktree’s base ref was not found", bundle: .module)
+    case .workspace: String(localized: "Couldn’t set up the workspace", bundle: .module)
     default: String(localized: "\(agent) ran into an error", bundle: .module)
     }
 }
@@ -188,6 +198,7 @@ public func failureAdvice(_ f: Failure) -> String {
     case .agentCrashed, .stalled: String(localized: "The next message resumes the task.", bundle: .module)
     case .startFailed: String(localized: "Open that machine’s page in Hermesh Settings to see what keeps it from starting agents.", bundle: .module)
     case .baseRefUnavailable: f.message + " " + String(localized: "Check the base ref name, and that the branch or tag is on the project’s remote (the machine fetches it from there). Then send another message in this task to retry the original request.", bundle: .module)
+    case .workspace: String(localized: "Check the project folder or Git branch state (expand Details for the exact message), then retry or send another message.", bundle: .module)
     default: f.hint
     }
 }
@@ -255,6 +266,7 @@ public func agentTitle(_ id: String) -> String {
     case "qoder-cn": "Qoder CN"
     case "deepseek": "DeepSeek Harness"
     case "codebuddy": "CodeBuddy Code"
+    case "minimax": "MiniMax Code"
     case "grok": "Grok"
     // Her, the provider of her own conversations (docs/her-conversations.md).
     case "her": "Her"
@@ -270,6 +282,7 @@ public func agentShortTitle(_ id: String) -> String {
     case "codebuddy": "CodeBuddy"
     case "deepseek": "DeepSeek"
     case "gemini": "Gemini"
+    case "minimax": "MiniMax"
     default: agentTitle(id)
     }
 }
@@ -279,6 +292,12 @@ public func agentShortTitle(_ id: String) -> String {
 /// ("claude-opus-5-5" → "Opus 5.5"), else the ID itself.
 public func modelTitle(_ id: String, _ models: [Hermesh_Machine_V1_AgentModel] = []) -> String {
     if let n = models.first(where: { $0.id == id })?.name, !n.isEmpty { return n }
+    if id.hasPrefix("["), id.hasSuffix("]"),
+       let data = id.data(using: .utf8),
+       let tuple = try? JSONDecoder().decode([String].self, from: data),
+       tuple.count == 2, !tuple[1].isEmpty {
+        return tuple[1]
+    }
     guard let m = id.wholeMatch(of: #/claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?/#) else { return id }
     return "\(m.1.prefix(1).uppercased())\(m.1.dropFirst()) \(m.2)\(m.3.map { ".\($0)" } ?? "")\(m.4 == nil ? "" : " (1M)")"
 }

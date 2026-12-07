@@ -386,6 +386,28 @@ func (l *localService) SetMachinePaused(ctx context.Context, req *localv1.SetMac
 	return &localv1.SetMachinePausedResponse{}, err
 }
 
+func (l *localService) UpdateMachine(ctx context.Context, req *localv1.UpdateMachineRequest) (*localv1.UpdateMachineResponse, error) {
+	if req.MachineId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("missing machine id"))
+	}
+	if m, ok, err := l.o().onlyMachine(); ok {
+		if err == nil {
+			err = onlyMachineSettings(ctx, m, req.MachineId, func(c *identityv1.AdminCommand) {
+				c.Command = &identityv1.AdminCommand_UpdateMachine{UpdateMachine: &identityv1.UpdateMachine{WhenIdle: req.WhenIdle}}
+			})
+		}
+		return &localv1.UpdateMachineResponse{}, err
+	}
+	err := l.o().UpdateMachine(ctx, req.MachineId, req.WhenIdle)
+	l.o().wrote(ctx, err, false, req.MachineId)
+	return &localv1.UpdateMachineResponse{}, err
+}
+
+func (l *localService) ReportLocalUpdate(_ context.Context, req *localv1.ReportLocalUpdateRequest) (*localv1.ReportLocalUpdateResponse, error) {
+	l.o().ReportLocalUpdate(req.AvailableVersion, req.RequestId, req.Phase, req.Error)
+	return &localv1.ReportLocalUpdateResponse{}, nil
+}
+
 func (l *localService) MaintainProvider(ctx context.Context, req *localv1.MaintainProviderRequest) (*localv1.MaintainProviderResponse, error) {
 	if req.Operation == nil || req.MachineId == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("missing target or operation"))
@@ -786,4 +808,12 @@ func (l *localService) WatchSessions(ctx context.Context, _ *localv1.WatchSessio
 		}
 	}
 	return l.o().WatchSessions(ctx, stream.Send)
+}
+
+func (l *localService) MigrateSession(ctx context.Context, req *localv1.MigrateSessionRequest, stream *connect.ServerStream[localv1.MigrateSessionProgress]) error {
+	return l.o().MigrateSession(ctx, req, stream.Send)
+}
+
+func (l *localService) CancelSessionMigration(ctx context.Context, req *localv1.CancelSessionMigrationRequest) (*localv1.CancelSessionMigrationResponse, error) {
+	return l.o().CancelSessionMigration(ctx, req)
 }

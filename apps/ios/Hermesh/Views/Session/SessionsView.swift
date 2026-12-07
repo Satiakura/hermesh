@@ -1,12 +1,14 @@
 import HermeshProto
 import HermeshSessions
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// A session in the menu (docs/her-team.md §16): the coding agent's logo (with a brand-blue orbit while it runs),
-/// the title, one mark (an orange dot while it waits for the owner, a red one when it failed, a brand-blue dot when
-/// freshly completed and unread, or a muted Git mark when pushed or merged); with the metadata, who sent the work to
-/// which agent, the project and the time. A tap opens it; long-press shows the read-only Git delivery preview card
-/// alongside Rename, Archive and Delete. No swipe: in the menu a swipe left is the menu's own, to close it.
+/// A session in the menu (docs/her-team.md §16): Her's avatar when it is a conversation with Her (coding sessions stay
+/// text-only), the title (shimmering left to right while it runs), and one trailing mark (an orange dot while it waits
+/// for the owner, a red one when it failed, a brand-blue three-dot wave while it runs, a brand-blue dot when freshly
+/// completed and unread, or a muted Git mark when pushed or merged); with the metadata, who sent the work to which
+/// agent, the project and the time. A tap opens it; long-press shows the read-only Git delivery preview card alongside
+/// Rename, Archive and Delete. No swipe: in the menu a swipe left is the menu's own, to close it.
 struct SessionListRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
@@ -17,18 +19,68 @@ struct SessionListRow: View {
     var twistShut: Bool?
     var collapsedMark: TreeMark?
     var metadataOverride: Bool? = nil
+    var dropSection: SessionSection? = nil
+    var visibleTopIDs: [String] = []
+    var dayMidpoint: Date = .now
     var onOpen: (() -> Void)? = nil
     var onTwist: (() -> Void)?
     @State private var renaming = false
     @State private var archiving = false
     @State private var deleting = false
+    @State private var isPressed = false
+    @State private var measuredHeight: CGFloat = 52
+
+    private var insertionEdge: Alignment? {
+        guard !isChild, let sec = dropSection else { return nil }
+        if case .rowSlot(let secID, let rID, let after) = model.sessionDropHighlight,
+           secID == sec.id && rID == session.sessionID
+        {
+            return after ? .bottom : .top
+        }
+        return nil
+    }
+
+    private var machineDropTint: Color? {
+        guard !isChild, let sec = dropSection, sec.grouping == .machine else { return nil }
+        if case .machineSection(let mID, let allowed) = model.sessionDropHighlight, mID == sec.key {
+            return allowed ? Color.accentColor : Color.orange
+        }
+        return nil
+    }
 
     var body: some View {
         let selected = model.chosenSession == session.sessionID
         let sender = model.senderLine(session, child: isChild)
-        let now = model.now
         let showMetadata = metadataOverride ?? model.listView.metadata
-        let base = HStack(spacing: 0) {
+        let canDrag = !isChild && session.status != .archived
+        let openAction: () -> Void = {
+            if let onOpen { onOpen() } else { model.open(.session(session.sessionID)) }
+        }
+        let rowButton = MenuSessionRow(session: session, metadata: showMetadata, selected: selected, isChild: isChild, hasTwist: twistShut != nil, collapsedMark: collapsedMark)
+            .background(selected || isPressed ? AnyShapeStyle(.fill.secondary) : AnyShapeStyle(.clear), in: .capsule)
+            .contentShape(.capsule)
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityAction { openAction() }
+            .overlay {
+                SessionRowInteractionOverlay(
+                    model: model,
+                    session: session,
+                    senderLine: sender,
+                    isChild: isChild,
+                    canDrag: canDrag,
+                    dropSection: isChild ? nil : dropSection,
+                    visibleTopIDs: visibleTopIDs,
+                    dayMidpoint: dayMidpoint,
+                    colorScheme: colorScheme,
+                    onTap: openAction,
+                    onPressChanged: { isPressed = $0 },
+                    onRename: { renaming = true },
+                    onConfirmArchiveTree: { archiving = true },
+                    onDelete: { deleting = true }
+                )
+            }
+
+        let base = HStack(alignment: showMetadata ? .top : .center, spacing: 0) {
             if let twistShut {
                 Button {
                     onTwist?()
@@ -37,7 +89,7 @@ struct SessionListRow: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(twistShut ? -90 : 0))
-                        .frame(width: 26, height: 44)
+                        .frame(width: 26, height: showMetadata ? 38 : 44)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
@@ -45,23 +97,22 @@ struct SessionListRow: View {
                 .accessibilityLabel(twistShut ? Text("Expand") : Text("Collapse"))
                 .accessibilityIdentifier("twist-\(session.displayTitle)")
             }
-            Button {
-                if let onOpen { onOpen() } else { model.open(.session(session.sessionID)) }
-            } label: {
-                MenuSessionRow(session: session, metadata: showMetadata, selected: selected, isChild: isChild, hasTwist: twistShut != nil, collapsedMark: collapsedMark)
-            }
-            .buttonStyle(RowStyle(selected: selected))
-            .contentShape(.contextMenuPreview, .capsule)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .contextMenu {
-                SessionActions(session: session, isChild: isChild, renaming: $renaming, archiving: $archiving, deleting: $deleting)
-            } preview: {
-                SessionGitPreviewCard(session: session, senderLine: sender, now: now, model: model)
-                    .environment(\.colorScheme, colorScheme)
-                    .preferredColorScheme(colorScheme)
-            }
+            rowButton
         }
         .padding(.leading, isChild ? 26 : 0)
+        .background {
+            if let tint = machineDropTint {
+                Capsule().fill(tint.opacity(0.08))
+            }
+        }
+        .overlay(alignment: insertionEdge ?? .top) {
+            if insertionEdge != nil {
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(height: 2.5)
+                    .padding(.horizontal, 14)
+            }
+        }
         .overlay(alignment: .leading) {
             if isChild {
                 Rectangle()
@@ -71,6 +122,9 @@ struct SessionListRow: View {
                     .padding(.top, childFirst ? 6 : 0)
                     .padding(.bottom, childLast ? 6 : 0)
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+            if h > 0 { measuredHeight = h }
         }
         .sessionDialogs(session, renaming: $renaming, archiving: $archiving, deleting: $deleting)
 
@@ -89,7 +143,8 @@ struct SessionListRow: View {
     }
 }
 
-/// What a menu row shows: the logo, the title and the mark; the metadata line when the view asks for it.
+/// What a menu row shows: Her's avatar for Her conversations (coding sessions text-only), the title and the trailing
+/// mark; the metadata line when the view asks for it.
 struct MenuSessionRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
@@ -107,7 +162,19 @@ struct MenuSessionRow: View {
         return (kids.isEmpty ? (session.isActive && !session.needsAttention) : treeStatus(session, children: kids) == .active) && collapsedMark == nil
     }
 
+    private var migrationJob: SessionMigrationJob? {
+        model.migrations[session.sessionID]
+    }
+
     private var subtitleLine: String {
+        if let mig = migrationJob {
+            if mig.phase.isActive {
+                return String(localized: "Moving to “\(mig.targetMachineName)”…")
+            }
+            if mig.phase == .failed {
+                return String(localized: "Move failed")
+            }
+        }
         let base = model.senderLine(session, child: isChild)
         if session.isActive && !session.needsAttention && !session.progress.currentTool.isEmpty {
             return "\(session.progress.currentTool) · \(base)"
@@ -120,24 +187,33 @@ struct MenuSessionRow: View {
         let visibleInDrawer = !menuCoversPage && (model.drawerOpen || model.menuInView)
         let visibleInHub = !menuCoversPage && ((model.root == .sessions && model.path.isEmpty) || model.path.last == .sessions)
         let paused = phase != .active || !(visibleInDrawer || visibleInHub)
-        let logoSize: CGFloat = isChild ? 19 : 22
-        HStack(alignment: .top, spacing: isChild ? 10 : 12) {
-            AgentLogo(id: session.agent, size: logoSize, running: running, paused: paused).frame(width: isChild ? 24 : 28, height: logoSize)
+        let logoSize: CGFloat = isChild ? 18 : 20
+        let mig = migrationJob
+        let showMigStatus = mig?.phase.isActive == true || mig?.phase == .failed
+        HStack(alignment: .top, spacing: isChild ? 8 : 9) {
+            if session.isHerConversation {
+                AgentLogo(id: session.agent, size: logoSize, running: false, paused: paused)
+                    .frame(width: logoSize, height: isChild ? 20 : 22)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    // One running has no trailing mark: its logo has a brand-blue orbit and its title shimmers.
                     Text(session.displayTitle)
                         .font(isChild ? .subheadline : .body)
-                        .foregroundStyle(session.status == .archived ? .secondary : .primary)
+                        .foregroundStyle(session.status == .archived || mig?.phase.isActive == true ? .secondary : .primary)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .shimmer(running || session.titleGenerating, paused: paused)
-                    mark
+                    mark(running: running, paused: paused)
                 }
-                if metadata {
+                if metadata || showMigStatus {
                     HStack(spacing: 8) {
-                        Text(subtitleLine).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                        time.monospacedDigit()
+                        Text(subtitleLine)
+                            .foregroundStyle(mig?.phase == .failed ? .red : .secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if metadata && !showMigStatus {
+                            time.monospacedDigit()
+                        }
                     }
                     .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -164,8 +240,8 @@ struct MenuSessionRow: View {
         return !m.online
     }
 
-    /// One mark: a shut tree shows its most urgent mark (D12); else orange while waiting, red when failed, compact offline/unreachable icon when its machine cannot be read now, brand-blue when freshly completed unread, muted Git glyph when pushed or merged, nothing while running or otherwise done.
-    @ViewBuilder private var mark: some View {
+    /// One mark: a shut tree shows its most urgent mark (D12); else orange while waiting, red when failed, compact offline/unreachable icon when its machine cannot be read now, brand-blue three-dot wave while running, brand-blue dot when freshly completed unread, muted Git glyph when pushed or merged, nothing when otherwise done.
+    @ViewBuilder private func mark(running: Bool, paused: Bool) -> some View {
         if let collapsedMark {
             let color: Color = switch collapsedMark {
             case .waiting: .orange
@@ -182,6 +258,8 @@ struct MenuSessionRow: View {
                 .frame(width: 16, height: 16)
                 .opacity(selected ? 0.88 : 0.74)
                 .accessibilityHidden(true)
+        } else if running {
+            RunningWaveDots(compact: isChild, paused: paused).accessibilityHidden(true)
         } else if isUnreadCompleted {
             Circle().fill(Color.accentColor).frame(width: 9, height: 9).transition(.opacity).accessibilityHidden(true)
         } else if let gitMark = session.gitMark {
@@ -743,6 +821,9 @@ struct SessionActions: View {
     @Binding var deleting: Bool
 
     var body: some View {
+        if !isChild {
+            continueOnSection
+        }
         if session.status != .archived && !isChild {
             Button(session.pinned ? "Unpin" : "Pin", systemImage: session.pinned ? "pin.slash" : "pin") {
                 Task { await model.setPinned(session, !session.pinned) }
@@ -780,6 +861,49 @@ struct SessionActions: View {
         }
         Divider()
         Button("Delete…", systemImage: "trash", role: .destructive) { deleting = true }
+    }
+
+    @ViewBuilder private var continueOnSection: some View {
+        switch evaluateContinueOnMenu(session, machines: model.machines, projects: model.projects) {
+        case .hidden:
+            EmptyView()
+        case .disabled(let reason):
+            let subtitle: String = switch reason {
+            case .scratchUnsupported: String(localized: "Requires project")
+            case .sourceOffline: String(localized: "Source offline")
+            case .noOnlineEnvironment: String(localized: "No other environments online")
+            }
+            Button {} label: {
+                Text("Continue On")
+                Text(subtitle)
+                Image(systemName: "arrow.left.arrow.right")
+            }
+            .disabled(true)
+            .accessibilityIdentifier("session-continue-on-disabled")
+            Divider()
+        case .submenu(let targets):
+            Menu {
+                ForEach(targets, id: \.machine.machineID) { target in
+                    let name = target.machine.machineName.isEmpty ? target.machine.machineID : target.machine.machineName
+                    let shortReason = model.migrationShortReason(target.preflight)
+                    Button {
+                        model.requestMigrateSession(session, to: target.machine.machineID)
+                    } label: {
+                        Text(verbatim: name)
+                        if let shortReason {
+                            Text(shortReason)
+                        }
+                        Image(systemName: machineDeviceKind(target.machine).sfSymbolName)
+                    }
+                    .disabled(!target.preflight.isAllowed)
+                    .accessibilityIdentifier("continue-on-\(name)")
+                }
+            } label: {
+                Label("Continue On", systemImage: "arrow.left.arrow.right")
+            }
+            .accessibilityIdentifier("session-continue-on")
+            Divider()
+        }
     }
 }
 
@@ -896,11 +1020,10 @@ struct ViewMenu: View {
                     Text("Oldest First").tag(false)
                 }
                 .pickerStyle(.inline)
-                if !model.activeOrder.isEmpty || !model.pinnedOrder.isEmpty {
+                if model.hasCustomSessionOrder {
                     Divider()
                     Button("Reset Custom Order") {
-                        model.activeOrder = []
-                        model.pinnedOrder = []
+                        model.resetCustomSessionOrder()
                     }
                 }
             } label: {
