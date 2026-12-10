@@ -52,7 +52,7 @@ func TestReleaseWorkspaceProtectsFiles(t *testing.T) {
 		"modified": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_CHANGES, "staged": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_CHANGES,
 		"untracked": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_CHANGES, "ignored": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_LOCAL_FILES,
 		"skip-worktree": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_CHANGES, "assume-unchanged": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_CHANGES,
-		"other branch": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_UNVERIFIED,
+		"other branch": machinev1.WorkspaceBlock_WORKSPACE_BLOCK_CHANGES,
 	}
 	for _, kind := range []string{"modified", "staged", "untracked", "ignored", "skip-worktree", "assume-unchanged", "other branch"} {
 		t.Run(kind, func(t *testing.T) {
@@ -909,7 +909,10 @@ func TestWorkspaceForceReleaseAndPersistentCache(t *testing.T) {
 
 	otherBranchID := h.start("say branch")
 	h.wait(otherBranchID, idle)
-	gitOut(t, h.worktreePath(otherBranchID), "switch", "-c", "manual-branch")
+	// Corrupt the linked worktree marker so it is genuinely UNVERIFIED.
+	if err := os.Remove(filepath.Join(h.worktreePath(otherBranchID), ".git")); err != nil {
+		t.Fatal(err)
+	}
 
 	busyID := h.start("sleep 60s")
 	h.wait(busyID, sessionv1.SessionStatus_SESSION_STATUS_RUNNING)
@@ -1117,5 +1120,209 @@ func TestWorkspaceReconciliationCrossMountLegacyAndOrphans(t *testing.T) {
 	h.wait(crossID, idle)
 	if b, err := os.ReadFile(filepath.Join(wCross.Path, "on-nas.txt")); err != nil || !strings.Contains(string(b), "colocated") {
 		t.Fatalf("resumed cross-volume worktree missing checkpointed file: %q %v", b, err)
+	}
+}
+
+func TestUnifiedMachineDataStorageInspectAndCompact(t *testing.T) {
+	h := newHarness(t, DefaultLimits())
+	ctx := context.Background()
+
+	id := h.start("say ready")
+	h.wait(id, idle)
+
+	// Simulate bloated legacy session_events, a migration backup snapshot, a rotated log, and idle session scratch tmp.
+	bigPayload := strings.Repeat("X", 32768)
+	if _, err := h.e.Store().Mutate(func(tx *store.Tx) error {
+		for i := 0; i < 120; i++ {
+			if err := tx.AppendEvent(&sessionv1.SessionEvent{
+				SessionId: id,
+				Type:      "item.updated",
+				TextDelta: bigPayload,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bakFile := filepath.Join(h.n.cfg.DataDir, "sessions.db.bak-v1")
+	if err := os.WriteFile(bakFile, []byte(strings.Repeat("B", 1<<20)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpScratch := filepath.Join(h.n.cfg.DataDir, "sessions", id, "tmp", "scratch.bin")
+	if err := os.MkdirAll(filepath.Dir(tmpScratch), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpScratch, []byte(strings.Repeat("T", 256<<10)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := h.n.ListWorkspaces(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed.Data == nil {
+		t.Fatal("expected MachineDataStorage populated on ListWorkspacesResponse")
+	}
+	if listed.Data.DatabaseBytes < 3<<20 || listed.Data.BackupsAndLogsBytes < (1<<20)+(256<<10) {
+		t.Fatalf("unexpected pre-compact data sizes: %+v", listed.Data)
+	}
+	if listed.Data.ReclaimableBytes < 4<<20 {
+		t.Fatalf("expected >=4 MiB reclaimable data bytes, got %+v", listed.Data)
+	}
+
+	rel := h.n.ReleaseWorkspacesOpts(ctx, nil, false, true)
+	if rel.DataError != "" {
+		t.Fatalf("compact data error: %s", rel.DataError)
+	}
+	if rel.FreedDataBytes < 4<<20 {
+		t.Fatalf("expected >=4 MiB freed_data_bytes, got %d", rel.FreedDataBytes)
+	}
+	if _, err := os.Stat(bakFile); !os.IsNotExist(err) {
+		t.Fatalf("expected backup snapshot removed, err=%v", err)
+	}
+	if _, err := os.Stat(tmpScratch); !os.IsNotExist(err) {
+		t.Fatalf("expected idle session tmp removed, err=%v", err)
+	}
+
+	// Conversation transcript and Catch-Up SubscribeSession from stale cursor must remain 100% intact.
+	proj, err := h.e.GetSession(ctx, h.kp(), id)
+	if err != nil || len(proj.GetItems()) == 0 {
+		t.Fatalf("conversation items missing after data compaction: err=%v items=%d", err, len(proj.GetItems()))
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	var caughtUpItems int
+	_ = h.e.SubscribeSession(subCtx, h.kp(), id, 1, func(ev *sessionv1.SessionEvent) error {
+		if ev.GetItem() != nil {
+			caughtUpItems++
+		}
+		if ev.GetSession() != nil {
+			cancel()
+		}
+		return nil
+	})
+	if caughtUpItems == 0 {
+		t.Fatal("expected SubscribeSession from stale cursor after compaction to replay settled items from Projection")
+	}
+
+	afterListed, err := h.n.ListWorkspaces(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterListed.Data.DatabaseBytes > 1<<20 || afterListed.Data.ReclaimableBytes > 256<<10 {
+		t.Fatalf("expected compacted data footprint, got %+v", afterListed.Data)
+	}
+}
+
+func TestWorkspaceSwitchedFeatureBranchAsyncCleanupAndReaper(t *testing.T) {
+	h := newHarness(t, DefaultLimits())
+	ctx := context.Background()
+
+	// 1. Seed a leftover .releasing/ directory with a read-only file before scanning:
+	// it must never appear as an orphan and must be swept automatically.
+	staleReap := filepath.Join(h.n.worktreeRoot(), ".releasing", "stale_wt.123")
+	if err := os.MkdirAll(filepath.Join(staleReap, "ro"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleReap, "ro", "mod.go"), []byte("pkg"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(filepath.Join(staleReap, "ro"), 0o555)
+
+	// 2. Session whose worktree switched onto a feature PR branch (matching checkpoint tree).
+	featID := h.start("say ready")
+	h.wait(featID, idle)
+	featDir := h.worktreePath(featID)
+	gitOut(t, featDir, "switch", "-c", "feat/i18n-ja-ko")
+
+	listed, err := h.n.ListWorkspaces(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var featWS *machinev1.Workspace
+	for _, w := range listed.Workspaces {
+		if strings.HasPrefix(w.SessionId, ".") || strings.Contains(w.Path, ".releasing") {
+			t.Fatalf(".releasing staging directory leaked into ListWorkspaces: %+v", w)
+		}
+		if w.SessionId == featID {
+			featWS = w
+		}
+	}
+	if featWS == nil || featWS.Block != machinev1.WorkspaceBlock_WORKSPACE_BLOCK_UNSPECIFIED || featWS.Branch != "feat/i18n-ja-ko" {
+		t.Fatalf("expected clean switched feature branch worktree, got %+v", featWS)
+	}
+
+	// Wait for background boot sweep to reap staleReap.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		if _, sErr := os.Stat(staleReap); os.IsNotExist(sErr) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, sErr := os.Stat(staleReap); !os.IsNotExist(sErr) {
+		t.Fatalf("expected leftover .releasing directory to be swept, err=%v", sErr)
+	}
+
+	// 3. Async cleanup releases featID + compacts data, reports status on MachineStatus & ListWorkspaces,
+	// and updates the session's recorded branch to feat/i18n-ja-ko so follow-up messages restore it.
+	asyncRes := h.n.ReleaseWorkspacesReq(ctx, &machinev1.ReleaseWorkspacesRequest{
+		SessionIds:  []string{featID},
+		CompactData: true,
+		Async:       true,
+	})
+	if asyncRes.Cleanup == nil || asyncRes.Cleanup.JobId == "" {
+		t.Fatalf("expected async cleanup job status, got %+v", asyncRes)
+	}
+
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		st := h.n.StorageCleanupStatus()
+		if st != nil && st.Phase == machinev1.StorageCleanupPhase_STORAGE_CLEANUP_PHASE_COMPLETED {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	finalSt := h.n.StorageCleanupStatus()
+	if finalSt == nil || finalSt.Phase != machinev1.StorageCleanupPhase_STORAGE_CLEANUP_PHASE_COMPLETED || finalSt.ReleasedWorktrees != 1 {
+		t.Fatalf("async cleanup did not complete cleanly: %+v", finalSt)
+	}
+	if mSt := h.n.Status(); mSt.StorageCleanup == nil || mSt.StorageCleanup.JobId != finalSt.JobId {
+		t.Fatalf("MachineStatus missing StorageCleanup: %+v", mSt.StorageCleanup)
+	}
+	if _, sErr := os.Stat(featDir); !os.IsNotExist(sErr) {
+		t.Fatalf("expected featDir to be removed: %v", sErr)
+	}
+	sessAfter, err := h.n.sessions.Store().Session(featID)
+	if err != nil || sessAfter.Branch != "feat/i18n-ja-ko" || sessAfter.GetWorkspaceStrategy().GetBranch() != "feat/i18n-ja-ko" {
+		t.Fatalf("expected session branch synced to feat/i18n-ja-ko, got %+v err=%v", sessAfter, err)
+	}
+
+	// Sending a new turn restores feat/i18n-ja-ko cleanly!
+	h.send(featID, "write resumed.txt ok")
+	h.wait(featID, idle)
+	curBr := strings.TrimSpace(gitOut(t, h.worktreePath(featID), "branch", "--show-current"))
+	if curBr != "feat/i18n-ja-ko" {
+		t.Fatalf("expected resumed worktree on feat/i18n-ja-ko, got %q", curBr)
+	}
+
+	// 4. AllowUnverified explicitly cleans a broken directory inside managed worktree root.
+	brokenID := h.start("say broken")
+	h.wait(brokenID, idle)
+	brokenDir := h.worktreePath(brokenID)
+	if err := os.Remove(filepath.Join(brokenDir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	// Normal force release still refuses UNVERIFIED without AllowUnverified.
+	if r := h.n.ReleaseWorkspacesForce(ctx, []string{brokenID}, true).Results[0]; r.Released || r.Block != machinev1.WorkspaceBlock_WORKSPACE_BLOCK_UNVERIFIED {
+		t.Fatalf("expected force without allow_unverified to protect broken worktree: %+v", r)
+	}
+	// Explicit AllowUnverified removes it cleanly.
+	allowRes := h.n.ReleaseWorkspacesReq(ctx, &machinev1.ReleaseWorkspacesRequest{
+		SessionIds:      []string{brokenID},
+		Force:           true,
+		AllowUnverified: true,
+	})
+	if len(allowRes.Results) != 1 || !allowRes.Results[0].Released {
+		t.Fatalf("expected allow_unverified to remove broken worktree: %+v", allowRes.Results)
 	}
 }

@@ -276,6 +276,67 @@ func (WorkspaceBlock) EnumDescriptor() ([]byte, []int) {
 	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{3}
 }
 
+type StorageCleanupPhase int32
+
+const (
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_UNSPECIFIED         StorageCleanupPhase = 0
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_RELEASING_WORKTREES StorageCleanupPhase = 1
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_COMPACTING_DATA     StorageCleanupPhase = 2
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_PURGING_DISK        StorageCleanupPhase = 3
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_COMPLETED           StorageCleanupPhase = 4
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_CANCELED            StorageCleanupPhase = 5
+	StorageCleanupPhase_STORAGE_CLEANUP_PHASE_FAILED              StorageCleanupPhase = 6
+)
+
+// Enum value maps for StorageCleanupPhase.
+var (
+	StorageCleanupPhase_name = map[int32]string{
+		0: "STORAGE_CLEANUP_PHASE_UNSPECIFIED",
+		1: "STORAGE_CLEANUP_PHASE_RELEASING_WORKTREES",
+		2: "STORAGE_CLEANUP_PHASE_COMPACTING_DATA",
+		3: "STORAGE_CLEANUP_PHASE_PURGING_DISK",
+		4: "STORAGE_CLEANUP_PHASE_COMPLETED",
+		5: "STORAGE_CLEANUP_PHASE_CANCELED",
+		6: "STORAGE_CLEANUP_PHASE_FAILED",
+	}
+	StorageCleanupPhase_value = map[string]int32{
+		"STORAGE_CLEANUP_PHASE_UNSPECIFIED":         0,
+		"STORAGE_CLEANUP_PHASE_RELEASING_WORKTREES": 1,
+		"STORAGE_CLEANUP_PHASE_COMPACTING_DATA":     2,
+		"STORAGE_CLEANUP_PHASE_PURGING_DISK":        3,
+		"STORAGE_CLEANUP_PHASE_COMPLETED":           4,
+		"STORAGE_CLEANUP_PHASE_CANCELED":            5,
+		"STORAGE_CLEANUP_PHASE_FAILED":              6,
+	}
+)
+
+func (x StorageCleanupPhase) Enum() *StorageCleanupPhase {
+	p := new(StorageCleanupPhase)
+	*p = x
+	return p
+}
+
+func (x StorageCleanupPhase) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (StorageCleanupPhase) Descriptor() protoreflect.EnumDescriptor {
+	return file_hermesh_machine_v1_machine_proto_enumTypes[4].Descriptor()
+}
+
+func (StorageCleanupPhase) Type() protoreflect.EnumType {
+	return &file_hermesh_machine_v1_machine_proto_enumTypes[4]
+}
+
+func (x StorageCleanupPhase) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use StorageCleanupPhase.Descriptor instead.
+func (StorageCleanupPhase) EnumDescriptor() ([]byte, []int) {
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{4}
+}
+
 type WatchRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// From the last message applied; empty: start fresh.
@@ -1155,8 +1216,11 @@ type MachineStatus struct {
 	Update *MachineUpdateStatus `protobuf:"bytes,27,opt,name=update,proto3" json:"update,omitempty"`
 	// Best-effort available disk space (bytes) on the machine's worktree/data mount.
 	DiskFreeBytes uint64 `protobuf:"varint,28,opt,name=disk_free_bytes,json=diskFreeBytes,proto3" json:"disk_free_bytes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Active or most recently finished background storage cleanup on this machine.
+	// The owner's only.
+	StorageCleanup *StorageCleanupStatus `protobuf:"bytes,29,opt,name=storage_cleanup,json=storageCleanup,proto3" json:"storage_cleanup,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MachineStatus) Reset() {
@@ -1355,6 +1419,13 @@ func (x *MachineStatus) GetDiskFreeBytes() uint64 {
 		return x.DiskFreeBytes
 	}
 	return 0
+}
+
+func (x *MachineStatus) GetStorageCleanup() *StorageCleanupStatus {
+	if x != nil {
+		return x.StorageCleanup
+	}
+	return nil
 }
 
 // MachineUpdateStatus reports whether this machine can update Hermesh itself,
@@ -2906,7 +2977,9 @@ type Workspace struct {
 	LastActive *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=last_active,json=lastActive,proto3" json:"last_active,omitempty"`
 	Block      WorkspaceBlock         `protobuf:"varint,9,opt,name=block,proto3,enum=hermesh.machine.v1.WorkspaceBlock" json:"block,omitempty"`
 	// The first file behind block, relative to the checkout.
-	BlockPath     string `protobuf:"bytes,10,opt,name=block_path,json=blockPath,proto3" json:"block_path,omitempty"`
+	BlockPath string `protobuf:"bytes,10,opt,name=block_path,json=blockPath,proto3" json:"block_path,omitempty"`
+	// Checked-out Git branch of this worktree when known.
+	Branch        string `protobuf:"bytes,11,opt,name=branch,proto3" json:"branch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3011,6 +3084,138 @@ func (x *Workspace) GetBlockPath() string {
 	return ""
 }
 
+func (x *Workspace) GetBranch() string {
+	if x != nil {
+		return x.Branch
+	}
+	return ""
+}
+
+// Machine-hosted background storage cleanup progress and outcome.
+type StorageCleanupStatus struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	JobId              string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	Phase              StorageCleanupPhase    `protobuf:"varint,2,opt,name=phase,proto3,enum=hermesh.machine.v1.StorageCleanupPhase" json:"phase,omitempty"`
+	TotalWorktrees     uint32                 `protobuf:"varint,3,opt,name=total_worktrees,json=totalWorktrees,proto3" json:"total_worktrees,omitempty"`
+	CompletedWorktrees uint32                 `protobuf:"varint,4,opt,name=completed_worktrees,json=completedWorktrees,proto3" json:"completed_worktrees,omitempty"`
+	ReleasedWorktrees  uint32                 `protobuf:"varint,5,opt,name=released_worktrees,json=releasedWorktrees,proto3" json:"released_worktrees,omitempty"`
+	KeptWorktrees      uint32                 `protobuf:"varint,6,opt,name=kept_worktrees,json=keptWorktrees,proto3" json:"kept_worktrees,omitempty"`
+	CurrentTitle       string                 `protobuf:"bytes,7,opt,name=current_title,json=currentTitle,proto3" json:"current_title,omitempty"`
+	TargetBytes        uint64                 `protobuf:"varint,8,opt,name=target_bytes,json=targetBytes,proto3" json:"target_bytes,omitempty"`
+	FreedBytes         uint64                 `protobuf:"varint,9,opt,name=freed_bytes,json=freedBytes,proto3" json:"freed_bytes,omitempty"`
+	Error              string                 `protobuf:"bytes,10,opt,name=error,proto3" json:"error,omitempty"`
+	UpdatedUnixMs      int64                  `protobuf:"varint,11,opt,name=updated_unix_ms,json=updatedUnixMs,proto3" json:"updated_unix_ms,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *StorageCleanupStatus) Reset() {
+	*x = StorageCleanupStatus{}
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StorageCleanupStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StorageCleanupStatus) ProtoMessage() {}
+
+func (x *StorageCleanupStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StorageCleanupStatus.ProtoReflect.Descriptor instead.
+func (*StorageCleanupStatus) Descriptor() ([]byte, []int) {
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *StorageCleanupStatus) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *StorageCleanupStatus) GetPhase() StorageCleanupPhase {
+	if x != nil {
+		return x.Phase
+	}
+	return StorageCleanupPhase_STORAGE_CLEANUP_PHASE_UNSPECIFIED
+}
+
+func (x *StorageCleanupStatus) GetTotalWorktrees() uint32 {
+	if x != nil {
+		return x.TotalWorktrees
+	}
+	return 0
+}
+
+func (x *StorageCleanupStatus) GetCompletedWorktrees() uint32 {
+	if x != nil {
+		return x.CompletedWorktrees
+	}
+	return 0
+}
+
+func (x *StorageCleanupStatus) GetReleasedWorktrees() uint32 {
+	if x != nil {
+		return x.ReleasedWorktrees
+	}
+	return 0
+}
+
+func (x *StorageCleanupStatus) GetKeptWorktrees() uint32 {
+	if x != nil {
+		return x.KeptWorktrees
+	}
+	return 0
+}
+
+func (x *StorageCleanupStatus) GetCurrentTitle() string {
+	if x != nil {
+		return x.CurrentTitle
+	}
+	return ""
+}
+
+func (x *StorageCleanupStatus) GetTargetBytes() uint64 {
+	if x != nil {
+		return x.TargetBytes
+	}
+	return 0
+}
+
+func (x *StorageCleanupStatus) GetFreedBytes() uint64 {
+	if x != nil {
+		return x.FreedBytes
+	}
+	return 0
+}
+
+func (x *StorageCleanupStatus) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *StorageCleanupStatus) GetUpdatedUnixMs() int64 {
+	if x != nil {
+		return x.UpdatedUnixMs
+	}
+	return 0
+}
+
 type ListWorkspacesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The last scan, when there is one; otherwise this scans.
@@ -3021,7 +3226,7 @@ type ListWorkspacesRequest struct {
 
 func (x *ListWorkspacesRequest) Reset() {
 	*x = ListWorkspacesRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[30]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3033,7 +3238,7 @@ func (x *ListWorkspacesRequest) String() string {
 func (*ListWorkspacesRequest) ProtoMessage() {}
 
 func (x *ListWorkspacesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[30]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3046,12 +3251,126 @@ func (x *ListWorkspacesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspacesRequest.ProtoReflect.Descriptor instead.
 func (*ListWorkspacesRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{30}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ListWorkspacesRequest) GetCached() bool {
 	if x != nil {
 		return x.Cached
+	}
+	return false
+}
+
+// System data and caches Hermesh keeps on this machine outside task worktrees.
+type MachineDataStorage struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	DataDir string                 `protobuf:"bytes,1,opt,name=data_dir,json=dataDir,proto3" json:"data_dir,omitempty"`
+	// Total bytes used by Hermesh's databases, blobs, backups, logs and temp files.
+	TotalBytes uint64 `protobuf:"varint,2,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	// Bytes of total_bytes that lossless compaction can free now (SQLite freelist
+	// and settled catch-up events, orphan blobs, migration backups, rotated logs, temp files).
+	ReclaimableBytes    uint64 `protobuf:"varint,3,opt,name=reclaimable_bytes,json=reclaimableBytes,proto3" json:"reclaimable_bytes,omitempty"`
+	DatabaseBytes       uint64 `protobuf:"varint,4,opt,name=database_bytes,json=databaseBytes,proto3" json:"database_bytes,omitempty"`
+	BlobsBytes          uint64 `protobuf:"varint,5,opt,name=blobs_bytes,json=blobsBytes,proto3" json:"blobs_bytes,omitempty"`
+	BackupsAndLogsBytes uint64 `protobuf:"varint,6,opt,name=backups_and_logs_bytes,json=backupsAndLogsBytes,proto3" json:"backups_and_logs_bytes,omitempty"`
+	// Free and total bytes on the disk holding data_dir (0 when unknown).
+	DiskFreeBytes  uint64 `protobuf:"varint,7,opt,name=disk_free_bytes,json=diskFreeBytes,proto3" json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes uint64 `protobuf:"varint,8,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
+	// Whether data_dir lives on a different filesystem from the task worktrees.
+	SeparateDisk  bool `protobuf:"varint,9,opt,name=separate_disk,json=separateDisk,proto3" json:"separate_disk,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MachineDataStorage) Reset() {
+	*x = MachineDataStorage{}
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MachineDataStorage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MachineDataStorage) ProtoMessage() {}
+
+func (x *MachineDataStorage) ProtoReflect() protoreflect.Message {
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MachineDataStorage.ProtoReflect.Descriptor instead.
+func (*MachineDataStorage) Descriptor() ([]byte, []int) {
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *MachineDataStorage) GetDataDir() string {
+	if x != nil {
+		return x.DataDir
+	}
+	return ""
+}
+
+func (x *MachineDataStorage) GetTotalBytes() uint64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetReclaimableBytes() uint64 {
+	if x != nil {
+		return x.ReclaimableBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetDatabaseBytes() uint64 {
+	if x != nil {
+		return x.DatabaseBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetBlobsBytes() uint64 {
+	if x != nil {
+		return x.BlobsBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetBackupsAndLogsBytes() uint64 {
+	if x != nil {
+		return x.BackupsAndLogsBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetDiskFreeBytes() uint64 {
+	if x != nil {
+		return x.DiskFreeBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetDiskTotalBytes() uint64 {
+	if x != nil {
+		return x.DiskTotalBytes
+	}
+	return 0
+}
+
+func (x *MachineDataStorage) GetSeparateDisk() bool {
+	if x != nil {
+		return x.SeparateDisk
 	}
 	return false
 }
@@ -3064,15 +3383,17 @@ type ListWorkspacesResponse struct {
 	// Idle checkouts are released by themselves after a week.
 	AutoRelease bool `protobuf:"varint,3,opt,name=auto_release,json=autoRelease,proto3" json:"auto_release,omitempty"`
 	// Free and total bytes on the disk holding the worktrees (0 when unknown).
-	DiskFreeBytes  uint64 `protobuf:"varint,4,opt,name=disk_free_bytes,json=diskFreeBytes,proto3" json:"disk_free_bytes,omitempty"`
-	DiskTotalBytes uint64 `protobuf:"varint,5,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
+	DiskFreeBytes  uint64                `protobuf:"varint,4,opt,name=disk_free_bytes,json=diskFreeBytes,proto3" json:"disk_free_bytes,omitempty"`
+	DiskTotalBytes uint64                `protobuf:"varint,5,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
+	Data           *MachineDataStorage   `protobuf:"bytes,6,opt,name=data,proto3" json:"data,omitempty"`
+	Cleanup        *StorageCleanupStatus `protobuf:"bytes,7,opt,name=cleanup,proto3" json:"cleanup,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ListWorkspacesResponse) Reset() {
 	*x = ListWorkspacesResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[31]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3084,7 +3405,7 @@ func (x *ListWorkspacesResponse) String() string {
 func (*ListWorkspacesResponse) ProtoMessage() {}
 
 func (x *ListWorkspacesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[31]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3097,7 +3418,7 @@ func (x *ListWorkspacesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListWorkspacesResponse.ProtoReflect.Descriptor instead.
 func (*ListWorkspacesResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{31}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ListWorkspacesResponse) GetWorkspaces() []*Workspace {
@@ -3135,19 +3456,42 @@ func (x *ListWorkspacesResponse) GetDiskTotalBytes() uint64 {
 	return 0
 }
 
+func (x *ListWorkspacesResponse) GetData() *MachineDataStorage {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *ListWorkspacesResponse) GetCleanup() *StorageCleanupStatus {
+	if x != nil {
+		return x.Cleanup
+	}
+	return nil
+}
+
 type ReleaseWorkspacesRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	SessionIds []string               `protobuf:"bytes,1,rep,name=session_ids,json=sessionIds,proto3" json:"session_ids,omitempty"`
 	// Also release idle checkouts with uncommitted changes or local ignored
-	// files (CHANGES or LOCAL_FILES); BUSY and UNVERIFIED checkouts stay.
-	Force         bool `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// files (CHANGES or LOCAL_FILES); BUSY and UNVERIFIED checkouts stay unless
+	// allow_unverified is explicitly set for a managed directory.
+	Force bool `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
+	// Also run lossless compaction on databases, orphan blobs, backups and temp files.
+	CompactData bool `protobuf:"varint,3,opt,name=compact_data,json=compactData,proto3" json:"compact_data,omitempty"`
+	// Run or coalesce cleanup asynchronously on hermeshd and return initial status immediately.
+	Async bool `protobuf:"varint,4,opt,name=async,proto3" json:"async,omitempty"`
+	// Cancel an active background batch worktree release loop; already-released items stay released.
+	Cancel bool `protobuf:"varint,5,opt,name=cancel,proto3" json:"cancel,omitempty"`
+	// Explicitly remove an UNVERIFIED directory that still passes managed-worktree root confinement.
+	AllowUnverified bool `protobuf:"varint,6,opt,name=allow_unverified,json=allowUnverified,proto3" json:"allow_unverified,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ReleaseWorkspacesRequest) Reset() {
 	*x = ReleaseWorkspacesRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[32]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3159,7 +3503,7 @@ func (x *ReleaseWorkspacesRequest) String() string {
 func (*ReleaseWorkspacesRequest) ProtoMessage() {}
 
 func (x *ReleaseWorkspacesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[32]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3172,7 +3516,7 @@ func (x *ReleaseWorkspacesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseWorkspacesRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseWorkspacesRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{32}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ReleaseWorkspacesRequest) GetSessionIds() []string {
@@ -3185,6 +3529,34 @@ func (x *ReleaseWorkspacesRequest) GetSessionIds() []string {
 func (x *ReleaseWorkspacesRequest) GetForce() bool {
 	if x != nil {
 		return x.Force
+	}
+	return false
+}
+
+func (x *ReleaseWorkspacesRequest) GetCompactData() bool {
+	if x != nil {
+		return x.CompactData
+	}
+	return false
+}
+
+func (x *ReleaseWorkspacesRequest) GetAsync() bool {
+	if x != nil {
+		return x.Async
+	}
+	return false
+}
+
+func (x *ReleaseWorkspacesRequest) GetCancel() bool {
+	if x != nil {
+		return x.Cancel
+	}
+	return false
+}
+
+func (x *ReleaseWorkspacesRequest) GetAllowUnverified() bool {
+	if x != nil {
+		return x.AllowUnverified
 	}
 	return false
 }
@@ -3204,7 +3576,7 @@ type WorkspaceRelease struct {
 
 func (x *WorkspaceRelease) Reset() {
 	*x = WorkspaceRelease{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[33]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3216,7 +3588,7 @@ func (x *WorkspaceRelease) String() string {
 func (*WorkspaceRelease) ProtoMessage() {}
 
 func (x *WorkspaceRelease) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[33]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3229,7 +3601,7 @@ func (x *WorkspaceRelease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceRelease.ProtoReflect.Descriptor instead.
 func (*WorkspaceRelease) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{33}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *WorkspaceRelease) GetSessionId() string {
@@ -3268,15 +3640,18 @@ func (x *WorkspaceRelease) GetError() string {
 }
 
 type ReleaseWorkspacesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Results       []*WorkspaceRelease    `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Results        []*WorkspaceRelease    `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
+	FreedDataBytes uint64                 `protobuf:"varint,2,opt,name=freed_data_bytes,json=freedDataBytes,proto3" json:"freed_data_bytes,omitempty"`
+	DataError      string                 `protobuf:"bytes,3,opt,name=data_error,json=dataError,proto3" json:"data_error,omitempty"`
+	Cleanup        *StorageCleanupStatus  `protobuf:"bytes,4,opt,name=cleanup,proto3" json:"cleanup,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ReleaseWorkspacesResponse) Reset() {
 	*x = ReleaseWorkspacesResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[34]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3288,7 +3663,7 @@ func (x *ReleaseWorkspacesResponse) String() string {
 func (*ReleaseWorkspacesResponse) ProtoMessage() {}
 
 func (x *ReleaseWorkspacesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[34]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3301,12 +3676,33 @@ func (x *ReleaseWorkspacesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseWorkspacesResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseWorkspacesResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{34}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ReleaseWorkspacesResponse) GetResults() []*WorkspaceRelease {
 	if x != nil {
 		return x.Results
+	}
+	return nil
+}
+
+func (x *ReleaseWorkspacesResponse) GetFreedDataBytes() uint64 {
+	if x != nil {
+		return x.FreedDataBytes
+	}
+	return 0
+}
+
+func (x *ReleaseWorkspacesResponse) GetDataError() string {
+	if x != nil {
+		return x.DataError
+	}
+	return ""
+}
+
+func (x *ReleaseWorkspacesResponse) GetCleanup() *StorageCleanupStatus {
+	if x != nil {
+		return x.Cleanup
 	}
 	return nil
 }
@@ -3319,7 +3715,7 @@ type ListReposRequest struct {
 
 func (x *ListReposRequest) Reset() {
 	*x = ListReposRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[35]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3331,7 +3727,7 @@ func (x *ListReposRequest) String() string {
 func (*ListReposRequest) ProtoMessage() {}
 
 func (x *ListReposRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[35]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3344,7 +3740,7 @@ func (x *ListReposRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReposRequest.ProtoReflect.Descriptor instead.
 func (*ListReposRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{35}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{37}
 }
 
 type ListReposResponse struct {
@@ -3356,7 +3752,7 @@ type ListReposResponse struct {
 
 func (x *ListReposResponse) Reset() {
 	*x = ListReposResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[36]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3368,7 +3764,7 @@ func (x *ListReposResponse) String() string {
 func (*ListReposResponse) ProtoMessage() {}
 
 func (x *ListReposResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[36]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3381,7 +3777,7 @@ func (x *ListReposResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListReposResponse.ProtoReflect.Descriptor instead.
 func (*ListReposResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{36}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ListReposResponse) GetRepos() []*Repo {
@@ -3403,7 +3799,7 @@ type Repo struct {
 
 func (x *Repo) Reset() {
 	*x = Repo{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[37]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3415,7 +3811,7 @@ func (x *Repo) String() string {
 func (*Repo) ProtoMessage() {}
 
 func (x *Repo) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[37]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3428,7 +3824,7 @@ func (x *Repo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Repo.ProtoReflect.Descriptor instead.
 func (*Repo) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{37}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *Repo) GetPath() string {
@@ -3464,7 +3860,7 @@ type ListFoldersRequest struct {
 
 func (x *ListFoldersRequest) Reset() {
 	*x = ListFoldersRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[38]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3476,7 +3872,7 @@ func (x *ListFoldersRequest) String() string {
 func (*ListFoldersRequest) ProtoMessage() {}
 
 func (x *ListFoldersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[38]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3489,7 +3885,7 @@ func (x *ListFoldersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFoldersRequest.ProtoReflect.Descriptor instead.
 func (*ListFoldersRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{38}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ListFoldersRequest) GetPath() string {
@@ -3526,13 +3922,16 @@ type ListFoldersResponse struct {
 	// The branches checked out in its other worktrees (a session's, say): one
 	// can't be checked out here too.
 	WorktreeBranches []string `protobuf:"bytes,9,rep,name=worktree_branches,json=worktreeBranches,proto3" json:"worktree_branches,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Whether the repository has uncommitted tracked changes (modified or staged
+	// files), which prevent switching branches in place.
+	Dirty         bool `protobuf:"varint,10,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ListFoldersResponse) Reset() {
 	*x = ListFoldersResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[39]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3544,7 +3943,7 @@ func (x *ListFoldersResponse) String() string {
 func (*ListFoldersResponse) ProtoMessage() {}
 
 func (x *ListFoldersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[39]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3557,7 +3956,7 @@ func (x *ListFoldersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFoldersResponse.ProtoReflect.Descriptor instead.
 func (*ListFoldersResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{39}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ListFoldersResponse) GetPath() string {
@@ -3623,6 +4022,13 @@ func (x *ListFoldersResponse) GetWorktreeBranches() []string {
 	return nil
 }
 
+func (x *ListFoldersResponse) GetDirty() bool {
+	if x != nil {
+		return x.Dirty
+	}
+	return false
+}
+
 type Folder struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -3640,7 +4046,7 @@ type Folder struct {
 
 func (x *Folder) Reset() {
 	*x = Folder{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[40]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3652,7 +4058,7 @@ func (x *Folder) String() string {
 func (*Folder) ProtoMessage() {}
 
 func (x *Folder) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[40]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3665,7 +4071,7 @@ func (x *Folder) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Folder.ProtoReflect.Descriptor instead.
 func (*Folder) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{40}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *Folder) GetName() string {
@@ -3712,7 +4118,7 @@ type TestAgentRequest struct {
 
 func (x *TestAgentRequest) Reset() {
 	*x = TestAgentRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[41]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3724,7 +4130,7 @@ func (x *TestAgentRequest) String() string {
 func (*TestAgentRequest) ProtoMessage() {}
 
 func (x *TestAgentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[41]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3737,7 +4143,7 @@ func (x *TestAgentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TestAgentRequest.ProtoReflect.Descriptor instead.
 func (*TestAgentRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{41}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *TestAgentRequest) GetAgent() string {
@@ -3759,7 +4165,7 @@ type TestAgentResponse struct {
 
 func (x *TestAgentResponse) Reset() {
 	*x = TestAgentResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[42]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3771,7 +4177,7 @@ func (x *TestAgentResponse) String() string {
 func (*TestAgentResponse) ProtoMessage() {}
 
 func (x *TestAgentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[42]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3784,7 +4190,7 @@ func (x *TestAgentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TestAgentResponse.ProtoReflect.Descriptor instead.
 func (*TestAgentResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{42}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *TestAgentResponse) GetOk() bool {
@@ -3820,7 +4226,7 @@ type TestNetworkProxyRequest struct {
 
 func (x *TestNetworkProxyRequest) Reset() {
 	*x = TestNetworkProxyRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[43]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3832,7 +4238,7 @@ func (x *TestNetworkProxyRequest) String() string {
 func (*TestNetworkProxyRequest) ProtoMessage() {}
 
 func (x *TestNetworkProxyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[43]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3845,7 +4251,7 @@ func (x *TestNetworkProxyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TestNetworkProxyRequest.ProtoReflect.Descriptor instead.
 func (*TestNetworkProxyRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{43}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *TestNetworkProxyRequest) GetAgent() string {
@@ -3874,7 +4280,7 @@ type TestNetworkProxyResponse struct {
 
 func (x *TestNetworkProxyResponse) Reset() {
 	*x = TestNetworkProxyResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[44]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3886,7 +4292,7 @@ func (x *TestNetworkProxyResponse) String() string {
 func (*TestNetworkProxyResponse) ProtoMessage() {}
 
 func (x *TestNetworkProxyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[44]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3899,7 +4305,7 @@ func (x *TestNetworkProxyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TestNetworkProxyResponse.ProtoReflect.Descriptor instead.
 func (*TestNetworkProxyResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{44}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *TestNetworkProxyResponse) GetOk() bool {
@@ -3939,7 +4345,7 @@ type ApplyAdminCommandRequest struct {
 
 func (x *ApplyAdminCommandRequest) Reset() {
 	*x = ApplyAdminCommandRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[45]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3951,7 +4357,7 @@ func (x *ApplyAdminCommandRequest) String() string {
 func (*ApplyAdminCommandRequest) ProtoMessage() {}
 
 func (x *ApplyAdminCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[45]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3964,7 +4370,7 @@ func (x *ApplyAdminCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyAdminCommandRequest.ProtoReflect.Descriptor instead.
 func (*ApplyAdminCommandRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{45}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *ApplyAdminCommandRequest) GetCommand() *v11.Signed {
@@ -3990,7 +4396,7 @@ type ApplyAdminCommandResponse struct {
 
 func (x *ApplyAdminCommandResponse) Reset() {
 	*x = ApplyAdminCommandResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[46]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4002,7 +4408,7 @@ func (x *ApplyAdminCommandResponse) String() string {
 func (*ApplyAdminCommandResponse) ProtoMessage() {}
 
 func (x *ApplyAdminCommandResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[46]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4015,7 +4421,7 @@ func (x *ApplyAdminCommandResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyAdminCommandResponse.ProtoReflect.Descriptor instead.
 func (*ApplyAdminCommandResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{46}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *ApplyAdminCommandResponse) GetMessage() string {
@@ -4036,7 +4442,7 @@ type PushRevocationsRequest struct {
 
 func (x *PushRevocationsRequest) Reset() {
 	*x = PushRevocationsRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[47]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4048,7 +4454,7 @@ func (x *PushRevocationsRequest) String() string {
 func (*PushRevocationsRequest) ProtoMessage() {}
 
 func (x *PushRevocationsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[47]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4061,7 +4467,7 @@ func (x *PushRevocationsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushRevocationsRequest.ProtoReflect.Descriptor instead.
 func (*PushRevocationsRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{47}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *PushRevocationsRequest) GetRevocations() *v11.RevocationList {
@@ -4087,7 +4493,7 @@ type PushRevocationsResponse struct {
 
 func (x *PushRevocationsResponse) Reset() {
 	*x = PushRevocationsResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[48]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4099,7 +4505,7 @@ func (x *PushRevocationsResponse) String() string {
 func (*PushRevocationsResponse) ProtoMessage() {}
 
 func (x *PushRevocationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[48]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4112,7 +4518,7 @@ func (x *PushRevocationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushRevocationsResponse.ProtoReflect.Descriptor instead.
 func (*PushRevocationsResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{48}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *PushRevocationsResponse) GetApplied() bool {
@@ -4135,7 +4541,7 @@ type SetHerGrantRequest struct {
 
 func (x *SetHerGrantRequest) Reset() {
 	*x = SetHerGrantRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[49]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4147,7 +4553,7 @@ func (x *SetHerGrantRequest) String() string {
 func (*SetHerGrantRequest) ProtoMessage() {}
 
 func (x *SetHerGrantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[49]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4160,7 +4566,7 @@ func (x *SetHerGrantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetHerGrantRequest.ProtoReflect.Descriptor instead.
 func (*SetHerGrantRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{49}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *SetHerGrantRequest) GetGrant() *v11.Signed {
@@ -4185,7 +4591,7 @@ type SetHerGrantResponse struct {
 
 func (x *SetHerGrantResponse) Reset() {
 	*x = SetHerGrantResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[50]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4197,7 +4603,7 @@ func (x *SetHerGrantResponse) String() string {
 func (*SetHerGrantResponse) ProtoMessage() {}
 
 func (x *SetHerGrantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[50]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4210,7 +4616,7 @@ func (x *SetHerGrantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetHerGrantResponse.ProtoReflect.Descriptor instead.
 func (*SetHerGrantResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{50}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{52}
 }
 
 type PunchDirectRequest struct {
@@ -4223,7 +4629,7 @@ type PunchDirectRequest struct {
 
 func (x *PunchDirectRequest) Reset() {
 	*x = PunchDirectRequest{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[51]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4235,7 +4641,7 @@ func (x *PunchDirectRequest) String() string {
 func (*PunchDirectRequest) ProtoMessage() {}
 
 func (x *PunchDirectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[51]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4248,7 +4654,7 @@ func (x *PunchDirectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PunchDirectRequest.ProtoReflect.Descriptor instead.
 func (*PunchDirectRequest) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{51}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *PunchDirectRequest) GetTargets() []string {
@@ -4268,7 +4674,7 @@ type PunchDirectResponse struct {
 
 func (x *PunchDirectResponse) Reset() {
 	*x = PunchDirectResponse{}
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[52]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4280,7 +4686,7 @@ func (x *PunchDirectResponse) String() string {
 func (*PunchDirectResponse) ProtoMessage() {}
 
 func (x *PunchDirectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[52]
+	mi := &file_hermesh_machine_v1_machine_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4293,7 +4699,7 @@ func (x *PunchDirectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PunchDirectResponse.ProtoReflect.Descriptor instead.
 func (*PunchDirectResponse) Descriptor() ([]byte, []int) {
-	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{52}
+	return file_hermesh_machine_v1_machine_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *PunchDirectResponse) GetDirectQuicAddrs() []string {
@@ -4370,7 +4776,7 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\n" +
 	"machine_id\x18\x01 \x01(\tR\tmachineId\x12!\n" +
 	"\fmachine_name\x18\x02 \x01(\tR\vmachineName\x129\n" +
-	"\x06status\x18\x03 \x01(\v2!.hermesh.machine.v1.MachineStatusR\x06status\"\x9d\n" +
+	"\x06status\x18\x03 \x01(\v2!.hermesh.machine.v1.MachineStatusR\x06status\"\xf0\n" +
 	"\n" +
 	"\rMachineStatus\x12\x12\n" +
 	"\x04name\x18\f \x01(\tR\x04name\x12)\n" +
@@ -4397,7 +4803,8 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\fdevice_model\x18\x19 \x01(\tR\vdeviceModel\x12K\n" +
 	"\rnetwork_proxy\x18\x1a \x01(\v2&.hermesh.machine.v1.NetworkProxyStatusR\fnetworkProxy\x12?\n" +
 	"\x06update\x18\x1b \x01(\v2'.hermesh.machine.v1.MachineUpdateStatusR\x06update\x12&\n" +
-	"\x0fdisk_free_bytes\x18\x1c \x01(\x04R\rdiskFreeBytes\x1a;\n" +
+	"\x0fdisk_free_bytes\x18\x1c \x01(\x04R\rdiskFreeBytes\x12Q\n" +
+	"\x0fstorage_cleanup\x18\x1d \x01(\v2(.hermesh.machine.v1.StorageCleanupStatusR\x0estorageCleanup\x1a;\n" +
 	"\rSessionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\rR\x05value:\x028\x01J\x04\b\b\x10\tJ\x04\b\n" +
@@ -4532,7 +4939,7 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\rrepo_identity\x18\n" +
 	" \x01(\v2 .hermesh.machine.v1.RepoIdentityR\frepoIdentity\"O\n" +
 	"\x14ListProjectsResponse\x127\n" +
-	"\bprojects\x18\x01 \x03(\v2\x1b.hermesh.machine.v1.ProjectR\bprojects\"\x82\x03\n" +
+	"\bprojects\x18\x01 \x03(\v2\x1b.hermesh.machine.v1.ProjectR\bprojects\"\x9a\x03\n" +
 	"\tWorkspace\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -4550,9 +4957,36 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\x05block\x18\t \x01(\x0e2\".hermesh.machine.v1.WorkspaceBlockR\x05block\x12\x1d\n" +
 	"\n" +
 	"block_path\x18\n" +
-	" \x01(\tR\tblockPath\"/\n" +
+	" \x01(\tR\tblockPath\x12\x16\n" +
+	"\x06branch\x18\v \x01(\tR\x06branch\"\xc3\x03\n" +
+	"\x14StorageCleanupStatus\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12=\n" +
+	"\x05phase\x18\x02 \x01(\x0e2'.hermesh.machine.v1.StorageCleanupPhaseR\x05phase\x12'\n" +
+	"\x0ftotal_worktrees\x18\x03 \x01(\rR\x0etotalWorktrees\x12/\n" +
+	"\x13completed_worktrees\x18\x04 \x01(\rR\x12completedWorktrees\x12-\n" +
+	"\x12released_worktrees\x18\x05 \x01(\rR\x11releasedWorktrees\x12%\n" +
+	"\x0ekept_worktrees\x18\x06 \x01(\rR\rkeptWorktrees\x12#\n" +
+	"\rcurrent_title\x18\a \x01(\tR\fcurrentTitle\x12!\n" +
+	"\ftarget_bytes\x18\b \x01(\x04R\vtargetBytes\x12\x1f\n" +
+	"\vfreed_bytes\x18\t \x01(\x04R\n" +
+	"freedBytes\x12\x14\n" +
+	"\x05error\x18\n" +
+	" \x01(\tR\x05error\x12&\n" +
+	"\x0fupdated_unix_ms\x18\v \x01(\x03R\rupdatedUnixMs\"/\n" +
 	"\x15ListWorkspacesRequest\x12\x16\n" +
-	"\x06cached\x18\x01 \x01(\bR\x06cached\"\x87\x02\n" +
+	"\x06cached\x18\x01 \x01(\bR\x06cached\"\xf1\x02\n" +
+	"\x12MachineDataStorage\x12\x19\n" +
+	"\bdata_dir\x18\x01 \x01(\tR\adataDir\x12\x1f\n" +
+	"\vtotal_bytes\x18\x02 \x01(\x04R\n" +
+	"totalBytes\x12+\n" +
+	"\x11reclaimable_bytes\x18\x03 \x01(\x04R\x10reclaimableBytes\x12%\n" +
+	"\x0edatabase_bytes\x18\x04 \x01(\x04R\rdatabaseBytes\x12\x1f\n" +
+	"\vblobs_bytes\x18\x05 \x01(\x04R\n" +
+	"blobsBytes\x123\n" +
+	"\x16backups_and_logs_bytes\x18\x06 \x01(\x04R\x13backupsAndLogsBytes\x12&\n" +
+	"\x0fdisk_free_bytes\x18\a \x01(\x04R\rdiskFreeBytes\x12(\n" +
+	"\x10disk_total_bytes\x18\b \x01(\x04R\x0ediskTotalBytes\x12#\n" +
+	"\rseparate_disk\x18\t \x01(\bR\fseparateDisk\"\x87\x03\n" +
 	"\x16ListWorkspacesResponse\x12=\n" +
 	"\n" +
 	"workspaces\x18\x01 \x03(\v2\x1d.hermesh.machine.v1.WorkspaceR\n" +
@@ -4561,11 +4995,17 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"scanned_at\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\tscannedAt\x12!\n" +
 	"\fauto_release\x18\x03 \x01(\bR\vautoRelease\x12&\n" +
 	"\x0fdisk_free_bytes\x18\x04 \x01(\x04R\rdiskFreeBytes\x12(\n" +
-	"\x10disk_total_bytes\x18\x05 \x01(\x04R\x0ediskTotalBytes\"Q\n" +
+	"\x10disk_total_bytes\x18\x05 \x01(\x04R\x0ediskTotalBytes\x12:\n" +
+	"\x04data\x18\x06 \x01(\v2&.hermesh.machine.v1.MachineDataStorageR\x04data\x12B\n" +
+	"\acleanup\x18\a \x01(\v2(.hermesh.machine.v1.StorageCleanupStatusR\acleanup\"\xcd\x01\n" +
 	"\x18ReleaseWorkspacesRequest\x12\x1f\n" +
 	"\vsession_ids\x18\x01 \x03(\tR\n" +
 	"sessionIds\x12\x14\n" +
-	"\x05force\x18\x02 \x01(\bR\x05force\"\xbc\x01\n" +
+	"\x05force\x18\x02 \x01(\bR\x05force\x12!\n" +
+	"\fcompact_data\x18\x03 \x01(\bR\vcompactData\x12\x14\n" +
+	"\x05async\x18\x04 \x01(\bR\x05async\x12\x16\n" +
+	"\x06cancel\x18\x05 \x01(\bR\x06cancel\x12)\n" +
+	"\x10allow_unverified\x18\x06 \x01(\bR\x0fallowUnverified\"\xbc\x01\n" +
 	"\x10WorkspaceRelease\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -4573,9 +5013,13 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\x05block\x18\x03 \x01(\x0e2\".hermesh.machine.v1.WorkspaceBlockR\x05block\x12\x1d\n" +
 	"\n" +
 	"block_path\x18\x04 \x01(\tR\tblockPath\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\tR\x05error\"[\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"\xe8\x01\n" +
 	"\x19ReleaseWorkspacesResponse\x12>\n" +
-	"\aresults\x18\x01 \x03(\v2$.hermesh.machine.v1.WorkspaceReleaseR\aresults\"\x12\n" +
+	"\aresults\x18\x01 \x03(\v2$.hermesh.machine.v1.WorkspaceReleaseR\aresults\x12(\n" +
+	"\x10freed_data_bytes\x18\x02 \x01(\x04R\x0efreedDataBytes\x12\x1d\n" +
+	"\n" +
+	"data_error\x18\x03 \x01(\tR\tdataError\x12B\n" +
+	"\acleanup\x18\x04 \x01(\v2(.hermesh.machine.v1.StorageCleanupStatusR\acleanup\"\x12\n" +
 	"\x10ListReposRequest\"C\n" +
 	"\x11ListReposResponse\x12.\n" +
 	"\x05repos\x18\x01 \x03(\v2\x18.hermesh.machine.v1.RepoR\x05repos\"o\n" +
@@ -4586,7 +5030,7 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"lastCommit\"@\n" +
 	"\x12ListFoldersRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
-	"\x06hidden\x18\x02 \x01(\bR\x06hidden\"\xae\x02\n" +
+	"\x06hidden\x18\x02 \x01(\bR\x06hidden\"\xc4\x02\n" +
 	"\x13ListFoldersResponse\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x124\n" +
 	"\afolders\x18\x02 \x03(\v2\x1a.hermesh.machine.v1.FolderR\afolders\x12\x14\n" +
@@ -4596,7 +5040,9 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\bbranches\x18\x06 \x03(\tR\bbranches\x12\x1b\n" +
 	"\tfull_path\x18\a \x01(\tR\bfullPath\x12%\n" +
 	"\x0edefault_branch\x18\b \x01(\tR\rdefaultBranch\x12+\n" +
-	"\x11worktree_branches\x18\t \x03(\tR\x10worktreeBranches\"z\n" +
+	"\x11worktree_branches\x18\t \x03(\tR\x10worktreeBranches\x12\x14\n" +
+	"\x05dirty\x18\n" +
+	" \x01(\bR\x05dirty\"z\n" +
 	"\x06Folder\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
@@ -4661,7 +5107,15 @@ const file_hermesh_machine_v1_machine_proto_rawDesc = "" +
 	"\x14WORKSPACE_BLOCK_BUSY\x10\x01\x12\x1b\n" +
 	"\x17WORKSPACE_BLOCK_CHANGES\x10\x02\x12\x1f\n" +
 	"\x1bWORKSPACE_BLOCK_LOCAL_FILES\x10\x03\x12\x1e\n" +
-	"\x1aWORKSPACE_BLOCK_UNVERIFIED\x10\x042\xec\x03\n" +
+	"\x1aWORKSPACE_BLOCK_UNVERIFIED\x10\x04*\xa9\x02\n" +
+	"\x13StorageCleanupPhase\x12%\n" +
+	"!STORAGE_CLEANUP_PHASE_UNSPECIFIED\x10\x00\x12-\n" +
+	")STORAGE_CLEANUP_PHASE_RELEASING_WORKTREES\x10\x01\x12)\n" +
+	"%STORAGE_CLEANUP_PHASE_COMPACTING_DATA\x10\x02\x12&\n" +
+	"\"STORAGE_CLEANUP_PHASE_PURGING_DISK\x10\x03\x12#\n" +
+	"\x1fSTORAGE_CLEANUP_PHASE_COMPLETED\x10\x04\x12\"\n" +
+	"\x1eSTORAGE_CLEANUP_PHASE_CANCELED\x10\x05\x12 \n" +
+	"\x1cSTORAGE_CLEANUP_PHASE_FAILED\x10\x062\xec\x03\n" +
 	"\x0eMachineService\x12X\n" +
 	"\aGetInfo\x12\".hermesh.machine.v1.GetInfoRequest\x1a#.hermesh.machine.v1.GetInfoResponse\"\x04\x88\xb5\x18\x01\x12g\n" +
 	"\fListProjects\x12'.hermesh.machine.v1.ListProjectsRequest\x1a(.hermesh.machine.v1.ListProjectsResponse\"\x04\x88\xb5\x18\x01\x12T\n" +
@@ -4692,178 +5146,186 @@ func file_hermesh_machine_v1_machine_proto_rawDescGZIP() []byte {
 	return file_hermesh_machine_v1_machine_proto_rawDescData
 }
 
-var file_hermesh_machine_v1_machine_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_hermesh_machine_v1_machine_proto_msgTypes = make([]protoimpl.MessageInfo, 54)
+var file_hermesh_machine_v1_machine_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_hermesh_machine_v1_machine_proto_msgTypes = make([]protoimpl.MessageInfo, 56)
 var file_hermesh_machine_v1_machine_proto_goTypes = []any{
 	(HerLatestKind)(0),                // 0: hermesh.machine.v1.HerLatestKind
 	(MachineProblemKind)(0),           // 1: hermesh.machine.v1.MachineProblemKind
 	(AgentProblem)(0),                 // 2: hermesh.machine.v1.AgentProblem
 	(WorkspaceBlock)(0),               // 3: hermesh.machine.v1.WorkspaceBlock
-	(*WatchRequest)(nil),              // 4: hermesh.machine.v1.WatchRequest
-	(*WatchResponse)(nil),             // 5: hermesh.machine.v1.WatchResponse
-	(*PullWorkRequest)(nil),           // 6: hermesh.machine.v1.PullWorkRequest
-	(*PullWorkResponse)(nil),          // 7: hermesh.machine.v1.PullWorkResponse
-	(*WorkKey)(nil),                   // 8: hermesh.machine.v1.WorkKey
-	(*WorkSession)(nil),               // 9: hermesh.machine.v1.WorkSession
-	(*WorkHour)(nil),                  // 10: hermesh.machine.v1.WorkHour
-	(*WorkPresence)(nil),              // 11: hermesh.machine.v1.WorkPresence
-	(*WorkMeasure)(nil),               // 12: hermesh.machine.v1.WorkMeasure
-	(*GetInfoRequest)(nil),            // 13: hermesh.machine.v1.GetInfoRequest
-	(*GetInfoResponse)(nil),           // 14: hermesh.machine.v1.GetInfoResponse
-	(*MachineStatus)(nil),             // 15: hermesh.machine.v1.MachineStatus
-	(*MachineUpdateStatus)(nil),       // 16: hermesh.machine.v1.MachineUpdateStatus
-	(*ScreenStatus)(nil),              // 17: hermesh.machine.v1.ScreenStatus
-	(*HerStatus)(nil),                 // 18: hermesh.machine.v1.HerStatus
-	(*HerLatest)(nil),                 // 19: hermesh.machine.v1.HerLatest
-	(*MachineProblem)(nil),            // 20: hermesh.machine.v1.MachineProblem
-	(*ProviderMaintenance)(nil),       // 21: hermesh.machine.v1.ProviderMaintenance
-	(*ProviderOperation)(nil),         // 22: hermesh.machine.v1.ProviderOperation
-	(*AgentStatus)(nil),               // 23: hermesh.machine.v1.AgentStatus
-	(*NetworkProxyStatus)(nil),        // 24: hermesh.machine.v1.NetworkProxyStatus
-	(*AgentLimits)(nil),               // 25: hermesh.machine.v1.AgentLimits
-	(*LimitWindow)(nil),               // 26: hermesh.machine.v1.LimitWindow
-	(*AgentModelCatalog)(nil),         // 27: hermesh.machine.v1.AgentModelCatalog
-	(*AgentModel)(nil),                // 28: hermesh.machine.v1.AgentModel
-	(*ListProjectsRequest)(nil),       // 29: hermesh.machine.v1.ListProjectsRequest
-	(*RepoIdentity)(nil),              // 30: hermesh.machine.v1.RepoIdentity
-	(*Project)(nil),                   // 31: hermesh.machine.v1.Project
-	(*ListProjectsResponse)(nil),      // 32: hermesh.machine.v1.ListProjectsResponse
-	(*Workspace)(nil),                 // 33: hermesh.machine.v1.Workspace
-	(*ListWorkspacesRequest)(nil),     // 34: hermesh.machine.v1.ListWorkspacesRequest
-	(*ListWorkspacesResponse)(nil),    // 35: hermesh.machine.v1.ListWorkspacesResponse
-	(*ReleaseWorkspacesRequest)(nil),  // 36: hermesh.machine.v1.ReleaseWorkspacesRequest
-	(*WorkspaceRelease)(nil),          // 37: hermesh.machine.v1.WorkspaceRelease
-	(*ReleaseWorkspacesResponse)(nil), // 38: hermesh.machine.v1.ReleaseWorkspacesResponse
-	(*ListReposRequest)(nil),          // 39: hermesh.machine.v1.ListReposRequest
-	(*ListReposResponse)(nil),         // 40: hermesh.machine.v1.ListReposResponse
-	(*Repo)(nil),                      // 41: hermesh.machine.v1.Repo
-	(*ListFoldersRequest)(nil),        // 42: hermesh.machine.v1.ListFoldersRequest
-	(*ListFoldersResponse)(nil),       // 43: hermesh.machine.v1.ListFoldersResponse
-	(*Folder)(nil),                    // 44: hermesh.machine.v1.Folder
-	(*TestAgentRequest)(nil),          // 45: hermesh.machine.v1.TestAgentRequest
-	(*TestAgentResponse)(nil),         // 46: hermesh.machine.v1.TestAgentResponse
-	(*TestNetworkProxyRequest)(nil),   // 47: hermesh.machine.v1.TestNetworkProxyRequest
-	(*TestNetworkProxyResponse)(nil),  // 48: hermesh.machine.v1.TestNetworkProxyResponse
-	(*ApplyAdminCommandRequest)(nil),  // 49: hermesh.machine.v1.ApplyAdminCommandRequest
-	(*ApplyAdminCommandResponse)(nil), // 50: hermesh.machine.v1.ApplyAdminCommandResponse
-	(*PushRevocationsRequest)(nil),    // 51: hermesh.machine.v1.PushRevocationsRequest
-	(*PushRevocationsResponse)(nil),   // 52: hermesh.machine.v1.PushRevocationsResponse
-	(*SetHerGrantRequest)(nil),        // 53: hermesh.machine.v1.SetHerGrantRequest
-	(*SetHerGrantResponse)(nil),       // 54: hermesh.machine.v1.SetHerGrantResponse
-	(*PunchDirectRequest)(nil),        // 55: hermesh.machine.v1.PunchDirectRequest
-	(*PunchDirectResponse)(nil),       // 56: hermesh.machine.v1.PunchDirectResponse
-	nil,                               // 57: hermesh.machine.v1.MachineStatus.SessionsEntry
-	(v1.SessionView)(0),               // 58: hermesh.session.v1.SessionView
-	(*timestamppb.Timestamp)(nil),     // 59: google.protobuf.Timestamp
-	(*v1.Session)(nil),                // 60: hermesh.session.v1.Session
-	(*v1.SessionCursor)(nil),          // 61: hermesh.session.v1.SessionCursor
-	(v1.SessionStatus)(0),             // 62: hermesh.session.v1.SessionStatus
-	(v11.RuntimeMode)(0),              // 63: hermesh.identity.v1.RuntimeMode
-	(*v11.MaintainProvider)(nil),      // 64: hermesh.identity.v1.MaintainProvider
-	(*v11.AgentDefaults)(nil),         // 65: hermesh.identity.v1.AgentDefaults
-	(v11.ProxyMode)(0),                // 66: hermesh.identity.v1.ProxyMode
-	(v11.Workspace)(0),                // 67: hermesh.identity.v1.Workspace
-	(*v11.NetworkProxyConfig)(nil),    // 68: hermesh.identity.v1.NetworkProxyConfig
-	(*v11.Signed)(nil),                // 69: hermesh.identity.v1.Signed
-	(*v11.AdminCommand)(nil),          // 70: hermesh.identity.v1.AdminCommand
-	(*v11.RevocationList)(nil),        // 71: hermesh.identity.v1.RevocationList
-	(*v11.RootChain)(nil),             // 72: hermesh.identity.v1.RootChain
+	(StorageCleanupPhase)(0),          // 4: hermesh.machine.v1.StorageCleanupPhase
+	(*WatchRequest)(nil),              // 5: hermesh.machine.v1.WatchRequest
+	(*WatchResponse)(nil),             // 6: hermesh.machine.v1.WatchResponse
+	(*PullWorkRequest)(nil),           // 7: hermesh.machine.v1.PullWorkRequest
+	(*PullWorkResponse)(nil),          // 8: hermesh.machine.v1.PullWorkResponse
+	(*WorkKey)(nil),                   // 9: hermesh.machine.v1.WorkKey
+	(*WorkSession)(nil),               // 10: hermesh.machine.v1.WorkSession
+	(*WorkHour)(nil),                  // 11: hermesh.machine.v1.WorkHour
+	(*WorkPresence)(nil),              // 12: hermesh.machine.v1.WorkPresence
+	(*WorkMeasure)(nil),               // 13: hermesh.machine.v1.WorkMeasure
+	(*GetInfoRequest)(nil),            // 14: hermesh.machine.v1.GetInfoRequest
+	(*GetInfoResponse)(nil),           // 15: hermesh.machine.v1.GetInfoResponse
+	(*MachineStatus)(nil),             // 16: hermesh.machine.v1.MachineStatus
+	(*MachineUpdateStatus)(nil),       // 17: hermesh.machine.v1.MachineUpdateStatus
+	(*ScreenStatus)(nil),              // 18: hermesh.machine.v1.ScreenStatus
+	(*HerStatus)(nil),                 // 19: hermesh.machine.v1.HerStatus
+	(*HerLatest)(nil),                 // 20: hermesh.machine.v1.HerLatest
+	(*MachineProblem)(nil),            // 21: hermesh.machine.v1.MachineProblem
+	(*ProviderMaintenance)(nil),       // 22: hermesh.machine.v1.ProviderMaintenance
+	(*ProviderOperation)(nil),         // 23: hermesh.machine.v1.ProviderOperation
+	(*AgentStatus)(nil),               // 24: hermesh.machine.v1.AgentStatus
+	(*NetworkProxyStatus)(nil),        // 25: hermesh.machine.v1.NetworkProxyStatus
+	(*AgentLimits)(nil),               // 26: hermesh.machine.v1.AgentLimits
+	(*LimitWindow)(nil),               // 27: hermesh.machine.v1.LimitWindow
+	(*AgentModelCatalog)(nil),         // 28: hermesh.machine.v1.AgentModelCatalog
+	(*AgentModel)(nil),                // 29: hermesh.machine.v1.AgentModel
+	(*ListProjectsRequest)(nil),       // 30: hermesh.machine.v1.ListProjectsRequest
+	(*RepoIdentity)(nil),              // 31: hermesh.machine.v1.RepoIdentity
+	(*Project)(nil),                   // 32: hermesh.machine.v1.Project
+	(*ListProjectsResponse)(nil),      // 33: hermesh.machine.v1.ListProjectsResponse
+	(*Workspace)(nil),                 // 34: hermesh.machine.v1.Workspace
+	(*StorageCleanupStatus)(nil),      // 35: hermesh.machine.v1.StorageCleanupStatus
+	(*ListWorkspacesRequest)(nil),     // 36: hermesh.machine.v1.ListWorkspacesRequest
+	(*MachineDataStorage)(nil),        // 37: hermesh.machine.v1.MachineDataStorage
+	(*ListWorkspacesResponse)(nil),    // 38: hermesh.machine.v1.ListWorkspacesResponse
+	(*ReleaseWorkspacesRequest)(nil),  // 39: hermesh.machine.v1.ReleaseWorkspacesRequest
+	(*WorkspaceRelease)(nil),          // 40: hermesh.machine.v1.WorkspaceRelease
+	(*ReleaseWorkspacesResponse)(nil), // 41: hermesh.machine.v1.ReleaseWorkspacesResponse
+	(*ListReposRequest)(nil),          // 42: hermesh.machine.v1.ListReposRequest
+	(*ListReposResponse)(nil),         // 43: hermesh.machine.v1.ListReposResponse
+	(*Repo)(nil),                      // 44: hermesh.machine.v1.Repo
+	(*ListFoldersRequest)(nil),        // 45: hermesh.machine.v1.ListFoldersRequest
+	(*ListFoldersResponse)(nil),       // 46: hermesh.machine.v1.ListFoldersResponse
+	(*Folder)(nil),                    // 47: hermesh.machine.v1.Folder
+	(*TestAgentRequest)(nil),          // 48: hermesh.machine.v1.TestAgentRequest
+	(*TestAgentResponse)(nil),         // 49: hermesh.machine.v1.TestAgentResponse
+	(*TestNetworkProxyRequest)(nil),   // 50: hermesh.machine.v1.TestNetworkProxyRequest
+	(*TestNetworkProxyResponse)(nil),  // 51: hermesh.machine.v1.TestNetworkProxyResponse
+	(*ApplyAdminCommandRequest)(nil),  // 52: hermesh.machine.v1.ApplyAdminCommandRequest
+	(*ApplyAdminCommandResponse)(nil), // 53: hermesh.machine.v1.ApplyAdminCommandResponse
+	(*PushRevocationsRequest)(nil),    // 54: hermesh.machine.v1.PushRevocationsRequest
+	(*PushRevocationsResponse)(nil),   // 55: hermesh.machine.v1.PushRevocationsResponse
+	(*SetHerGrantRequest)(nil),        // 56: hermesh.machine.v1.SetHerGrantRequest
+	(*SetHerGrantResponse)(nil),       // 57: hermesh.machine.v1.SetHerGrantResponse
+	(*PunchDirectRequest)(nil),        // 58: hermesh.machine.v1.PunchDirectRequest
+	(*PunchDirectResponse)(nil),       // 59: hermesh.machine.v1.PunchDirectResponse
+	nil,                               // 60: hermesh.machine.v1.MachineStatus.SessionsEntry
+	(v1.SessionView)(0),               // 61: hermesh.session.v1.SessionView
+	(*timestamppb.Timestamp)(nil),     // 62: google.protobuf.Timestamp
+	(*v1.Session)(nil),                // 63: hermesh.session.v1.Session
+	(*v1.SessionCursor)(nil),          // 64: hermesh.session.v1.SessionCursor
+	(v1.SessionStatus)(0),             // 65: hermesh.session.v1.SessionStatus
+	(v11.RuntimeMode)(0),              // 66: hermesh.identity.v1.RuntimeMode
+	(*v11.MaintainProvider)(nil),      // 67: hermesh.identity.v1.MaintainProvider
+	(*v11.AgentDefaults)(nil),         // 68: hermesh.identity.v1.AgentDefaults
+	(v11.ProxyMode)(0),                // 69: hermesh.identity.v1.ProxyMode
+	(v11.Workspace)(0),                // 70: hermesh.identity.v1.Workspace
+	(*v11.NetworkProxyConfig)(nil),    // 71: hermesh.identity.v1.NetworkProxyConfig
+	(*v11.Signed)(nil),                // 72: hermesh.identity.v1.Signed
+	(*v11.AdminCommand)(nil),          // 73: hermesh.identity.v1.AdminCommand
+	(*v11.RevocationList)(nil),        // 74: hermesh.identity.v1.RevocationList
+	(*v11.RootChain)(nil),             // 75: hermesh.identity.v1.RootChain
 }
 var file_hermesh_machine_v1_machine_proto_depIdxs = []int32{
-	58, // 0: hermesh.machine.v1.WatchRequest.view:type_name -> hermesh.session.v1.SessionView
-	59, // 1: hermesh.machine.v1.WatchRequest.held_at:type_name -> google.protobuf.Timestamp
-	60, // 2: hermesh.machine.v1.WatchResponse.sessions:type_name -> hermesh.session.v1.Session
-	61, // 3: hermesh.machine.v1.WatchResponse.next:type_name -> hermesh.session.v1.SessionCursor
-	31, // 4: hermesh.machine.v1.WatchResponse.projects:type_name -> hermesh.machine.v1.Project
-	15, // 5: hermesh.machine.v1.WatchResponse.status:type_name -> hermesh.machine.v1.MachineStatus
-	59, // 6: hermesh.machine.v1.WatchResponse.sent_at:type_name -> google.protobuf.Timestamp
-	8,  // 7: hermesh.machine.v1.PullWorkResponse.keys:type_name -> hermesh.machine.v1.WorkKey
-	9,  // 8: hermesh.machine.v1.PullWorkResponse.sessions:type_name -> hermesh.machine.v1.WorkSession
-	10, // 9: hermesh.machine.v1.PullWorkResponse.hours:type_name -> hermesh.machine.v1.WorkHour
-	62, // 10: hermesh.machine.v1.WorkSession.status:type_name -> hermesh.session.v1.SessionStatus
-	11, // 11: hermesh.machine.v1.WorkHour.presence:type_name -> hermesh.machine.v1.WorkPresence
-	12, // 12: hermesh.machine.v1.WorkHour.measures:type_name -> hermesh.machine.v1.WorkMeasure
-	15, // 13: hermesh.machine.v1.GetInfoResponse.status:type_name -> hermesh.machine.v1.MachineStatus
-	23, // 14: hermesh.machine.v1.MachineStatus.agents:type_name -> hermesh.machine.v1.AgentStatus
-	57, // 15: hermesh.machine.v1.MachineStatus.sessions:type_name -> hermesh.machine.v1.MachineStatus.SessionsEntry
-	20, // 16: hermesh.machine.v1.MachineStatus.problems:type_name -> hermesh.machine.v1.MachineProblem
-	18, // 17: hermesh.machine.v1.MachineStatus.her:type_name -> hermesh.machine.v1.HerStatus
-	17, // 18: hermesh.machine.v1.MachineStatus.screen:type_name -> hermesh.machine.v1.ScreenStatus
-	63, // 19: hermesh.machine.v1.MachineStatus.max_runtime_mode:type_name -> hermesh.identity.v1.RuntimeMode
-	21, // 20: hermesh.machine.v1.MachineStatus.provider_maintenance:type_name -> hermesh.machine.v1.ProviderMaintenance
-	22, // 21: hermesh.machine.v1.MachineStatus.provider_operations:type_name -> hermesh.machine.v1.ProviderOperation
-	24, // 22: hermesh.machine.v1.MachineStatus.network_proxy:type_name -> hermesh.machine.v1.NetworkProxyStatus
-	16, // 23: hermesh.machine.v1.MachineStatus.update:type_name -> hermesh.machine.v1.MachineUpdateStatus
-	19, // 24: hermesh.machine.v1.HerStatus.latest:type_name -> hermesh.machine.v1.HerLatest
-	59, // 25: hermesh.machine.v1.HerLatest.at:type_name -> google.protobuf.Timestamp
-	0,  // 26: hermesh.machine.v1.HerLatest.kind:type_name -> hermesh.machine.v1.HerLatestKind
-	1,  // 27: hermesh.machine.v1.MachineProblem.kind:type_name -> hermesh.machine.v1.MachineProblemKind
-	64, // 28: hermesh.machine.v1.ProviderOperation.request:type_name -> hermesh.identity.v1.MaintainProvider
-	28, // 29: hermesh.machine.v1.AgentStatus.models:type_name -> hermesh.machine.v1.AgentModel
-	65, // 30: hermesh.machine.v1.AgentStatus.defaults:type_name -> hermesh.identity.v1.AgentDefaults
-	65, // 31: hermesh.machine.v1.AgentStatus.own:type_name -> hermesh.identity.v1.AgentDefaults
-	2,  // 32: hermesh.machine.v1.AgentStatus.problem:type_name -> hermesh.machine.v1.AgentProblem
-	27, // 33: hermesh.machine.v1.AgentStatus.model_catalogs:type_name -> hermesh.machine.v1.AgentModelCatalog
-	25, // 34: hermesh.machine.v1.AgentStatus.limits:type_name -> hermesh.machine.v1.AgentLimits
-	24, // 35: hermesh.machine.v1.AgentStatus.network_proxy:type_name -> hermesh.machine.v1.NetworkProxyStatus
-	66, // 36: hermesh.machine.v1.NetworkProxyStatus.mode:type_name -> hermesh.identity.v1.ProxyMode
-	26, // 37: hermesh.machine.v1.AgentLimits.windows:type_name -> hermesh.machine.v1.LimitWindow
-	59, // 38: hermesh.machine.v1.AgentLimits.observed_at:type_name -> google.protobuf.Timestamp
-	59, // 39: hermesh.machine.v1.LimitWindow.resets_at:type_name -> google.protobuf.Timestamp
-	28, // 40: hermesh.machine.v1.AgentModelCatalog.models:type_name -> hermesh.machine.v1.AgentModel
-	67, // 41: hermesh.machine.v1.Project.workspace:type_name -> hermesh.identity.v1.Workspace
-	30, // 42: hermesh.machine.v1.Project.repo_identity:type_name -> hermesh.machine.v1.RepoIdentity
-	31, // 43: hermesh.machine.v1.ListProjectsResponse.projects:type_name -> hermesh.machine.v1.Project
-	62, // 44: hermesh.machine.v1.Workspace.status:type_name -> hermesh.session.v1.SessionStatus
-	59, // 45: hermesh.machine.v1.Workspace.last_active:type_name -> google.protobuf.Timestamp
-	3,  // 46: hermesh.machine.v1.Workspace.block:type_name -> hermesh.machine.v1.WorkspaceBlock
-	33, // 47: hermesh.machine.v1.ListWorkspacesResponse.workspaces:type_name -> hermesh.machine.v1.Workspace
-	59, // 48: hermesh.machine.v1.ListWorkspacesResponse.scanned_at:type_name -> google.protobuf.Timestamp
-	3,  // 49: hermesh.machine.v1.WorkspaceRelease.block:type_name -> hermesh.machine.v1.WorkspaceBlock
-	37, // 50: hermesh.machine.v1.ReleaseWorkspacesResponse.results:type_name -> hermesh.machine.v1.WorkspaceRelease
-	41, // 51: hermesh.machine.v1.ListReposResponse.repos:type_name -> hermesh.machine.v1.Repo
-	59, // 52: hermesh.machine.v1.Repo.last_commit:type_name -> google.protobuf.Timestamp
-	44, // 53: hermesh.machine.v1.ListFoldersResponse.folders:type_name -> hermesh.machine.v1.Folder
-	68, // 54: hermesh.machine.v1.TestNetworkProxyRequest.config:type_name -> hermesh.identity.v1.NetworkProxyConfig
-	69, // 55: hermesh.machine.v1.ApplyAdminCommandRequest.command:type_name -> hermesh.identity.v1.Signed
-	70, // 56: hermesh.machine.v1.ApplyAdminCommandRequest.settings:type_name -> hermesh.identity.v1.AdminCommand
-	71, // 57: hermesh.machine.v1.PushRevocationsRequest.revocations:type_name -> hermesh.identity.v1.RevocationList
-	72, // 58: hermesh.machine.v1.PushRevocationsRequest.root_chain:type_name -> hermesh.identity.v1.RootChain
-	69, // 59: hermesh.machine.v1.SetHerGrantRequest.grant:type_name -> hermesh.identity.v1.Signed
-	72, // 60: hermesh.machine.v1.SetHerGrantRequest.root_chain:type_name -> hermesh.identity.v1.RootChain
-	13, // 61: hermesh.machine.v1.MachineService.GetInfo:input_type -> hermesh.machine.v1.GetInfoRequest
-	29, // 62: hermesh.machine.v1.MachineService.ListProjects:input_type -> hermesh.machine.v1.ListProjectsRequest
-	4,  // 63: hermesh.machine.v1.MachineService.Watch:input_type -> hermesh.machine.v1.WatchRequest
-	6,  // 64: hermesh.machine.v1.MachineService.PullWork:input_type -> hermesh.machine.v1.PullWorkRequest
-	55, // 65: hermesh.machine.v1.MachineService.PunchDirect:input_type -> hermesh.machine.v1.PunchDirectRequest
-	49, // 66: hermesh.machine.v1.MachineAdminService.ApplyAdminCommand:input_type -> hermesh.machine.v1.ApplyAdminCommandRequest
-	51, // 67: hermesh.machine.v1.MachineAdminService.PushRevocations:input_type -> hermesh.machine.v1.PushRevocationsRequest
-	39, // 68: hermesh.machine.v1.MachineAdminService.ListRepos:input_type -> hermesh.machine.v1.ListReposRequest
-	42, // 69: hermesh.machine.v1.MachineAdminService.ListFolders:input_type -> hermesh.machine.v1.ListFoldersRequest
-	45, // 70: hermesh.machine.v1.MachineAdminService.TestAgent:input_type -> hermesh.machine.v1.TestAgentRequest
-	47, // 71: hermesh.machine.v1.MachineAdminService.TestNetworkProxy:input_type -> hermesh.machine.v1.TestNetworkProxyRequest
-	53, // 72: hermesh.machine.v1.MachineAdminService.SetHerGrant:input_type -> hermesh.machine.v1.SetHerGrantRequest
-	34, // 73: hermesh.machine.v1.MachineAdminService.ListWorkspaces:input_type -> hermesh.machine.v1.ListWorkspacesRequest
-	36, // 74: hermesh.machine.v1.MachineAdminService.ReleaseWorkspaces:input_type -> hermesh.machine.v1.ReleaseWorkspacesRequest
-	14, // 75: hermesh.machine.v1.MachineService.GetInfo:output_type -> hermesh.machine.v1.GetInfoResponse
-	32, // 76: hermesh.machine.v1.MachineService.ListProjects:output_type -> hermesh.machine.v1.ListProjectsResponse
-	5,  // 77: hermesh.machine.v1.MachineService.Watch:output_type -> hermesh.machine.v1.WatchResponse
-	7,  // 78: hermesh.machine.v1.MachineService.PullWork:output_type -> hermesh.machine.v1.PullWorkResponse
-	56, // 79: hermesh.machine.v1.MachineService.PunchDirect:output_type -> hermesh.machine.v1.PunchDirectResponse
-	50, // 80: hermesh.machine.v1.MachineAdminService.ApplyAdminCommand:output_type -> hermesh.machine.v1.ApplyAdminCommandResponse
-	52, // 81: hermesh.machine.v1.MachineAdminService.PushRevocations:output_type -> hermesh.machine.v1.PushRevocationsResponse
-	40, // 82: hermesh.machine.v1.MachineAdminService.ListRepos:output_type -> hermesh.machine.v1.ListReposResponse
-	43, // 83: hermesh.machine.v1.MachineAdminService.ListFolders:output_type -> hermesh.machine.v1.ListFoldersResponse
-	46, // 84: hermesh.machine.v1.MachineAdminService.TestAgent:output_type -> hermesh.machine.v1.TestAgentResponse
-	48, // 85: hermesh.machine.v1.MachineAdminService.TestNetworkProxy:output_type -> hermesh.machine.v1.TestNetworkProxyResponse
-	54, // 86: hermesh.machine.v1.MachineAdminService.SetHerGrant:output_type -> hermesh.machine.v1.SetHerGrantResponse
-	35, // 87: hermesh.machine.v1.MachineAdminService.ListWorkspaces:output_type -> hermesh.machine.v1.ListWorkspacesResponse
-	38, // 88: hermesh.machine.v1.MachineAdminService.ReleaseWorkspaces:output_type -> hermesh.machine.v1.ReleaseWorkspacesResponse
-	75, // [75:89] is the sub-list for method output_type
-	61, // [61:75] is the sub-list for method input_type
-	61, // [61:61] is the sub-list for extension type_name
-	61, // [61:61] is the sub-list for extension extendee
-	0,  // [0:61] is the sub-list for field type_name
+	61, // 0: hermesh.machine.v1.WatchRequest.view:type_name -> hermesh.session.v1.SessionView
+	62, // 1: hermesh.machine.v1.WatchRequest.held_at:type_name -> google.protobuf.Timestamp
+	63, // 2: hermesh.machine.v1.WatchResponse.sessions:type_name -> hermesh.session.v1.Session
+	64, // 3: hermesh.machine.v1.WatchResponse.next:type_name -> hermesh.session.v1.SessionCursor
+	32, // 4: hermesh.machine.v1.WatchResponse.projects:type_name -> hermesh.machine.v1.Project
+	16, // 5: hermesh.machine.v1.WatchResponse.status:type_name -> hermesh.machine.v1.MachineStatus
+	62, // 6: hermesh.machine.v1.WatchResponse.sent_at:type_name -> google.protobuf.Timestamp
+	9,  // 7: hermesh.machine.v1.PullWorkResponse.keys:type_name -> hermesh.machine.v1.WorkKey
+	10, // 8: hermesh.machine.v1.PullWorkResponse.sessions:type_name -> hermesh.machine.v1.WorkSession
+	11, // 9: hermesh.machine.v1.PullWorkResponse.hours:type_name -> hermesh.machine.v1.WorkHour
+	65, // 10: hermesh.machine.v1.WorkSession.status:type_name -> hermesh.session.v1.SessionStatus
+	12, // 11: hermesh.machine.v1.WorkHour.presence:type_name -> hermesh.machine.v1.WorkPresence
+	13, // 12: hermesh.machine.v1.WorkHour.measures:type_name -> hermesh.machine.v1.WorkMeasure
+	16, // 13: hermesh.machine.v1.GetInfoResponse.status:type_name -> hermesh.machine.v1.MachineStatus
+	24, // 14: hermesh.machine.v1.MachineStatus.agents:type_name -> hermesh.machine.v1.AgentStatus
+	60, // 15: hermesh.machine.v1.MachineStatus.sessions:type_name -> hermesh.machine.v1.MachineStatus.SessionsEntry
+	21, // 16: hermesh.machine.v1.MachineStatus.problems:type_name -> hermesh.machine.v1.MachineProblem
+	19, // 17: hermesh.machine.v1.MachineStatus.her:type_name -> hermesh.machine.v1.HerStatus
+	18, // 18: hermesh.machine.v1.MachineStatus.screen:type_name -> hermesh.machine.v1.ScreenStatus
+	66, // 19: hermesh.machine.v1.MachineStatus.max_runtime_mode:type_name -> hermesh.identity.v1.RuntimeMode
+	22, // 20: hermesh.machine.v1.MachineStatus.provider_maintenance:type_name -> hermesh.machine.v1.ProviderMaintenance
+	23, // 21: hermesh.machine.v1.MachineStatus.provider_operations:type_name -> hermesh.machine.v1.ProviderOperation
+	25, // 22: hermesh.machine.v1.MachineStatus.network_proxy:type_name -> hermesh.machine.v1.NetworkProxyStatus
+	17, // 23: hermesh.machine.v1.MachineStatus.update:type_name -> hermesh.machine.v1.MachineUpdateStatus
+	35, // 24: hermesh.machine.v1.MachineStatus.storage_cleanup:type_name -> hermesh.machine.v1.StorageCleanupStatus
+	20, // 25: hermesh.machine.v1.HerStatus.latest:type_name -> hermesh.machine.v1.HerLatest
+	62, // 26: hermesh.machine.v1.HerLatest.at:type_name -> google.protobuf.Timestamp
+	0,  // 27: hermesh.machine.v1.HerLatest.kind:type_name -> hermesh.machine.v1.HerLatestKind
+	1,  // 28: hermesh.machine.v1.MachineProblem.kind:type_name -> hermesh.machine.v1.MachineProblemKind
+	67, // 29: hermesh.machine.v1.ProviderOperation.request:type_name -> hermesh.identity.v1.MaintainProvider
+	29, // 30: hermesh.machine.v1.AgentStatus.models:type_name -> hermesh.machine.v1.AgentModel
+	68, // 31: hermesh.machine.v1.AgentStatus.defaults:type_name -> hermesh.identity.v1.AgentDefaults
+	68, // 32: hermesh.machine.v1.AgentStatus.own:type_name -> hermesh.identity.v1.AgentDefaults
+	2,  // 33: hermesh.machine.v1.AgentStatus.problem:type_name -> hermesh.machine.v1.AgentProblem
+	28, // 34: hermesh.machine.v1.AgentStatus.model_catalogs:type_name -> hermesh.machine.v1.AgentModelCatalog
+	26, // 35: hermesh.machine.v1.AgentStatus.limits:type_name -> hermesh.machine.v1.AgentLimits
+	25, // 36: hermesh.machine.v1.AgentStatus.network_proxy:type_name -> hermesh.machine.v1.NetworkProxyStatus
+	69, // 37: hermesh.machine.v1.NetworkProxyStatus.mode:type_name -> hermesh.identity.v1.ProxyMode
+	27, // 38: hermesh.machine.v1.AgentLimits.windows:type_name -> hermesh.machine.v1.LimitWindow
+	62, // 39: hermesh.machine.v1.AgentLimits.observed_at:type_name -> google.protobuf.Timestamp
+	62, // 40: hermesh.machine.v1.LimitWindow.resets_at:type_name -> google.protobuf.Timestamp
+	29, // 41: hermesh.machine.v1.AgentModelCatalog.models:type_name -> hermesh.machine.v1.AgentModel
+	70, // 42: hermesh.machine.v1.Project.workspace:type_name -> hermesh.identity.v1.Workspace
+	31, // 43: hermesh.machine.v1.Project.repo_identity:type_name -> hermesh.machine.v1.RepoIdentity
+	32, // 44: hermesh.machine.v1.ListProjectsResponse.projects:type_name -> hermesh.machine.v1.Project
+	65, // 45: hermesh.machine.v1.Workspace.status:type_name -> hermesh.session.v1.SessionStatus
+	62, // 46: hermesh.machine.v1.Workspace.last_active:type_name -> google.protobuf.Timestamp
+	3,  // 47: hermesh.machine.v1.Workspace.block:type_name -> hermesh.machine.v1.WorkspaceBlock
+	4,  // 48: hermesh.machine.v1.StorageCleanupStatus.phase:type_name -> hermesh.machine.v1.StorageCleanupPhase
+	34, // 49: hermesh.machine.v1.ListWorkspacesResponse.workspaces:type_name -> hermesh.machine.v1.Workspace
+	62, // 50: hermesh.machine.v1.ListWorkspacesResponse.scanned_at:type_name -> google.protobuf.Timestamp
+	37, // 51: hermesh.machine.v1.ListWorkspacesResponse.data:type_name -> hermesh.machine.v1.MachineDataStorage
+	35, // 52: hermesh.machine.v1.ListWorkspacesResponse.cleanup:type_name -> hermesh.machine.v1.StorageCleanupStatus
+	3,  // 53: hermesh.machine.v1.WorkspaceRelease.block:type_name -> hermesh.machine.v1.WorkspaceBlock
+	40, // 54: hermesh.machine.v1.ReleaseWorkspacesResponse.results:type_name -> hermesh.machine.v1.WorkspaceRelease
+	35, // 55: hermesh.machine.v1.ReleaseWorkspacesResponse.cleanup:type_name -> hermesh.machine.v1.StorageCleanupStatus
+	44, // 56: hermesh.machine.v1.ListReposResponse.repos:type_name -> hermesh.machine.v1.Repo
+	62, // 57: hermesh.machine.v1.Repo.last_commit:type_name -> google.protobuf.Timestamp
+	47, // 58: hermesh.machine.v1.ListFoldersResponse.folders:type_name -> hermesh.machine.v1.Folder
+	71, // 59: hermesh.machine.v1.TestNetworkProxyRequest.config:type_name -> hermesh.identity.v1.NetworkProxyConfig
+	72, // 60: hermesh.machine.v1.ApplyAdminCommandRequest.command:type_name -> hermesh.identity.v1.Signed
+	73, // 61: hermesh.machine.v1.ApplyAdminCommandRequest.settings:type_name -> hermesh.identity.v1.AdminCommand
+	74, // 62: hermesh.machine.v1.PushRevocationsRequest.revocations:type_name -> hermesh.identity.v1.RevocationList
+	75, // 63: hermesh.machine.v1.PushRevocationsRequest.root_chain:type_name -> hermesh.identity.v1.RootChain
+	72, // 64: hermesh.machine.v1.SetHerGrantRequest.grant:type_name -> hermesh.identity.v1.Signed
+	75, // 65: hermesh.machine.v1.SetHerGrantRequest.root_chain:type_name -> hermesh.identity.v1.RootChain
+	14, // 66: hermesh.machine.v1.MachineService.GetInfo:input_type -> hermesh.machine.v1.GetInfoRequest
+	30, // 67: hermesh.machine.v1.MachineService.ListProjects:input_type -> hermesh.machine.v1.ListProjectsRequest
+	5,  // 68: hermesh.machine.v1.MachineService.Watch:input_type -> hermesh.machine.v1.WatchRequest
+	7,  // 69: hermesh.machine.v1.MachineService.PullWork:input_type -> hermesh.machine.v1.PullWorkRequest
+	58, // 70: hermesh.machine.v1.MachineService.PunchDirect:input_type -> hermesh.machine.v1.PunchDirectRequest
+	52, // 71: hermesh.machine.v1.MachineAdminService.ApplyAdminCommand:input_type -> hermesh.machine.v1.ApplyAdminCommandRequest
+	54, // 72: hermesh.machine.v1.MachineAdminService.PushRevocations:input_type -> hermesh.machine.v1.PushRevocationsRequest
+	42, // 73: hermesh.machine.v1.MachineAdminService.ListRepos:input_type -> hermesh.machine.v1.ListReposRequest
+	45, // 74: hermesh.machine.v1.MachineAdminService.ListFolders:input_type -> hermesh.machine.v1.ListFoldersRequest
+	48, // 75: hermesh.machine.v1.MachineAdminService.TestAgent:input_type -> hermesh.machine.v1.TestAgentRequest
+	50, // 76: hermesh.machine.v1.MachineAdminService.TestNetworkProxy:input_type -> hermesh.machine.v1.TestNetworkProxyRequest
+	56, // 77: hermesh.machine.v1.MachineAdminService.SetHerGrant:input_type -> hermesh.machine.v1.SetHerGrantRequest
+	36, // 78: hermesh.machine.v1.MachineAdminService.ListWorkspaces:input_type -> hermesh.machine.v1.ListWorkspacesRequest
+	39, // 79: hermesh.machine.v1.MachineAdminService.ReleaseWorkspaces:input_type -> hermesh.machine.v1.ReleaseWorkspacesRequest
+	15, // 80: hermesh.machine.v1.MachineService.GetInfo:output_type -> hermesh.machine.v1.GetInfoResponse
+	33, // 81: hermesh.machine.v1.MachineService.ListProjects:output_type -> hermesh.machine.v1.ListProjectsResponse
+	6,  // 82: hermesh.machine.v1.MachineService.Watch:output_type -> hermesh.machine.v1.WatchResponse
+	8,  // 83: hermesh.machine.v1.MachineService.PullWork:output_type -> hermesh.machine.v1.PullWorkResponse
+	59, // 84: hermesh.machine.v1.MachineService.PunchDirect:output_type -> hermesh.machine.v1.PunchDirectResponse
+	53, // 85: hermesh.machine.v1.MachineAdminService.ApplyAdminCommand:output_type -> hermesh.machine.v1.ApplyAdminCommandResponse
+	55, // 86: hermesh.machine.v1.MachineAdminService.PushRevocations:output_type -> hermesh.machine.v1.PushRevocationsResponse
+	43, // 87: hermesh.machine.v1.MachineAdminService.ListRepos:output_type -> hermesh.machine.v1.ListReposResponse
+	46, // 88: hermesh.machine.v1.MachineAdminService.ListFolders:output_type -> hermesh.machine.v1.ListFoldersResponse
+	49, // 89: hermesh.machine.v1.MachineAdminService.TestAgent:output_type -> hermesh.machine.v1.TestAgentResponse
+	51, // 90: hermesh.machine.v1.MachineAdminService.TestNetworkProxy:output_type -> hermesh.machine.v1.TestNetworkProxyResponse
+	57, // 91: hermesh.machine.v1.MachineAdminService.SetHerGrant:output_type -> hermesh.machine.v1.SetHerGrantResponse
+	38, // 92: hermesh.machine.v1.MachineAdminService.ListWorkspaces:output_type -> hermesh.machine.v1.ListWorkspacesResponse
+	41, // 93: hermesh.machine.v1.MachineAdminService.ReleaseWorkspaces:output_type -> hermesh.machine.v1.ReleaseWorkspacesResponse
+	80, // [80:94] is the sub-list for method output_type
+	66, // [66:80] is the sub-list for method input_type
+	66, // [66:66] is the sub-list for extension type_name
+	66, // [66:66] is the sub-list for extension extendee
+	0,  // [0:66] is the sub-list for field type_name
 }
 
 func init() { file_hermesh_machine_v1_machine_proto_init() }
@@ -4876,8 +5338,8 @@ func file_hermesh_machine_v1_machine_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hermesh_machine_v1_machine_proto_rawDesc), len(file_hermesh_machine_v1_machine_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   54,
+			NumEnums:      5,
+			NumMessages:   56,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

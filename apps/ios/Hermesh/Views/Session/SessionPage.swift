@@ -221,8 +221,9 @@ struct SessionPage: View {
     @State private var retryingTurn = false
     @State private var boxOpen = false
     @State private var boxFocused = false
+    @State private var composerBarHeight: CGFloat = 36
     @ScaledMetric(relativeTo: .body) private var composerLineHeight: CGFloat = 20.5
-    @FocusState private var focused: Bool
+    @State private var focused = false
 
     init(target: SectionNewTarget = SectionNewTarget()) {
         sessionID = ""
@@ -545,7 +546,14 @@ struct SessionPage: View {
             AttachSheet(mode: clamped, ceiling: ceiling, modeTitle: modeTitle, modeHint: modeHint, onMode: setMode) { photos in add(photos: photos) }
         }
         .sheet(isPresented: $pickingBranch) {
-            if let branches { BranchSheet(place: Binding(get: { place }, set: { applyPlace($0) }), branches: branches) }
+            if let branches {
+                BranchSheet(
+                    place: Binding(get: { place }, set: { applyPlace($0) }),
+                    branches: branches,
+                    busySessionTitle: busyInPlace.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) }
+                )
+                .task { await loadBranches(keepCurrent: true) }
+            }
         }
         .sheet(isPresented: Binding(
             get: { showingBackgroundTasks && model.wide == nil && !allBgTasks.isEmpty },
@@ -593,6 +601,13 @@ struct SessionPage: View {
         // A new session's project's branches, read from its folder (only the owner's devices can): again as the page
         // opens or the project changes, since a branch switched on the machine isn't sent here.
         .task(id: "\(machineID)/\(projectID)/\(isNew)") { await loadBranches() }
+        .onChange(of: inPlaceSwitchLocked) { _, locked in
+            guard isNew, locked, !place.on.isEmpty, place.on != branches?.current else { return }
+            place.on = ""
+            if !model.isDemo {
+                SessionChoices.setPendingCheckoutBranch(machine: machineID, project: projectID, branch: "")
+            }
+        }
     }
 
     // MARK: A new session
@@ -1800,9 +1815,10 @@ struct SessionPage: View {
                     .padding(.horizontal, 6).padding(.top, 6)
                 }
                 .scrollIndicators(.hidden)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("thread-attached")
             }
-            ZStack(alignment: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
                 let emptyPlaceholder: String = if let id = signedOutAgentID {
                     String(localized: "Sign in to \(agentTitle(id)) to start a task…")
                 } else if agentEmpty {
@@ -1810,39 +1826,50 @@ struct SessionPage: View {
                 } else {
                     String(localized: "Describe what to build, debug or plan")
                 }
-                TextField(isNew && starting == nil ? (who == .her ? String(localized: "Message Her") : emptyPlaceholder) : running ? (liveSteer ? String(localized: "Say more to steer this turn") : String(localized: "Say more; it goes to the next turn")) : String(localized: "Keep going"),
-                          text: draftBinding, axis: .vertical)
+                ComposerTextView(
+                    placeholder: isNew && starting == nil ? (who == .her ? String(localized: "Message Her") : emptyPlaceholder) : running ? (liveSteer ? String(localized: "Say more to steer this turn") : String(localized: "Say more; it goes to the next turn")) : String(localized: "Keep going"),
+                    text: draftBinding,
+                    isFocused: $focused,
+                    minLines: open ? 2 : 1,
+                    maxLines: 6,
+                    monospaced: shellDraft
+                )
                     .disabled(agentEmpty)
-                    .font(shellDraft ? .body.monospaced() : .body)
-                    .lineLimit(open ? 2 ... 6 : 1 ... 6)
-                    .focused($focused)
                     .padding(.vertical, 8)
-                    .frame(minHeight: open ? composerLineHeight * 2 + 16 : max(36, composerLineHeight + 16), alignment: .top)
+                    .frame(minHeight: open ? 0 : max(36, composerLineHeight + 16), alignment: open ? .top : .center)
+                    .clipped()
                     .accessibilityIdentifier("thread-composer")
                     .padding(.leading, open ? 10 : 44)
                     .padding(.trailing, open ? 0 : (running ? 88 : 44))
-                    .padding(.bottom, open ? 42 : 0)
 
-                HStack(spacing: 6) {
-                    plusButton
-                    if open {
-                        modelButton
-                            .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
-                        if shellDraft {
-                            Label("Direct shell", systemImage: "terminal")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 9).frame(height: 36)
-                                .background(Palette.fill2, in: Capsule())
-                                .accessibilityIdentifier("thread-shell-badge")
-                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
+                Color.clear
+                    .frame(height: open ? composerBarHeight + 6 : 0)
+                    .layoutPriority(1)
+                    .overlay(alignment: .bottom) {
+                        HStack(spacing: 6) {
+                            plusButton
+                            if open {
+                                modelButton
+                                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
+                                if shellDraft {
+                                    Label("Direct shell", systemImage: "terminal")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 9).frame(height: 36)
+                                        .background(Palette.fill2, in: Capsule())
+                                        .accessibilityIdentifier("thread-shell-badge")
+                                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            ends
                         }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                            if h > 0, abs(h - composerBarHeight) > 0.5 { composerBarHeight = h }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(open ? "thread-bar" : "")
                     }
-                    Spacer(minLength: 0)
-                    ends
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier(open ? "thread-bar" : "")
             }
         }
         .padding(6)
@@ -2112,7 +2139,7 @@ struct SessionPage: View {
                 }
                 .accessibilityIdentifier("thread-worktree")
                 if let branches {
-                    let name = place.chosen(branches)
+                    let name = place.chosen(branches, switchLocked: inPlaceSwitchLocked)
                     Button {
                         focused = false
                         pickingBranch = true
@@ -2150,6 +2177,14 @@ struct SessionPage: View {
     }
 
     private var clamped: Hermesh_Identity_V1_RuntimeMode { clampRuntimeMode(mode, ceiling: ceiling) }
+
+    private var busyInPlace: Session? {
+        isNew ? busyInPlaceSession(model.sessions, machineID: machineID, projectID: projectID) : nil
+    }
+
+    private var inPlaceSwitchLocked: Bool {
+        !place.worktree && (busyInPlace != nil || (branches?.dirty ?? false))
+    }
 
     // MARK: Choosing
 
@@ -2592,24 +2627,27 @@ struct SessionPage: View {
         if s.maxRuntimeMode != .unspecified { ceiling = s.maxRuntimeMode }
     }
 
-    private func loadBranches() async {
-        branches = nil
+    private func loadBranches(keepCurrent: Bool = false) async {
+        if !keepCurrent { branches = nil }
         let targetMachine = machineID
         let targetProject = projectID
         guard isNew, online, let path = projects(on: targetMachine).list.first(where: { $0.projectID == targetProject && $0.repo })?.path,
               let res = try? await model.api?.folders(machine: targetMachine, path: path), res.repo,
               targetMachine == machineID, targetProject == projectID else { return }
         let known = Set(([res.branch, res.defaultBranch] + res.branches).filter { !$0.isEmpty })
-        branches = SessionBranches(current: res.branch, default: res.defaultBranch, all: res.branches, inWorktrees: res.worktreeBranches)
+        let locked = res.dirty || busyInPlaceSession(model.sessions, machineID: targetMachine, projectID: targetProject) != nil
+        branches = SessionBranches(current: res.branch, default: res.defaultBranch, all: res.branches, inWorktrees: res.worktreeBranches, dirty: res.dirty)
         if !place.base.isEmpty, !known.contains(place.base) {
             place.base = ""
             if !model.isDemo {
                 SessionChoices.clearBranchBase(machine: targetMachine, project: targetProject)
             }
         }
-        if !place.on.isEmpty, !known.contains(place.on) || (res.worktreeBranches.contains(place.on) && place.on != res.branch) {
+        if !place.on.isEmpty, !known.contains(place.on) || ((locked || res.worktreeBranches.contains(place.on)) && place.on != res.branch) {
             place.on = ""
-            SessionChoices.setPendingCheckoutBranch(machine: targetMachine, project: targetProject, branch: "")
+            if !model.isDemo {
+                SessionChoices.setPendingCheckoutBranch(machine: targetMachine, project: targetProject, branch: "")
+            }
         }
     }
 
@@ -2749,7 +2787,7 @@ struct SessionPage: View {
                 if !selection.instanceID.isEmpty { r.modelSelection = selection }
                 r.runtimeMode = clamped
                 r.interactionMode = plan ? .plan : .code
-                r.workspace = projectID == scratchProject ? .with { $0.mode = .inPlace } : place.workspace(branches)
+                r.workspace = projectID == scratchProject ? .with { $0.mode = .inPlace } : place.workspace(branches, switchLocked: inPlaceSwitchLocked)
                 let st = Starting(request: r, files: files)
                 model.drafts.clear(ComposerDraftStore.newSessionKey)
                 loadedDraftKey = "starting:\(st.request.commandID)"
@@ -3511,6 +3549,7 @@ struct SessionBranches: Equatable {
     var `default`: String
     var all: [String]
     var inWorktrees: [String]
+    var dirty = false
 }
 
 struct SessionPlace: Equatable {
@@ -3526,11 +3565,11 @@ struct SessionPlace: Equatable {
         self.fromRemote = fromRemote
     }
 
-    func chosen(_ b: SessionBranches) -> String {
-        worktree ? (base.isEmpty ? (b.default.isEmpty ? b.current : b.default) : base) : (on.isEmpty ? b.current : on)
+    func chosen(_ b: SessionBranches, switchLocked: Bool = false) -> String {
+        worktree ? (base.isEmpty ? (b.default.isEmpty ? b.current : b.default) : base) : ((switchLocked || on.isEmpty) ? b.current : on)
     }
 
-    func workspace(_ b: SessionBranches?) -> Hermesh_Session_V1_WorkspaceStrategy {
+    func workspace(_ b: SessionBranches?, switchLocked: Bool = false) -> Hermesh_Session_V1_WorkspaceStrategy {
         .with {
             if worktree {
                 $0.mode = .worktree
@@ -3538,7 +3577,7 @@ struct SessionPlace: Equatable {
                 $0.fromRemote = fromRemote
             } else {
                 $0.mode = .inPlace
-                if !on.isEmpty, on != b?.current { $0.branch = on }
+                if !switchLocked, !on.isEmpty, on != b?.current { $0.branch = on }
             }
         }
     }
@@ -3606,16 +3645,19 @@ private struct BranchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var place: SessionPlace
     let branches: SessionBranches
+    var busySessionTitle: String? = nil
     @State private var query = ""
 
     var body: some View {
-        let chosen = place.chosen(branches)
+        let switchLocked = !place.worktree && (busySessionTitle != nil || branches.dirty)
+        let chosen = place.chosen(branches, switchLocked: switchLocked)
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         let order = { (n: String) in n == branches.current ? 0 : n == branches.default ? 1 : 2 }
         var seen = Set<String>()
         let list = ([branches.current, branches.default] + branches.all)
             .filter { !$0.isEmpty && !$0.hasPrefix("hermesh/") && seen.insert($0).inserted && (q.isEmpty || $0.lowercased().contains(q)) }
             .sorted { order($0) != order($1) ? order($0) < order($1) : $0 < $1 }
+        let hasOtherBranches = list.contains { $0 != branches.current } || branches.all.contains { $0 != branches.current }
         NavigationStack {
             List {
                 if place.worktree {
@@ -3628,6 +3670,20 @@ private struct BranchSheet: View {
                         }
                         .accessibilityIdentifier("branch-remote")
                     }
+                } else if let title = busySessionTitle, hasOtherBranches {
+                    Group {
+                        if !title.isEmpty {
+                            Text("“\(title)” is working in this folder now; switch branches once it finishes, or use a separate worktree.")
+                        } else {
+                            Text("A session is working in this folder now; switch branches once it finishes, or use a separate worktree.")
+                        }
+                    }
+                    .font(.footnote).foregroundStyle(.orange)
+                    .accessibilityIdentifier("branch-switch-note")
+                } else if branches.dirty, hasOtherBranches {
+                    Text("This folder has uncommitted changes; commit or stash them before switching branches, or use a separate worktree.")
+                        .font(.footnote).foregroundStyle(.orange)
+                        .accessibilityIdentifier("branch-switch-note")
                 } else if chosen != branches.current {
                     Text("The project folder switches to this branch before the session starts; it can’t while there are uncommitted changes.")
                         .font(.footnote).foregroundStyle(.orange)
@@ -3637,7 +3693,8 @@ private struct BranchSheet: View {
                     ForEach(list, id: \.self) { n in
                         let tags = [n == branches.current ? String(localized: "Current") : nil, n == branches.default ? String(localized: "Default") : nil,
                                     branches.inWorktrees.contains(n) ? String(localized: "Worktree") : nil].compactMap { $0 }
-                        let blocked = !place.worktree && branches.inWorktrees.contains(n) && n != branches.current
+                        let inOtherWorktree = !place.worktree && branches.inWorktrees.contains(n) && n != branches.current
+                        let blocked = !place.worktree && n != branches.current && (switchLocked || inOtherWorktree)
                         Button {
                             if place.worktree { place.base = n } else { place.on = n }
                             dismiss()
@@ -3646,7 +3703,7 @@ private struct BranchSheet: View {
                                 Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(verbatim: n).font(.body.monospaced()).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
-                                    if blocked {
+                                    if inOtherWorktree {
                                         Text("Checked out in another worktree").font(.caption).foregroundStyle(.secondary)
                                     } else if !tags.isEmpty {
                                         Text(verbatim: tags.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)

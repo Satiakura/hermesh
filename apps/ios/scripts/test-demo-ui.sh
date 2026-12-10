@@ -118,7 +118,8 @@ PYSHARD
 # The review suite: its first part runs on the real preferences seeded below, the others on their own simulators.
 REVIEW_SEEDED=(DemoUITests/testTaskAndExit DemoUITests/testPrivacyPolicy DemoUITests/testChineseEntry
   DemoUITests/testReviewPersistentSettingsIsolation DemoUITests/testReviewBackgroundAndReset
-  DemoUITests/testReviewFreeAnswerAndInterrupt DemoUITests/testReviewGrantLifecycle DemoUITests/testReviewHerAndHerTeam)
+  DemoUITests/testReviewFreeAnswerAndInterrupt DemoUITests/testReviewGrantLifecycle DemoUITests/testReviewHerAndHerTeam
+  DemoUITests/testStorageLayoutDetailSelectAndAsyncCleanup)
 case "$SUITE" in
   full) selected=("${REVIEW_SEEDED[@]}" HerReviewUITests ScreenViewportUITests SessionDetailUITests ToolStepsUITests) ;;
   full/1) selected=("${REVIEW_SEEDED[@]}") ;;
@@ -133,14 +134,14 @@ case "$SUITE" in
         smoke) selected+=(DemoUITests/testTaskAndExit) ;;
         SessionDetailUITests/1) while IFS= read -r t; do selected+=("$t"); done < <(session_detail_shard 1) ;;
         SessionDetailUITests/2) while IFS= read -r t; do selected+=("$t"); done < <(session_detail_shard 2) ;;
-        ScreenViewportUITests|SessionDetailUITests|ToolStepsUITests|HerReviewUITests) selected+=("$suite") ;;
+        ScreenViewportUITests|SessionDetailUITests|ToolStepsUITests|HerReviewUITests|DemoUITests|DemoUITests/*) selected+=("$suite") ;;
         *) echo "Unknown demo suite: $suite" >&2; exit 2 ;;
       esac
     done
     ;;
 esac
 tests=()
-for t in "${selected[@]}"; do tests+=("-only-testing:HermeshUITests/$t"); done
+for t in ${selected[@]+"${selected[@]}"}; do tests+=("-only-testing:HermeshUITests/$t"); done
 seed_review_device() {
   xcrun simctl install "$DEVICE" "$APP"
   CONTAINER="$(xcrun simctl get_app_container "$DEVICE" io.hermesh.ios data)"
@@ -191,7 +192,7 @@ run_ui_tests() {
     local status=0
     xcodebuild test-without-building "${TEST[@]}" -destination "platform=iOS Simulator,id=$DEVICE" \
       -parallel-testing-enabled NO -resultBundlePath "$OUT/review.xcresult" \
-      "${tests[@]}" > "$OUT/ui.log" 2>&1 || status=$?
+      ${tests[@]+"${tests[@]}"} > "$OUT/ui.log" 2>&1 || status=$?
     if (( status == 0 )); then
       return 0
     fi

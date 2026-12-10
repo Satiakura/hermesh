@@ -85,9 +85,13 @@ final class DemoUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Sent by ChatGPT"].exists, "a face, not a line of text")
         tap("session-info")
         XCTAssertTrue(app.buttons["close"].waitForExistence(timeout: 10), "Task Info sheet")
-        let file = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "src/welcome.ts")).firstMatch
-        for _ in 0..<5 where !file.exists || !file.isHittable || file.frame.maxY > app.frame.height - 120 { app.swipeUp() }
-        XCTAssertTrue(file.exists, "src/welcome.ts")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "src/welcome.ts")).firstMatch.exists, "Task Info no longer lists session changes")
+        tap("close")
+        let changesBtn = app.buttons["turn-changes-btn"].firstMatch
+        XCTAssertTrue(changesBtn.waitForExistence(timeout: 10), "inline changes footnote")
+        changesBtn.tap()
+        let file = app.buttons["changes-row-src/welcome.ts"].firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 10), "src/welcome.ts")
         file.tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "+export const greeting = \"Welcome aboard!\"")).firstMatch.waitForExistence(timeout: 10))
         app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -570,6 +574,56 @@ final class DemoUITests: XCTestCase {
         XCTAssertTrue(contains("The simulated task was stopped.").waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["answer"].exists)
         tap("exit-demo")
+    }
+
+    func testStorageLayoutDetailSelectAndAsyncCleanup() {
+        enterWorkDemo(); place("Machines"); tap("machine-Mac mini")
+        reach("env-storage"); tap("env-storage")
+        XCTAssertTrue(app.descendants(matching: .any)["storage-summary"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["storage-free"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["storage-compact"].waitForExistence(timeout: 5))
+
+        // 1. Segmented filter has short non-truncated labels (docs/ios-hig-contract.md).
+        for seg in ["All", "Clean", "Review"] {
+            let btn = app.segmentedControls.buttons[seg]
+            if btn.exists {
+                XCTAssertFalse(btn.label.contains("…"), "Segmented button '\(seg)' truncated: \(btn.label)")
+            }
+        }
+
+        // 2. Every visible worktree row keeps its size column strictly on the right half (never vertically collapsed to bottom-left).
+        let sizeEls = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'worktree-size-'"))
+        XCTAssertTrue(sizeEls.firstMatch.waitForExistence(timeout: 5))
+        let midX = app.frame.midX
+        for el in sizeEls.allElementsBoundByIndex where el.exists && el.frame.width > 0 && el.frame.minY > 0 && el.frame.maxY < app.frame.maxY {
+            XCTAssertGreaterThan(el.frame.minX, midX, "Worktree size wrapped to left side: \(el.identifier) frame=\(el.frame)")
+        }
+
+        // 3. Tapping a worktree row opens the native detail sheet with explicit actions.
+        reach("worktree-Choose a greeting"); tap("worktree-Choose a greeting")
+        XCTAssertTrue(app.buttons["worktree-detail-open-session"].waitForExistence(timeout: 5))
+        tap("Close")
+
+        // 4. Multi-select mode toggles floating batch release bar cleanly.
+        reach("storage-select"); tap("storage-select")
+        XCTAssertTrue(app.buttons["storage-batch-release"].waitForExistence(timeout: 5))
+        tap("storage-select")
+        XCTAssertTrue(app.buttons["storage-batch-release"].waitForNonExistence(timeout: 5))
+
+        // 5. Async cache & log cleanup continues in the background across navigating back and re-entering.
+        for _ in 0..<4 where !app.buttons["storage-compact"].isHittable { app.swipeDown() }
+        tap("storage-compact")
+        let confirmClean = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Clean in Background'")).firstMatch
+        XCTAssertTrue(confirmClean.waitForExistence(timeout: 5))
+        confirmClean.tap()
+
+        // Leave StorageView immediately while async cleanup runs on the machine, then re-enter.
+        back()
+        XCTAssertTrue(app.buttons["env-storage"].waitForExistence(timeout: 5))
+        tap("env-storage")
+        XCTAssertTrue(contains("Optimized").waitForExistence(timeout: 10))
+        XCTAssertTrue(contains("Last background cleanup freed").waitForExistence(timeout: 5))
+        back(); tap("exit-demo")
     }
 
     func testReviewAllNewEntries() {
@@ -1263,6 +1317,118 @@ final class DemoUITests: XCTestCase {
         XCTAssertTrue(model.waitForNonExistence(timeout: 5))
     }
 
+    func testNewSessionComposerLongTextNoOverlap() {
+        func openNewSession() {
+            tap("try-demo")
+            if !app.buttons["new-session-place"].waitForExistence(timeout: 3) || !app.buttons["new-session-place"].isHittable {
+                tap("menu")
+            }
+            tap("new-session-place")
+            if app.descendants(matching: .any)["thread-project"].waitForExistence(timeout: 3) {
+                tap("thread-project")
+                tap("project-hello-world")
+            }
+        }
+
+        openNewSession()
+
+        let composer = app.descendants(matching: .any)["thread-composer"].firstMatch
+        let model = app.buttons["thread-model"]
+        let plus = app.buttons["thread-attach"]
+        let send = app.buttons["thread-send"]
+        let keyboard = app.keyboards.firstMatch
+
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
+
+        let longText = (1 ... 12).map { "Line \($0): checking multiline composer text never overlaps the model selector bar" }.joined(separator: "\n")
+        UIPasteboard.general.string = longText
+        composer.press(forDuration: 0.6)
+        if app.menuItems["Paste"].waitForExistence(timeout: 2) {
+            app.menuItems["Paste"].tap()
+        } else {
+            composer.typeText(longText)
+        }
+        sleep(1)
+        XCTAssertLessThan(abs(plus.frame.midY - model.frame.midY), 4)
+        XCTAssertLessThan(abs(plus.frame.midY - send.frame.midY), 4)
+        XCTAssertLessThanOrEqual(composer.frame.maxY, model.frame.minY, "long multiline input must stay strictly above the model selector bar (composer=\(composer.frame), model=\(model.frame))")
+        checkpoint("new-session-composer-long-text")
+
+        // Verify the same invariant under Accessibility Dynamic Type where vertical space above the keyboard is tight.
+        app.terminate()
+        app.launchArguments = [
+            "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityMedium",
+        ]
+        app.launch()
+        openNewSession()
+
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10))
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
+        UIPasteboard.general.string = longText
+        composer.press(forDuration: 0.6)
+        if app.menuItems["Paste"].waitForExistence(timeout: 2) {
+            app.menuItems["Paste"].tap()
+        } else {
+            composer.typeText(longText)
+        }
+        sleep(1)
+        XCTAssertLessThanOrEqual(composer.frame.maxY, model.frame.minY, "crowded multiline input must stay strictly above the model selector bar (composer=\(composer.frame), model=\(model.frame))")
+        checkpoint("new-session-composer-long-text-crowded")
+    }
+
+    func testComposerSelectAllAndClear() {
+        enterWorkDemo()
+        tap("menu")
+        tap("new-session-place")
+
+        let composer = app.descendants(matching: .any)["thread-composer"].firstMatch
+        let send = app.buttons["thread-send"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        verifySelectAllAndClear(in: composer, sendButton: send)
+
+        // Also verify Her's composer shares the same native Select All + Clear behavior.
+        tap("menu")
+        tap("her-place")
+        let herComposer = app.descendants(matching: .any)["her-composer"].firstMatch
+        let herSend = app.buttons["her-send"]
+        XCTAssertTrue(herComposer.waitForExistence(timeout: 10))
+        verifySelectAllAndClear(in: herComposer, sendButton: herSend)
+    }
+
+    private func verifySelectAllAndClear(in composer: XCUIElement, sendButton: XCUIElement) {
+        let draft = (1 ... 10).map { "Line \($0): long draft text for select all and clear" }.joined(separator: "\n")
+        composer.tap()
+        composer.typeText(draft)
+        XCTAssertTrue(wait(10) { (composer.value as? String)?.contains("Line 10:") == true }, "draft typed: \(composer.value ?? "")")
+        XCTAssertTrue(wait(5) { sendButton.isEnabled }, "Send enabled with draft")
+
+        // Native Select All selects every line across the scrolled composer: Cut empties it and Paste restores it.
+        composer.press(forDuration: 1.0)
+        tapEditMenu("Select All")
+        tapEditMenu("Cut")
+        XCTAssertTrue(wait(5) { (composer.value as? String ?? "").isEmpty }, "Select All + Cut emptied composer: \(composer.value ?? "")")
+        XCTAssertTrue(wait(5) { !sendButton.isEnabled }, "Send disabled after Cut")
+
+        composer.tap()
+        composer.press(forDuration: 1.0)
+        tapEditMenu("Paste")
+        XCTAssertTrue(wait(5) { (composer.value as? String) == draft }, "Paste restored every line of the scrolled draft: \(composer.value ?? "")")
+        XCTAssertTrue(wait(5) { sendButton.isEnabled }, "Send enabled after Paste")
+
+        // Custom Clear action in the edit menu empties the draft in one tap.
+        composer.tap()
+        composer.press(forDuration: 1.0)
+        tapEditMenu("Clear")
+        XCTAssertTrue(wait(5) { (composer.value as? String ?? "").isEmpty }, "Clear emptied composer: \(composer.value ?? "")")
+        XCTAssertTrue(wait(5) { !sendButton.isEnabled }, "Send disabled once cleared")
+    }
+
     private func cancelSearch() {
         let field = app.searchFields.firstMatch
         let frame = field.frame
@@ -1525,6 +1691,7 @@ final class DemoUITests: XCTestCase {
     private func tapEditMenu(_ title: String) {
         let deadline = Date().addingTimeInterval(15)
         var last: CGRect?
+        var checks = 0
         while Date() < deadline {
             if let item = [app.menuItems[title], app.buttons[title]].first(where: { $0.exists && $0.isHittable }) {
                 let frame = item.frame
@@ -1535,6 +1702,19 @@ final class DemoUITests: XCTestCase {
                 last = frame
             } else {
                 last = nil
+                checks += 1
+                if checks >= 3, checks % 4 == 0 {
+                    let visible = app.menuItems.allElementsBoundByIndex.filter(\.isHittable).sorted { $0.frame.minX < $1.frame.minX }
+                    if let right = visible.last {
+                        let rowY = right.frame.midY
+                        let chevrons = app.buttons.allElementsBoundByIndex.filter {
+                            $0.isHittable && abs($0.frame.midY - rowY) < 18 && $0.frame.minX >= right.frame.maxX - 8 && $0.frame.width < 60
+                        }
+                        if let next = chevrons.min(by: { $0.frame.minX < $1.frame.minX }) {
+                            next.tap()
+                        }
+                    }
+                }
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         }

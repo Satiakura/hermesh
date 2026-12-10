@@ -377,7 +377,7 @@ private struct ShimmerMaskView: UIViewRepresentable {
         private static let targetBeamPoints: CGFloat = 96
 
         override class var layerClass: AnyClass { CAGradientLayer.self }
-        private var grad: CAGradientLayer { layer as! CAGradientLayer }
+        private var grad: CAGradientLayer { (layer as? CAGradientLayer) ?? CAGradientLayer() }
         private var animatedWidth: CGFloat = 0
 
         override init(frame: CGRect) {
@@ -746,11 +746,14 @@ extension View {
         background(KeepKeyboardAnchor())
     }
 
-    /// A quick flick down on the box puts it away. Only a flick: a slow drag (selecting text) leaves it.
+    /// A quick flick down on the box puts it away. Only a flick: a slow drag (selecting text) or
+    /// scrolling back up inside a long draft leaves it.
     func keyboardAwayOnFlickDown() -> some View {
         simultaneousGesture(DragGesture(minimumDistance: 12).onEnded { v in
             let down = v.translation.height, flick = v.predictedEndTranslation.height - down
-            if down > 16, flick > 30, abs(v.translation.width) < down { hideKeyboard() }
+            guard down > 16, flick > 30, abs(v.translation.width) < down else { return }
+            if let tv = UIResponder.herFirst as? UITextView, tv.isScrollEnabled, tv.contentOffset.y > 2 { return }
+            hideKeyboard()
         })
     }
 }
