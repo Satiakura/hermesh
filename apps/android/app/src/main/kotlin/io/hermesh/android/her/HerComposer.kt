@@ -50,7 +50,6 @@ import androidx.compose.ui.unit.dp
 import hermesh.local.v1.Local
 import io.hermesh.android.HermeshApp
 import io.hermesh.android.LocalModel
-import io.hermesh.android.QuoteDraft
 import io.hermesh.android.hideKeyboard
 import io.hermesh.android.session.ApprovalPrimaryButton
 import io.hermesh.android.session.ApprovalScopeBar

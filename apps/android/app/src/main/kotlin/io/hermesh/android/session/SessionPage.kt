@@ -1,6 +1,5 @@
 package io.hermesh.android.session
 
-import io.hermesh.android.runCommand
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -88,6 +87,7 @@ import io.hermesh.android.main.MenuButton
 import io.hermesh.android.main.SessionDialogs
 import io.hermesh.android.main.sessionActions
 import io.hermesh.android.quotesSendAlone
+import io.hermesh.android.runCommand
 import io.hermesh.android.ui.ActivityIndicator
 import io.hermesh.android.ui.AgentLogo
 import io.hermesh.android.ui.Alert
