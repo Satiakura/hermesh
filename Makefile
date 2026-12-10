@@ -1,4 +1,4 @@
-.PHONY: generate lint lint-go lint-js lint-rust test test-app test-app-js e2e e2e-real e2e-chaos build app app-dev app-windows release clean
+.PHONY: generate lint lint-go lint-js lint-rust lint-android test test-android test-app test-app-js e2e e2e-real e2e-chaos build app app-dev app-windows release clean
 
 generate:
 	go tool buf generate
@@ -6,8 +6,8 @@ generate:
 	pnpm install --frozen-lockfile
 	go tool buf generate --template buf.gen.ts.yaml
 
-# Every static check in one command: Go and protobuf, TypeScript, Rust (her). Swift has none yet.
-lint: lint-go lint-js lint-rust
+# Every static check in one command: Go and protobuf, TypeScript, Rust (her), Kotlin (Android). Swift has none yet.
+lint: lint-go lint-js lint-rust lint-android
 
 # Windows is vetted too, so that nothing Unix-only creeps back (docs/windows.md, W0).
 lint-go:
@@ -31,6 +31,15 @@ lint-js:
 # her's clippy.toml and [workspace.lints], as her-ci.yml runs them.
 lint-rust:
 	cd her && cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# The Android app's Kotlin: ktlint (apps/android/.editorconfig), detekt (config/detekt.yml and each module's
+# detekt-baseline.xml) and Android Lint. Needs a JDK and the Android SDK and NDK (apps/android/scripts/build-core.sh).
+lint-android:
+	cd apps/android && ./gradlew --quiet ktlintCheck detekt :app:lintDebug
+
+# The Android app's unit tests on the JVM: the kit, sessions and her modules and the app's own.
+test-android:
+	cd apps/android && ./gradlew --quiet :kit:test :sessions:test :her:test :app:testDebugUnitTest
 
 test:
 	go test ./cmd/... ./internal/... ./pkg/... -count=1
