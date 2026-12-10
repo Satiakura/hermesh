@@ -40,42 +40,7 @@ func TestAndroid(t *testing.T) {
 	if os.Getenv("HERMESH_ANDROID_E2E") == "" {
 		t.Skip("set HERMESH_ANDROID_E2E=1 to run the Android app's end-to-end tests")
 	}
-	d := androidDevice(t)
-	dir, _ := filepath.Abs(filepath.Join("apps", "android"))
-	if r := run(t, nil, 30*time.Minute, filepath.Join(dir, "gradlew"), "-p", dir, "--quiet", ":app:assembleDebug"); r.code != 0 {
-		t.Fatalf("build the app: %s\n%s", tail(r.stdout, 30), tail(r.stderr, 30))
-	}
-
-	fake := filepath.Join(binaries(t), "fakeacp")
-	w := newOwnerMac(t, []string{"HERMESH_GEMINI_BIN=" + fake, "FAKE_ACP_STATE=" + filepath.Join(t.TempDir(), "fakeacp"),
-		"FAKE_ACP_MODELS=gemini-3-pro", "GEMINI_HOME=" + t.TempDir()}, &localv1.GrantSpec{Agents: []string{"gemini"}}, "--retry-delay", "0")
-	sessions := desktopSessions(t, w)
-	// The emulator reaches this computer's loopback as 10.0.2.2: the invite names the relay there.
-	relay, _, err := connaddr.Parse(w.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.inviteRelay = strings.Replace(relay, "127.0.0.1", "10.0.2.2", 1)
-	// The relay's MCP gateway, which the control server reads the address of.
-	w.relayArgs = append(w.relayArgs, "--mcp")
-	w.restartRelay()
-	eventually(t, 30*time.Second, "the machine is back on the relay", func() bool {
-		r := w.cli(30*time.Second, "project", "list")
-		return r.code == 0 && strings.Contains(r.stdout, "owner-mac/demo")
-	})
-	control := newIPhoneControl(t, w, sessions)
-
-	apk := filepath.Join(dir, "app", "build", "outputs", "apk", "debug", "app-debug.apk")
-	if out := d.adb("install", "-r", apk); !strings.Contains(out, "Success") {
-		t.Fatalf("install: %s", out)
-	}
-	d.adb("shell", "pm", "clear", androidPackage)
-	if sdk, _ := strconv.Atoi(strings.TrimSpace(d.adb("shell", "getprop", "ro.build.version.sdk"))); sdk >= 33 {
-		d.adb("shell", "pm", "grant", androidPackage, "android.permission.POST_NOTIFICATIONS")
-	}
-	t.Cleanup(func() { d.network("wifi", "data") })
-	d.network("wifi", "data")
-	d.adb("shell", "am", "start", "-n", androidPackage+"/.MainActivity")
+	d, control := androidSetup(t, "debug")
 
 	// Her's words in demo mode, before joining: no model needed for its sample conversation.
 	t.Run("Her replies to and marks words selected in her bubble", func(t *testing.T) {
@@ -101,31 +66,7 @@ func TestAndroid(t *testing.T) {
 		d.wait(t, 10*time.Second, "the welcome page", byID("try-demo"))
 	})
 
-	if !t.Run("joins the owner by its invite", func(t *testing.T) {
-		d.wait(t, 60*time.Second, "the first page", byID("scan-computer"))
-		var invite struct{ Link string }
-		controlCall(t, control, "POST", "invite", &invite)
-		// Quoted: the device's shell would end the command at the link's first &.
-		d.adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "'"+invite.Link+"'", androidPackage)
-		d.tap(t, byID("send-join"))
-		lock := byID("com.android.systemui:id/lockPassword")
-		if n := d.wait(t, 30*time.Second, "the screen lock", func(n uiNode) bool { return lock(n) || n.ID == "notifications-on" }); lock(n) {
-			pin := os.Getenv("HERMESH_ANDROID_PIN")
-			if pin == "" {
-				t.Fatal("the join asks for the screen lock: set HERMESH_ANDROID_PIN")
-			}
-			d.adb("shell", "input", "text", pin)
-			d.adb("shell", "input", "keyevent", "KEYCODE_ENTER")
-		}
-		d.tap(t, byID("notifications-on"))
-		d.tap(t, byID("her-not-now"))
-		d.wait(t, 30*time.Second, "the overview with the menu", byID("menu"))
-		var joined struct{ Invited bool }
-		controlCall(t, control, "GET", "digits", &joined)
-		if !joined.Invited {
-			t.Fatal("the Mac approved the join, not as the scanner's")
-		}
-	}) {
+	if !t.Run("joins the owner by its invite", func(t *testing.T) { d.join(t, control) }) {
 		t.FailNow()
 	}
 
@@ -257,6 +198,77 @@ const androidPackage = "io.hermesh.android"
 type androidEmulator struct{ adbBin, serial string }
 
 // androidDevice is the emulator HERMESH_ANDROID_SERIAL names, or the only device attached.
+// androidSetup builds the app as variant (debug; or benchmark, the release build as users run it), starts the owner's
+// Mac with a fake agent and the control server the tests drive it by, and starts the app on its first page.
+func androidSetup(t *testing.T, variant string) (androidEmulator, string) {
+	t.Helper()
+	d := androidDevice(t)
+	dir, _ := filepath.Abs(filepath.Join("apps", "android"))
+	if r := run(t, nil, 30*time.Minute, filepath.Join(dir, "gradlew"), "-p", dir, "--quiet", ":app:assemble"+strings.ToUpper(variant[:1])+variant[1:]); r.code != 0 {
+		t.Fatalf("build the app: %s\n%s", tail(r.stdout, 30), tail(r.stderr, 30))
+	}
+
+	fake := filepath.Join(binaries(t), "fakeacp")
+	w := newOwnerMac(t, []string{"HERMESH_GEMINI_BIN=" + fake, "FAKE_ACP_STATE=" + filepath.Join(t.TempDir(), "fakeacp"),
+		"FAKE_ACP_MODELS=gemini-3-pro", "GEMINI_HOME=" + t.TempDir()}, &localv1.GrantSpec{Agents: []string{"gemini"}}, "--retry-delay", "0")
+	sessions := desktopSessions(t, w)
+	// The emulator reaches this computer's loopback as 10.0.2.2: the invite names the relay there.
+	relay, _, err := connaddr.Parse(w.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.inviteRelay = strings.Replace(relay, "127.0.0.1", "10.0.2.2", 1)
+	// The relay's MCP gateway, which the control server reads the address of.
+	w.relayArgs = append(w.relayArgs, "--mcp")
+	w.restartRelay()
+	eventually(t, 30*time.Second, "the machine is back on the relay", func() bool {
+		r := w.cli(30*time.Second, "project", "list")
+		return r.code == 0 && strings.Contains(r.stdout, "owner-mac/demo")
+	})
+	control := newIPhoneControl(t, w, sessions)
+
+	apk := filepath.Join(dir, "app", "build", "outputs", "apk", variant, "app-"+variant+".apk")
+	if out := d.adb("install", "-r", apk); !strings.Contains(out, "Success") {
+		t.Fatalf("install: %s", out)
+	}
+	d.adb("shell", "pm", "clear", androidPackage)
+	if sdk, _ := strconv.Atoi(strings.TrimSpace(d.adb("shell", "getprop", "ro.build.version.sdk"))); sdk >= 33 {
+		d.adb("shell", "pm", "grant", androidPackage, "android.permission.POST_NOTIFICATIONS")
+	}
+	t.Cleanup(func() { d.network("wifi", "data") })
+	d.network("wifi", "data")
+	d.adb("shell", "am", "start", "-n", androidPackage+"/.MainActivity")
+	return d, control
+}
+
+// join joins the owner by its invite, from the app's first page to the overview.
+func (d androidEmulator) join(t *testing.T, control string) {
+	t.Helper()
+	d.wait(t, 60*time.Second, "the first page", byID("scan-computer"))
+	var invite struct{ Link string }
+	controlCall(t, control, "POST", "invite", &invite)
+	// Quoted: the device's shell would end the command at the link's first &.
+	d.adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "'"+invite.Link+"'", androidPackage)
+	d.tap(t, byID("send-join"))
+	lock := byID("com.android.systemui:id/lockPassword")
+	if n := d.wait(t, 30*time.Second, "the screen lock", func(n uiNode) bool { return lock(n) || n.ID == "notifications-on" }); lock(n) {
+		pin := os.Getenv("HERMESH_ANDROID_PIN")
+		if pin == "" {
+			t.Fatal("the join asks for the screen lock: set HERMESH_ANDROID_PIN")
+		}
+		d.adb("shell", "input", "text", pin)
+		d.adb("shell", "input", "keyevent", "KEYCODE_ENTER")
+	}
+	d.tap(t, byID("notifications-on"))
+	d.tap(t, byID("her-not-now"))
+	d.wait(t, 30*time.Second, "the overview with the menu", byID("menu"))
+	var joined struct{ Invited bool }
+	controlCall(t, control, "GET", "digits", &joined)
+	if !joined.Invited {
+		t.Fatal("the Mac approved the join, not as the scanner's")
+	}
+}
+
 func androidDevice(t *testing.T) androidEmulator {
 	t.Helper()
 	sdk := os.Getenv("ANDROID_HOME")

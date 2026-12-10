@@ -22,6 +22,7 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -47,11 +48,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.repeatOnLifecycle
 import io.hermesh.android.LocalModel
 import io.hermesh.android.Sync
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -70,15 +77,103 @@ fun reduceMotion(): Boolean {
 }
 
 /**
+ * Frames a second for motion that goes on for as long as something is at work: iOS's LayerLoop plays such loops at 30,
+ * and a slow loop moves under half a pixel between two of them (docs/android-performance.md).
+ */
+const val LOOP_FPS = 30
+
+/** Frames a second for a slow loop, which moves under half a pixel between two (docs/android-performance.md). */
+const val SLOW_LOOP_FPS = 15
+
+/**
+ * One clock for every loop on screen, ticking while any is shown and the app is in front: [LOOP_FPS] times a second
+ * while any loop needs it, else [SLOW_LOOP_FPS]. One write a tick, so the page is drawn once a tick however many loops
+ * it has (a clock each would split a tick over two frames); every write costs a frame's work, so it ticks no more
+ * than the loops on screen need. Its time is cut to the tick.
+ */
+private object LoopClock : State<Double> {
+    private const val STEP = 1.0 / LOOP_FPS
+    private val tick = mutableDoubleStateOf(0.0)
+
+    // Each loop shown: whether it needs the full rate at a time.
+    private val users = mutableListOf<(Double) -> Boolean>()
+    private var job: Job? = null
+    private val scope = MainScope()
+
+    private fun cut(s: Double) = floor(s / STEP) * STEP
+
+    // Read in a draw block, it redraws that block at each tick; before the first tick, the time now.
+    override val value: Double get() = tick.doubleValue.takeIf { users.isNotEmpty() && it > 0 } ?: cut(now())
+
+    /** Ticks for as long as the caller is not cancelled. */
+    suspend fun use(fast: (Double) -> Boolean) {
+        users += fast
+        if (users.size == 1) {
+            tick.doubleValue = cut(now())
+            job = scope.launch {
+                while (true) {
+                    var next = cut(now()) + STEP
+                    // At the slow rate, on every other step of the one grid, so the two rates stay in step.
+                    if (Math.round(next / STEP) % 2 == 1L && users.none { it(next) }) next += STEP
+                    delay(((next - now()) * 1000).toLong().coerceAtLeast(1))
+                    tick.doubleValue = cut(now())
+                }
+            }
+        }
+        try {
+            awaitCancellation()
+        } finally {
+            users.remove(fast)
+            if (users.isEmpty()) job?.cancel()
+        }
+    }
+}
+
+/**
  * Seconds on one clock for every moving part, so that parts showing the same loop are in step (iOS's syncedBeginTime).
- * Read in a draw block, it redraws only that; it stops while the app is not on screen, as the frame clock does.
+ * A loop's clock ticks [LOOP_FPS] times a second, on the page and with the app in front only, or [SLOW_LOOP_FPS] when
+ * [slow] (but at the full rate while [fastWhile] the time); [everyFrame], at each frame of the display, for motion
+ * that plays once and must be smooth. Read in a draw block, it redraws only that.
  */
 @Composable
-fun clockSeconds(running: Boolean = true): State<Double> {
-    val t = remember { mutableDoubleStateOf(now()) }
+fun clockSeconds(
+    running: Boolean = true,
+    everyFrame: Boolean = false,
+    until: Double? = null,
+    slow: Boolean = false,
+    fastWhile: (Double) -> Boolean = { false },
+): State<Double> {
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val own = remember { mutableDoubleStateOf(now()) }
+    if (!running) return own
+    if (!everyFrame) {
+        val isSlow by rememberUpdatedState(slow)
+        val fast by rememberUpdatedState(fastWhile)
+        LaunchedEffect(lifecycle) {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { LoopClock.use { !isSlow || fast(it) } }
+        }
+        return LoopClock
+    }
+    LaunchedEffect(until) {
+        while (until == null || own.doubleValue < until) withFrameNanos { own.doubleValue = it / 1e9 }
+    }
+    return own
+}
+
+/** Seconds for motion that plays once, from [start] for [seconds], at every frame of the display; then it stops. */
+@Composable
+fun clockOnce(start: Double, seconds: Double): State<Double> = clockSeconds(everyFrame = true, until = start + seconds)
+
+/** Whole seconds, ticking as each one begins: for a timer's text, which composes again once a second, not each frame. */
+@Composable
+fun clockWholeSeconds(running: Boolean = true): State<Long> {
+    val t = remember { mutableLongStateOf(System.currentTimeMillis() / 1000) }
     if (running) {
         LaunchedEffect(Unit) {
-            while (true) withFrameNanos { t.doubleValue = now() }
+            while (true) {
+                t.longValue = System.currentTimeMillis() / 1000
+                delay(1000 - System.currentTimeMillis() % 1000)
+            }
         }
     }
     return t

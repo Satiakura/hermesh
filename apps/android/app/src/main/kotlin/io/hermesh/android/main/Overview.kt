@@ -1,10 +1,5 @@
 package io.hermesh.android.main
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +54,7 @@ import io.hermesh.android.ui.Sym
 import io.hermesh.android.ui.T
 import io.hermesh.android.ui.Type
 import io.hermesh.android.ui.clockSeconds
+import io.hermesh.android.ui.clockWholeSeconds
 import io.hermesh.android.ui.colors
 import io.hermesh.android.ui.monospaced
 import io.hermesh.android.ui.press
@@ -376,8 +372,8 @@ private fun Tile(s: Session, alone: Boolean, paused: Boolean, open: () -> Unit) 
             Spacer(Modifier.weight(1f))
             val start = s.turnStartedDate
             if (start != null) {
-                val t by clockSeconds(running = !paused)
-                T(timerText(t - start.toEpochMilli() / 1000.0), style = Type.footnote.copy(fontFeatureSettings = "tnum"), color = colors.secondaryLabel)
+                val t by clockWholeSeconds(running = !paused)
+                T(timerText((t - start.toEpochMilli() / 1000).toDouble()), style = Type.footnote.copy(fontFeatureSettings = "tnum"), color = colors.secondaryLabel)
             }
         }
         Box(Modifier.padding(top = 10.dp)) {
@@ -397,13 +393,10 @@ private fun Tile(s: Session, alone: Boolean, paused: Boolean, open: () -> Unit) 
 private fun ActivityBar(paused: Boolean) {
     val still = reduceMotion() || paused
     val live = liveColor
-    val x = if (still) {
-        0.5f
-    } else {
-        val loop = rememberInfiniteTransition(label = "bar")
-        loop.animateFloat(-0.19f, 1.19f, infiniteRepeatable(tween(1700, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Restart), label = "x").value
-    }
+    val t by clockSeconds(running = !still)
     Canvas(Modifier.fillMaxWidth().height(3.dp).clip(Capsule).background(colors.tertiaryFill)) {
+        // Read here, the clock redraws the bar alone; the page does not compose again.
+        val x = if (still) 0.5f else -0.19f + 1.38f * androidx.compose.animation.core.FastOutSlowInEasing.transform(((t % 1.7) / 1.7).toFloat())
         val w = size.width * 0.38f
         drawRoundRect(live, Offset(size.width * x - w / 2, 0f), Size(w, size.height), CornerRadius(size.height / 2))
     }

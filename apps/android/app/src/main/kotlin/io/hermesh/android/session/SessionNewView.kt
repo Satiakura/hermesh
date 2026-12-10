@@ -38,7 +38,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -78,9 +77,6 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.zIndex
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.compose.currentStateAsState
 import hermesh.local.v1.Local
 import io.hermesh.android.AppLocale
 import io.hermesh.android.Haptic
@@ -98,6 +94,7 @@ import io.hermesh.android.ui.Rounded
 import io.hermesh.android.ui.Sym
 import io.hermesh.android.ui.T
 import io.hermesh.android.ui.Type
+import io.hermesh.android.ui.clockSeconds
 import io.hermesh.android.ui.colors
 import io.hermesh.android.ui.environmentState
 import io.hermesh.android.ui.glass
@@ -363,23 +360,9 @@ enum class NewSessionMood { Agent, Her, Empty, SignedOut }
 private fun NewSessionAurora(progress: Float, mood: NewSessionMood, modifier: Modifier) {
     val p = colors
     val still = reduceMotion()
-    val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
-    var drift by remember { mutableStateOf(0.5f) }
-    // Two points a second, 12 s each way, placed ten times a second.
-    LaunchedEffect(still, resumed) {
-        if (still || !resumed) return@LaunchedEffect
-        var last = 0L
-        while (true) {
-            withFrameNanos { now ->
-                if (now - last >= 100_000_000L) {
-                    last = now
-                    val turn = (System.currentTimeMillis() / 1000.0 / 12.0) % 2
-                    val x = if (turn > 1) 2 - turn else turn
-                    drift = (if (x < 0.5) 2 * x * x else 1 - 2 * (1 - x) * (1 - x)).toFloat()
-                }
-            }
-        }
-    }
+    // Two points a second, 12 s each way, on the slow loops' clock (iOS places it ten times a second); read in the
+    // draw step, so only the light is drawn again.
+    val clock by clockSeconds(running = !still, slow = true)
     val base = if (p.dark) 0.20f else 0.16f
     val opacity = if (mood == NewSessionMood.Empty || mood == NewSessionMood.SignedOut) base * 0.72f else base
     val t = progress.coerceIn(0f, 1f)
@@ -397,6 +380,9 @@ private fun NewSessionAurora(progress: Float, mood: NewSessionMood, modifier: Mo
     val c1 = Color((a1.first + (179 - a1.first) * t) / 255, (a1.second + (188 - a1.second) * t) / 255, (a1.third + (242 - a1.third) * t) / 255)
     val c2 = Color((a2.first + (255 - a2.first) * t) / 255, (a2.second + (163 - a2.second) * t) / 255, (a2.third + (190 - a2.third) * t) / 255)
     Canvas(modifier) {
+        val turn = (clock / 12.0) % 2
+        val x = if (turn > 1) 2 - turn else turn
+        val drift = if (still) 0.5f else (if (x < 0.5) 2 * x * x else 1 - 2 * (1 - x) * (1 - x)).toFloat()
         val dx = (-12 + 24 * drift).dp.toPx()
         val dy = (6 - 12 * drift).dp.toPx()
         val center = Offset(size.width / 2 + dx, size.height / 2 + dy)

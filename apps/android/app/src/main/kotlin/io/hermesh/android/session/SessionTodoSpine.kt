@@ -1,11 +1,6 @@
 package io.hermesh.android.session
 
 import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -173,9 +168,9 @@ private fun TodoRunningDot() {
         if (still) {
             Box(Modifier.size(14.dp).alpha(0.4f).border(1.dp, p.accent, CircleShape))
         } else {
-            val t = rememberInfiniteTransition(label = "todo-ring")
-            val k by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearOutSlowInEasing), RepeatMode.Restart), label = "todo-ring-k")
+            val t by io.hermesh.android.ui.clockSeconds()
             Canvas(Modifier.size(14.dp)) {
+                val k = LinearOutSlowInEasing.transform(((t % 1.6) / 1.6).toFloat())
                 val scale = 0.55f + (1.1f - 0.55f) * k
                 drawCircle(p.accent.copy(alpha = 0.9f * (1 - k)), radius = (size.minDimension / 2 - 0.5.dp.toPx()) * scale, style = Stroke(1.dp.toPx()))
             }

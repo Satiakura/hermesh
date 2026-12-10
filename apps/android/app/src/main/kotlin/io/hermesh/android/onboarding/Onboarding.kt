@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -216,6 +217,15 @@ fun OnboardingView() {
     var titleShown by remember { mutableStateOf(FirstRun.launchedOnce) }
     var scanning by remember { mutableStateOf(false) }
     var showingDemo by remember { mutableStateOf(false) }
+    var demoCovers by remember { mutableStateOf(false) }
+    LaunchedEffect(showingDemo) {
+        if (!showingDemo) {
+            demoCovers = false
+            return@LaunchedEffect
+        }
+        delay(700) // once the demo has risen over the page
+        demoCovers = true
+    }
     var otherWays by remember { mutableStateOf(false) }
     var learn by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<Local.SetupRequest?>(null) }
@@ -530,8 +540,10 @@ fun OnboardingView() {
     Themed(dark = true) {
         CompositionLocalProvider(LocalInk provides true) {
             Box(Modifier.fillMaxSize()) {
-                InkBackground(spot)
-                Styled(style = Type.body, color = colors.label) {
+                // Under the sample workspace nothing of the first run shows, so nothing of it is kept moving: its story
+                // loops and its marks redraw otherwise, for as long as the demo is open (iOS's demoCovers).
+                if (demoCovers) Box(Modifier.fillMaxSize().background(Ink.background)) else InkBackground(spot)
+                if (!demoCovers) Styled(style = Type.body, color = colors.label) {
                     Crossfade(step, animationSpec = tween(160), label = "step") { s ->
                         when (s) {
                             Step.Welcome -> Welcome(
@@ -639,18 +651,24 @@ fun OnboardingView() {
     }
 }
 
-/** Puts the first of what fits in the height it is given (SwiftUI's ViewThatFits), else nothing. */
+/**
+ * Puts the first of what fits in the height it is given (SwiftUI's ViewThatFits), else nothing. Each is told whether
+ * it is the one shown: those measured and passed over stay composed, and must not keep moving unseen.
+ */
 @Composable
-private fun FirstThatFits(modifier: Modifier = Modifier, options: List<@Composable () -> Unit>) {
+private fun FirstThatFits(modifier: Modifier = Modifier, options: List<@Composable (shown: Boolean) -> Unit>) {
+    var shown by remember { mutableIntStateOf(-1) }
     SubcomposeLayout(modifier) { c ->
         val loose = Constraints(maxWidth = c.maxWidth)
         for ((i, o) in options.withIndex()) {
-            val p = subcompose(i, o).map { it.measure(loose) }
+            val p = subcompose(i) { o(shown == i) }.map { it.measure(loose) }
             val h = p.maxOfOrNull { it.height } ?: 0
             if (h <= c.maxHeight) {
+                if (shown != i) shown = i
                 return@SubcomposeLayout layout(c.maxWidth, c.maxHeight) { p.forEach { it.place(0, (c.maxHeight - h) / 2) } }
             }
         }
+        shown = -1
         layout(c.maxWidth, c.maxHeight) {}
     }
 }
@@ -724,7 +742,7 @@ private fun Welcome(
                 color = colors.secondaryLabel,
             )
             // Three real session cards where they fit, two on smaller phones.
-            FirstThatFits(Modifier.weight(1f).fillMaxWidth().padding(vertical = 6.dp), listOf({ HerStory(3, lead + 0.25) }, { HerStory(2, lead + 0.25) }))
+            FirstThatFits(Modifier.weight(1f).fillMaxWidth().padding(vertical = 6.dp), listOf({ HerStory(3, lead + 0.25, running = it) }, { HerStory(2, lead + 0.25, running = it) }))
             if (error != null) {
                 T(error, Modifier.fillMaxWidth().padding(horizontal = 28.dp).padding(bottom = 10.dp), style = Type.footnote, color = colors.red, align = TextAlign.Center)
             }

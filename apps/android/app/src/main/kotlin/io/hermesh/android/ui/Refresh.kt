@@ -1,13 +1,7 @@
 package io.hermesh.android.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
@@ -41,17 +35,13 @@ import kotlin.math.min
 @Composable
 fun ActivityIndicator(modifier: Modifier = Modifier, size: Dp = 20.dp, progress: Float? = null, color: androidx.compose.ui.graphics.Color? = null) {
     val spokes = 8
-    val turn = if (progress == null) {
-        val t = rememberInfiniteTransition(label = "spin")
-        t.animateFloat(0f, spokes.toFloat(), infiniteRepeatable(tween(800, easing = LinearEasing), RepeatMode.Restart), label = "spoke").value
-    } else {
-        0f
-    }
+    // Round once in 0.8 s, read in the draw step: it redraws the spokes alone.
+    val t by clockSeconds(running = progress == null)
     val ink = color ?: colors.secondaryLabel
     Canvas(modifier.size(size)) {
         val r = this.size.minDimension / 2
         val w = r * 0.24f
-        val lit = floor(turn).toInt()
+        val lit = if (progress == null) floor((t % 0.8) / 0.8 * spokes).toInt() else 0
         for (i in 0 until spokes) {
             val shown = progress?.let { i < (it * spokes).toInt().coerceAtLeast(0) } ?: true
             if (!shown) continue

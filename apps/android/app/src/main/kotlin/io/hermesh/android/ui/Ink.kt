@@ -3,11 +3,7 @@ package io.hermesh.android.ui
 import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -104,11 +100,12 @@ fun InkBackground(spot: InkSpot, modifier: Modifier = Modifier) {
     val y2 by animateFloatAsState(two.y, glide, label = "y2")
     val s2 by animateFloatAsState(two.scale, glide, label = "s2")
     val o2 by animateFloatAsState(two.opacity, glide, label = "o2")
-    val transition = rememberInfiniteTransition(label = "ink")
-    val drift by transition.animateFloat(-1f, 1f, infiniteRepeatable(tween(12000, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)), RepeatMode.Reverse), label = "drift")
-    val breathe by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(2200, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)), RepeatMode.Reverse), label = "breathe")
+    // Drift, 12 s each way, and breathe, 2.2 s each way, eased in and out: at most 7 px a second, read in the draw step.
+    val t by clockSeconds(running = !still, slow = true)
     val grain = remember { grainBrush() }
     Canvas(modifier.fillMaxSize().clipToBounds().clearAndSetSemantics {}) {
+        val drift = -1f + 2f * inkEase.transform(backAndForth(t, 12.0))
+        val breathe = inkEase.transform(backAndForth(t, 2.2))
         drawRect(Ink.background)
         val dx = if (still) 0f else 10.dp.toPx() * drift
         val dy = if (still) 0f else -6.dp.toPx() * drift
@@ -124,6 +121,14 @@ fun InkBackground(spot: InkSpot, modifier: Modifier = Modifier) {
         }
         drawRect(grain, alpha = 0.22f, blendMode = BlendMode.Softlight)
     }
+}
+
+private val inkEase = CubicBezierEasing(0.42f, 0f, 0.58f, 1f)
+
+/** 0 to 1 in [each] seconds and back in as many again. */
+private fun backAndForth(t: Double, each: Double): Float {
+    val u = (t % (2 * each)) / each
+    return (if (u > 1) 2 - u else u).toFloat()
 }
 
 /** A faint grain, made once: 160 pixels of random white, tiled at half size. */
@@ -181,7 +186,7 @@ private val drawCurve = CubicBezierEasing(0.6f, 0f, 0.2f, 1f)
 /** The mark drawing itself, beam after beam, from start (seconds on the clock of clockSeconds). */
 @Composable
 fun DrawingMark(start: Double, modifier: Modifier = Modifier) {
-    val t by clockSeconds()
+    val t by clockOnce(start, 1.3)
     val e = t - start
     MarkShape((0 until 3).map { i -> drawCurve.transform(((e - 0.15 - i * 0.16) / 0.7).toFloat().coerceIn(0f, 1f)) }, modifier)
 }
@@ -221,8 +226,8 @@ fun Burst(modifier: Modifier = Modifier) {
         val color = Ink.bright.random()
     }
     val parts = remember { List(18) { Part() } }
-    val t by clockSeconds()
     val start = remember { System.nanoTime() / 1e9 }
+    val t by clockOnce(start, 70.0 / 60) // the longest part lives 70 of the iPhone's frames
     Box(modifier) {
         Canvas(Modifier.fillMaxSize().clearAndSetSemantics {}) {
             val frames = (t - start) * 60

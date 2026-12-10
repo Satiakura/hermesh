@@ -41,7 +41,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 // Debug builds name their elements by iOS's accessibility identifiers for uiautomator (e2e/android_test.go).
-                Box(if (BuildConfig.DEBUG) Modifier.semantics { testTagsAsResourceId = true } else Modifier) {
+                Box(if (BuildConfig.TEST_IDS) Modifier.semantics { testTagsAsResourceId = true } else Modifier) {
                     CompositionLocalProvider(LocalModel provides model) {
                         if (BuildConfig.DEBUG && LaunchArgs.has("-HerDemoMarkdown")) io.hermesh.android.session.MarkdownGallery()
                         else RootView()

@@ -226,6 +226,23 @@ class AppModel(demo: DemoService? = null) {
     private val unreachableState = observed(emptyList<Local.Unreachable>()) { _, _ -> sessionsCacheRev++ }
     var unreachable by unreachableState
 
+    /**
+     * A machine's free disk space moves every second or so while anything runs on it: an update that only moves it a
+     * little keeps the machine as it was, so that every page reading the machines does not compose and draw again
+     * (docs/android-performance.md). Shown to a tenth of a gigabyte, and checked before a move with room to spare.
+     */
+    private fun keepUnmoved(before: List<Local.Machine>, after: List<Local.Machine>): List<Local.Machine> {
+        val old = before.associateBy { it.machineId }
+        return after.map { m ->
+            val o = old[m.machineId] ?: return@map m
+            val a = o.status.diskFreeBytes
+            val b = m.status.diskFreeBytes
+            if (a == b || kotlin.math.abs(a - b) >= maxOf(64L shl 20, a / 100)) return@map m
+            val same = m.toBuilder().setStatus(m.status.toBuilder().setDiskFreeBytes(a)).build() == o
+            if (same) o else m
+        }
+    }
+
     var machines by observed(emptyList<Local.Machine>()) { _, now ->
         searchTextCache.clear()
         if (herLater && now.any { it.her.enabled }) herLater = false // she runs now: the choice is over
@@ -1056,8 +1073,9 @@ class AppModel(demo: DemoService? = null) {
             val cmp = localizedCaseInsensitiveCompare(a.machineName, b.machineName)
             if (cmp == 0) a.machineName.compareTo(b.machineName) else cmp
         }
-        if (nextMachines != machines) {
-            machines = nextMachines
+        val keptMachines = keepUnmoved(machines, nextMachines)
+        if (keptMachines != machines) {
+            machines = keptMachines
             reconcileMachineUpdates()
         }
         val activeMachineIDs = machines.map { it.machineId }.toSet()

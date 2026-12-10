@@ -74,10 +74,22 @@ android {
     packaging { jniLibs { useLegacyPackaging = false } }
 
     buildTypes {
+        debug {
+            buildConfigField("boolean", "TEST_IDS", "true")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            buildConfigField("boolean", "TEST_IDS", "false")
+        }
+        // The release build as users run it, for measuring (docs/android-performance.md): R8, no debugging, but
+        // profileable from the shell, signed with the debug key and with test ids, so TestAndroidPerf can drive it.
+        create("benchmark") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+            buildConfigField("boolean", "TEST_IDS", "true")
         }
     }
 }

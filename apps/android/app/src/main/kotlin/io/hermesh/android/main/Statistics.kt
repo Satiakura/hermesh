@@ -35,7 +35,7 @@ import io.hermesh.android.ui.Styled
 import io.hermesh.android.ui.Sym
 import io.hermesh.android.ui.T
 import io.hermesh.android.ui.Type
-import io.hermesh.android.ui.clockSeconds
+import io.hermesh.android.ui.clockWholeSeconds
 import io.hermesh.android.ui.colors
 import io.hermesh.android.ui.inlineMarkdown
 import io.hermesh.android.ui.monospaced
@@ -200,8 +200,8 @@ private fun rowState(s: Session): String? {
 private fun rowTime(model: AppModel, s: Session): String {
     val start = s.turnStartedDate
     if (s.status == SessionStatus.SESSION_STATUS_RUNNING && start != null) {
-        val t by clockSeconds()
-        return timerText(t - start.toEpochMilli() / 1000.0)
+        val t by clockWholeSeconds()
+        return timerText((t - start.toEpochMilli() / 1000).toDouble())
     }
     return listTime(s.updatedDate, model.now)
 }

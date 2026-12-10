@@ -5,12 +5,7 @@ import android.icu.util.Measure
 import android.icu.util.MeasureUnit
 import android.icu.util.ULocale
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -325,16 +320,12 @@ private fun TaskStatusText(bt: BackgroundTask, visible: Boolean, runningPrefix: 
 private fun StopRingButton(taskID: String, stop: () -> Unit) {
     val p = colors
     val still = reduceMotion
-    val turn = if (still) 0f else {
-        val t = rememberInfiniteTransition(label = "stop-ring")
-        val a by t.animateFloat(0f, 360f, infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart), label = "stop-ring-a")
-        a
-    }
+    val t by io.hermesh.android.ui.clockSeconds(running = !still)
     Box(Modifier.size(36.dp).clip(CircleShape).tap(id = "bg-task-stop-$taskID", label = L("Stop"), onClick = stop), contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(26.dp)) {
             val r = size.minDimension / 2
             drawCircle(p.label.copy(alpha = 0.24f), radius = r - 0.8.dp.toPx(), style = Stroke(1.6.dp.toPx()))
-            rotate(turn) {
+            rotate(if (still) 0f else ((t % 2.4) / 2.4 * 360).toFloat()) {
                 val inset = 0.85.dp.toPx()
                 drawArc(
                     p.label.copy(alpha = 0.86f), startAngle = 0f, sweepAngle = 0.28f * 360f, useCenter = false,

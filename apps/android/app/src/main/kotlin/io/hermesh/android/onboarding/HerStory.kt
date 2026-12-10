@@ -62,7 +62,7 @@ private val cards = listOf(
  * reporting back. With animations off the completed state shows at once. Only a picture: TalkBack reads the title above.
  */
 @Composable
-fun HerStory(cardCount: Int, after: Double = 0.25) {
+fun HerStory(cardCount: Int, after: Double = 0.25, running: Boolean = true) {
     val still = reduceMotion()
     var wish by remember { mutableStateOf(false) }
     val states = remember { mutableStateListOf(CardState.HIDDEN, CardState.HIDDEN, CardState.HIDDEN) }
@@ -76,8 +76,9 @@ fun HerStory(cardCount: Int, after: Double = 0.25) {
         }
         reply = false
     }
-    LaunchedEffect(still) {
-        if (still) return@LaunchedEffect
+    LaunchedEffect(still, running) {
+        if (still || !running) return@LaunchedEffect
+        reset()
         delay((after * 1000).toLong())
         while (isActive) {
             reset()

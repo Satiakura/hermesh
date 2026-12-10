@@ -46,7 +46,9 @@ import androidx.compose.foundation.Canvas as ComposeCanvas
 fun HerAvatar(size: Dp, modifier: Modifier = Modifier, busy: Boolean = false, asleep: Boolean = false, greet: Boolean = false) {
     val still = reduceMotion()
     var greetStart by remember { mutableStateOf<Double?>(null) }
-    val t by clockSeconds(!still)
+    // Her hello is drawn at every frame of the display, as iOS draws it; her blink and looking around at 30 frames a
+    // second; her breathing alone, slow and a few pixels deep, at 15.
+    val t by clockSeconds(!still, everyFrame = greetStart != null, slow = !busy, fastWhile = HerCat::blinking)
     LaunchedEffect(greet, asleep) {
         if (greet && !asleep && !still) {
             greetStart = System.nanoTime() / 1e9
@@ -76,6 +78,14 @@ fun HerSmallCat(size: Dp, modifier: Modifier = Modifier) {
 /** The cat, on a 120 grid of which the box 8 16 104 104 shows. */
 object HerCat {
     const val GREET = 1.26
+
+    // Her blink: every 4.8 s, its middle at 0.47 of the way, lasting 0.04 of it (0.19 s).
+    private const val BLINK_EVERY = 4.8
+    private const val BLINK_AT = 0.47
+    private const val BLINK_HALF = 0.02
+
+    /** Whether her eyes are shutting or opening at [t], or about to (a slow clock's step ahead): drawn at the full rate. */
+    fun blinking(t: Double): Boolean = abs((t / BLINK_EVERY) % 1.0 - BLINK_AT) < BLINK_HALF + 0.1 / BLINK_EVERY
 
     private fun c(hex: Long, alpha: Double = 1.0): Int = ((alpha * 255).toInt().coerceIn(0, 255) shl 24) or hex.toInt()
 
@@ -254,8 +264,8 @@ object HerCat {
                     cv.restore()
                 }
             } else {
-                val phase = (t / 4.8) % 1.0
-                val open = if (time != null && abs(phase - 0.47) < 0.02) 0.1 + 0.9 * abs(phase - 0.47) / 0.02 else 1.0
+                val phase = (t / BLINK_EVERY) % 1.0
+                val open = if (time != null && abs(phase - BLINK_AT) < BLINK_HALF) 0.1 + 0.9 * abs(phase - BLINK_AT) / BLINK_HALF else 1.0
                 val lookX = if (busy && time != null) (-2.5 * cos(2 * PI * t / 2.4)).toFloat() else 0f
                 val lookY = if (busy && time != null) -2.5f else 0f
                 for (x in listOf(48.5f, 71.5f)) {
