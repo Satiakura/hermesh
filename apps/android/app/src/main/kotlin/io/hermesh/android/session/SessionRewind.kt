@@ -225,7 +225,7 @@ fun ColumnScope.RewindSessionSheet(target: RewindSheetTarget, dismiss: () -> Uni
             else -> section(
                 "restore", L("Restore"),
                 footer = if (diffLoaded && !diffFailed && filesChanged > 0) {
-                    L("%@ file(s) changed since before this message (+%@ −%@).", filesChanged.toString(), (diffStat?.insertions ?: 0).toString(), (diffStat?.deletions ?: 0).toString())
+                    L("%lld file(s) changed since before this message (+%lld −%lld).", filesChanged, diffStat?.insertions ?: 0, diffStat?.deletions ?: 0)
                 } else null,
             ) {
                 for ((value, title, subtitle) in listOf(

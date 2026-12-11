@@ -73,6 +73,9 @@ class KitTest {
         assertEquals("3 files aren’t shown.", L("%d files aren’t shown.", 3))
         Strings.use(listOf("zh-Hans"))
         assertEquals("a 等 2 项", kitL("%@ (1 of %lld)", "a", 2))
+        // iOS's %u, and Android's own wording (android.json).
+        assertEquals("第 3 轮出错：x", L("Turn %u failed: %@", 3, "x"))
+        assertEquals("512 字节", L("%lld bytes", 512L))
     }
 
     @Test

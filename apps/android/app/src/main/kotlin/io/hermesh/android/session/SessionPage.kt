@@ -248,7 +248,7 @@ private fun SessionPageHost(sessionID: String, isRoot: Boolean, askedTarget: Sec
         val data = L("Data: messages, chat history, images, attachment contents, memory, and tool results, which may include data from connected services.\n\nPurpose: generate replies and perform Her’s tasks, including scheduled tasks on your computer.\n\nNote: Her sends data through your computer to the AI model service configured there, including any custom provider or gateway.")
         Alert(
             L("Share data with third-party AI?"),
-            if (consent.provider != null && consent.model != null) L("Provider: %@\nModel: %@\n\n", consent.provider, consent.model) + data else data,
+            if (consent.provider != null && consent.model != null) L("Provider: %@\nModel: %@\n\nData: messages, chat history, images, attachment contents, memory, and tool results, which may include data from connected services.\n\nPurpose: generate replies and perform Her’s tasks, including scheduled tasks on your computer.\n\nNote: Her sends data through your computer to the AI model service configured there, including any custom provider or gateway.", consent.provider, consent.model) else data,
             dismiss = { st.fresh.aiConsentPrompt = null },
             buttons = listOf(AlertButton(L("Allow AI Sharing")) { consent.allow() }, AlertButton(L("Don’t Allow"), AlertButton.Role.CANCEL)),
         )

@@ -102,7 +102,7 @@ val Local.Machine.hasRemoteDesktop: Boolean
 
 /** A size as Files counts it (decimal units, as ByteCountFormatter's .file). */
 fun byteText(n: Long): String {
-    if (n < 1000) return if (n == 0L) L("Zero KB") else "$n bytes"
+    if (n < 1000) return if (n == 0L) L("Zero KB") else L("%lld bytes", n)
     val units = listOf("KB", "MB", "GB", "TB", "PB")
     var v = n / 1000.0
     var i = 0

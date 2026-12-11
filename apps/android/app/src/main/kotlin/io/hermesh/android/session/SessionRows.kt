@@ -343,7 +343,7 @@ private fun StepItem(item: TranscriptItem, session: Session, previousTurn: Insta
             if (end.isError && isInterruption(f)) {
                 InterruptNote(end.failure)
             } else if (end.isError && !(session.isFailed && sameFailure(session.progress.lastFailure, end.failure))) {
-                FailLine(L("Turn %@ failed: %@", end.turn.toString(), failureTitle(end.failure.kind, end.failure)), end.failure.message)
+                FailLine(L("Turn %u failed: %@", end.turn, failureTitle(end.failure.kind, end.failure)), end.failure.message)
             }
         }
         is TranscriptItem.Error -> {
@@ -902,7 +902,7 @@ fun QuotedInBubble(quotes: List<QuoteDraft>, name: String, wholeAsReply: Boolean
             for (q in if (all) quotes else quotes.take(2)) card(q, 2)
             if (quotes.size > 2 && !all) {
                 T(
-                    L("%@ More Marked", (quotes.size - 2).toString()),
+                    L("%lld More Marked", quotes.size - 2),
                     Modifier.heightIn(min = 28.dp).tap(id = "message-quote-more") { all = true },
                     style = Type.subheadline.semibold.copy(textDecoration = TextDecoration.Underline),
                 )
@@ -1217,7 +1217,7 @@ private fun ReplyChangesFootnote(sessionID: String, checkpoint: Checkpoint) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        T(if (count == 1) L("Changed 1 file") else L("Changed %@ files", count.toString()), style = Type.subheadline, color = p.secondaryLabel)
+        T(if (count == 1) L("Changed 1 file") else L("Changed %lld files", count), style = Type.subheadline, color = p.secondaryLabel)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             T("+$add", style = Type.footnote.monospaced, color = p.green)
             if (del > 0) T("−$del", style = Type.footnote.monospaced, color = p.red)

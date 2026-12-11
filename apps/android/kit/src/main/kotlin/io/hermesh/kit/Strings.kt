@@ -46,6 +46,9 @@ object Strings {
         return "en"
     }
 
+    /** The locale of the language in use, for the system's formatters. */
+    val locale: Locale get() = Locale.forLanguageTag(if (language == "zh-Hans") "zh-CN" else language)
+
     private fun table(bundle: String, lang: String): Map<String, Any> = tables.getOrPut("$bundle/$lang") {
         val text = Strings::class.java.getResourceAsStream("/io/hermesh/strings/$bundle/$lang.json")?.use { it.readBytes().decodeToString() }
             ?: return@getOrPut emptyMap()
@@ -86,7 +89,7 @@ object Strings {
         }
         val normalized = args.map { if (it is Int || it is Long || it is Short || it is Byte) (it as Number).toLong() else it }.toTypedArray()
         return try {
-            String.format(Locale.forLanguageTag(if (language == "zh-Hans") "zh-CN" else language), java, *normalized)
+            String.format(locale, java, *normalized)
         } catch (_: java.util.IllegalFormatException) {
             swift
         }

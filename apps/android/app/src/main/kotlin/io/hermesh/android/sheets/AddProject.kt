@@ -430,7 +430,7 @@ private fun FolderBrowser(
                         {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (l.repo) T(L("A git repository, on %@.", l.branch))
-                                if (l.files > 0) T(L("%lld files aren’t shown.", l.files))
+                                if (l.files > 0) T(L("%d files aren’t shown.", l.files))
                             }
                         }
                     },

@@ -1,5 +1,5 @@
 {
-  "_comment": "Android's wording for iOS strings that name Face ID, the Secure Enclave or Safari, and the English of iOS keys that give it as defaultValue, and the words iOS's own views supply (ContentUnavailableView.search), by the iOS key. The build turns every other “iPhone” into the language's word for phone (kit/build.gradle.kts).",
+  "_comment": "Android's wording for iOS strings that name Face ID, the Secure Enclave or Safari, and the English of iOS keys that give it as defaultValue, and the words iOS's own views and formatters supply (ContentUnavailableView.search, the text menu, ByteCountFormatter), by the iOS key. The build turns every other “iPhone” into the language's word for phone (kit/build.gradle.kts).",
   "Send Request with Face ID": {
     "en": "Verify and Send Request",
     "zh-Hans": "验证身份并发送请求",
@@ -156,5 +156,41 @@
     "ja": "スペルを確認するか、新しい検索を試してください。",
     "ko": "철자를 확인하거나 새로운 검색을 시도하십시오.",
     "de": "Überprüfe die Schreibweise oder versuche eine neue Suche."
+  },
+  "Relayed, though %@ looks to be on this network. To connect directly, allow Local Network for hermeshd on %@.": {
+    "zh-Hans": "正在中转，但 %1$@ 看起来和这部手机在同一网络。要直连，请在 %2$@ 上允许 hermeshd 访问「本地网络」。",
+    "ja": "リレー経由で接続中ですが、%1$@は同じネットワーク上にあるようです。直接接続するには、%2$@でhermeshdの「ローカルネットワーク」を許可してください。",
+    "ko": "릴레이로 연결되어 있지만 %1$@ 환경이 같은 네트워크에 있는 것으로 보입니다. 직접 연결하려면 %2$@에서 hermeshd의 ‘로컬 네트워크’ 접근을 허용하세요.",
+    "de": "Über Relay verbunden, obwohl %1$@ im selben Netzwerk zu sein scheint. Erlaube für eine Direktverbindung „Lokales Netzwerk“ für hermeshd auf %2$@."
+  },
+  "Select All": {
+    "zh-Hans": "全选",
+    "ja": "すべてを選択",
+    "ko": "모두 선택",
+    "de": "Alles auswählen"
+  },
+  "Selected": {
+    "zh-Hans": "已选择",
+    "ja": "選択済み",
+    "ko": "선택됨",
+    "de": "Ausgewählt"
+  },
+  "Return": {
+    "zh-Hans": "回车",
+    "ja": "改行",
+    "ko": "엔터",
+    "de": "Eingabetaste"
+  },
+  "Zero KB": {
+    "zh-Hans": "0 KB",
+    "ja": "0 KB",
+    "ko": "0KB",
+    "de": "0 KB"
+  },
+  "%lld bytes": {
+    "zh-Hans": "%lld 字节",
+    "ja": "%lld バイト",
+    "ko": "%lld바이트",
+    "de": "%lld Byte"
   }
 }

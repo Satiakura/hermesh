@@ -1,5 +1,8 @@
 package io.hermesh.android.her
 
+import android.icu.text.MeasureFormat
+import android.icu.util.Measure
+import android.icu.util.MeasureUnit
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -109,6 +112,7 @@ import io.hermesh.her.herPick
 import io.hermesh.her.herReachable
 import io.hermesh.her.herSteps
 import io.hermesh.kit.L
+import io.hermesh.kit.Strings
 import io.hermesh.sessions.agoText
 import io.hermesh.sessions.shortTime
 import io.hermesh.sessions.tokensText
@@ -156,28 +160,40 @@ private fun stand(t: HerProgressTask): Stand = when (t) {
     is HerProgressTask.Agent -> Stand.of(herAgentState(t.launch))
 }
 
-/** "13m 7s": a time in its two largest units. */
+/** "13m 7s": a time in its two largest units (iOS: Duration's units, narrow). */
 private fun tookText(ms: Double): String {
     val s = maxOf(1L, Math.round(ms / 1000))
     val h = s / 3600
     val m = s / 60 % 60
     val sec = s % 60
-    return when {
-        h > 0 -> if (m > 0) L("%lldh %lldm", h, m) else L("%lldh", h)
-        m > 0 -> if (sec > 0) L("%lldm %llds", m, sec) else L("%lldm", m)
-        else -> L("%llds", sec)
-    }
+    return units(
+        MeasureFormat.FormatWidth.NARROW,
+        when {
+            h > 0 -> listOf(h to MeasureUnit.HOUR, m to MeasureUnit.MINUTE)
+            m > 0 -> listOf(m to MeasureUnit.MINUTE, sec to MeasureUnit.SECOND)
+            else -> listOf(sec to MeasureUnit.SECOND)
+        },
+    )
 }
 
-/** "21 min": how long something has been at work, in its largest unit. */
+/** "21 min": how long something has been at work, in its largest unit (iOS: Duration's units, abbreviated). */
 private fun workedText(ms: Double): String {
     val s = maxOf(1L, (ms / 1000).toLong())
-    return when {
-        s >= 3600 -> L("%lld hr", s / 3600)
-        s >= 60 -> L("%lld min", s / 60)
-        else -> L("%lld sec", s)
-    }
+    return units(
+        MeasureFormat.FormatWidth.SHORT,
+        listOf(
+            when {
+                s >= 3600 -> s / 3600 to MeasureUnit.HOUR
+                s >= 60 -> s / 60 to MeasureUnit.MINUTE
+                else -> s to MeasureUnit.SECOND
+            },
+        ),
+    )
 }
+
+/** The amounts that aren't zero, in the app's language. */
+private fun units(width: MeasureFormat.FormatWidth, parts: List<Pair<Long, MeasureUnit>>): String =
+    MeasureFormat.getInstance(Strings.locale, width).formatMeasures(*parts.filter { it.first > 0 }.map { Measure(it.first, it.second) }.toTypedArray())
 
 private fun whenText(ts: Double, now: Instant): String = shortTime(Instant.ofEpochMilli(ts.toLong()), now)
 

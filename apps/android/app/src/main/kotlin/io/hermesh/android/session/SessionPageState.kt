@@ -541,19 +541,19 @@ class SessionPageState(val model: AppModel, val sessionID: String, val isRoot: B
                 if (s.activeBackgroundCount <= 0 && awaited.isEmpty()) return null
                 val count = maxOf(s.activeBackgroundCount, awaited.size)
                 val since = awaited.firstOrNull()?.let { dateOf(it.startedAt, it.hasStartedAt()) }
-                SessionWorkStatus(L("This reply finished; waiting for %@ background task(s) to report back…", count.toString()), since = since)
+                SessionWorkStatus(L("This reply finished; waiting for %lld background task(s) to report back…", count), since = since)
             }
             else -> null
         }
     }
 
     private fun retryStatus(r: TransientRetryInfo): String {
-        val a = r.attempt?.toString()
+        val a = r.attempt
         return when (r.kind) {
-            TransientRetryKind.Network -> if (a != null) L("Connection interrupted, retrying (attempt %@)…", a) else L("Connection interrupted, retrying…")
-            TransientRetryKind.RateLimit -> if (a != null) L("Rate limited, retrying (attempt %@)…", a) else L("Rate limited, retrying…")
-            TransientRetryKind.Server -> if (a != null) L("Service busy, retrying (attempt %@)…", a) else L("Service busy, retrying…")
-            TransientRetryKind.Generic -> if (a != null) L("Request interrupted, retrying (attempt %@)…", a) else L("Request interrupted, retrying…")
+            TransientRetryKind.Network -> if (a != null) L("Connection interrupted, retrying (attempt %lld)…", a) else L("Connection interrupted, retrying…")
+            TransientRetryKind.RateLimit -> if (a != null) L("Rate limited, retrying (attempt %lld)…", a) else L("Rate limited, retrying…")
+            TransientRetryKind.Server -> if (a != null) L("Service busy, retrying (attempt %lld)…", a) else L("Service busy, retrying…")
+            TransientRetryKind.Generic -> if (a != null) L("Request interrupted, retrying (attempt %lld)…", a) else L("Request interrupted, retrying…")
         }
     }
 
@@ -689,7 +689,7 @@ class SessionPageState(val model: AppModel, val sessionID: String, val isRoot: B
         if (sid.isEmpty() || currentSession?.status == SessionStatus.SESSION_STATUS_ARCHIVED) return
         val clean = io.hermesh.sessions.stripTerminalEscapes(output).trim()
         val capped = if (clean.length > 12_000) "${clean.take(6_000)}\n...[truncated]...\n${clean.takeLast(6_000)}" else clean
-        val header = if (stopped) L("Command stopped manually; output so far:") else L("Command result (exit code %@):", exitCode.toString())
+        val header = if (stopped) L("Command stopped manually; output so far:") else L("Command result (exit code %lld):", exitCode)
         val body = if (capped.isEmpty()) "$header\n```bash\n$command\n```\n${L("(no output)")}" else "$header\n```bash\n$command\n```\n```text\n$capped\n```"
         spoken += 1
         val r = DispatchMessageRequest.newBuilder().setCommandId(UUID.randomUUID().toString()).setSessionId(sid).setText(body)
