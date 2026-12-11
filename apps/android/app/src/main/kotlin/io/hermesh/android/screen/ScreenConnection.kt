@@ -239,13 +239,14 @@ class ScreenConnection {
 /** The bearer token must only be written to the core running in this process. */
 internal fun dialScreenSocket(name: String): LocalSocket {
     val socket = LocalSocket()
+    var authenticated = false
     try {
         socket.connect(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
         val peer = socket.peerCredentials
         check(peer.pid == Process.myPid() && peer.uid == Process.myUid())
+        authenticated = true
         return socket
-    } catch (e: Exception) {
-        socket.close()
-        throw e
+    } finally {
+        if (!authenticated) socket.close()
     }
 }

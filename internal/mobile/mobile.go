@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -49,11 +48,7 @@ func Start(dataDir string, log *slog.Logger) (*Core, error) {
 	}
 	b := make([]byte, 32)
 	rand.Read(b)
-	network, address := "tcp", "127.0.0.1:0"
-	if runtime.GOOS == "android" {
-		network, address = "unix", "@hermesh-screen-"+rand.Text()
-	}
-	ln, err := net.Listen(network, address)
+	ln, err := listenLocal()
 	if err != nil {
 		return nil, err
 	}
