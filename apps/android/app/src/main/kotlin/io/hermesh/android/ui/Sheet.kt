@@ -104,8 +104,11 @@ fun BoxScope.Sheet(
     val onDismiss by rememberUpdatedState(dismiss)
     LaunchedEffect(shown) {
         if (shown) {
+            val probe = MotionProbe("sheet", 1f, 0f)
             present = true
-            offset.animateTo(0f, tween(380, easing = Ink.ease))
+            afterFirstDraw()
+            offset.animateTo(0f, tween(380, easing = Ink.ease)) { probe.frame(value) }
+            probe.done()
         } else if (present) {
             offset.animateTo(1f, tween(260))
             present = false

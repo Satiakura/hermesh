@@ -94,13 +94,19 @@ fun <K : Any> NavStack(entries: List<K>, pop: () -> Unit, modifier: Modifier = M
                 popping = false
             }
             entries.size > old.size && entries.subList(0, old.size) == old -> {
+                val probe = MotionProbe("push", 1f, 0f)
                 shown = entries
                 offset.snapTo(1f)
-                offset.animateTo(0f, push())
+                afterFirstDraw()
+                offset.animateTo(0f, push()) { probe.frame(value) }
+                probe.done()
             }
             entries.size < old.size && old.subList(0, entries.size) == entries -> {
+                val probe = MotionProbe("pop", 0f, 1f)
                 popping = true
-                offset.animateTo(1f, push())
+                afterFirstDraw()
+                offset.animateTo(1f, push()) { probe.frame(value) }
+                probe.done()
                 shown = entries
                 offset.snapTo(0f)
                 popping = false

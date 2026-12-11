@@ -72,6 +72,10 @@ func TestAndroidPerf(t *testing.T) {
 		}
 	})
 
+	t.Run("opening Settings, a page in it and a menu keeps every frame of the move", func(t *testing.T) {
+		checkMoves(t, d.moves(t, 5), note)
+	})
+
 	t.Run("Her, idle, is drawn at most 16 times a second", func(t *testing.T) {
 		d.tap(t, byID("menu"))
 		d.tap(t, byID("her-place"))
@@ -279,4 +283,78 @@ func (d androidEmulator) scroll(t *testing.T, swipes int) frameTimes {
 		}
 	}
 	return r
+}
+
+var motionLine = regexp.MustCompile(`HermeshMotion: (\S+) waited=(\d+) frames=(\d+) longest=(\d+) at=(\d+) step=([\d.]+)`)
+
+// motion is one move the app timed (MotionProbe in apps/android/.../ui/Motion.kt): how long it waited to start, the
+// longest time between two of its frames, and its largest step in one frame, as a share of the way.
+type motion struct {
+	waited, longest int
+	step            float64
+}
+
+// moves opens the account menu, Settings from it, a page in Settings and back, and closes Settings, times times, each
+// the first time since the app started (as it is after a phone has put it away: the slowest), and returns the moves
+// the app timed, by name: menu, sheet, push and pop.
+func (d androidEmulator) moves(t *testing.T, times int) map[string][]motion {
+	t.Helper()
+	d.adb("logcat", "-c")
+	for range times {
+		d.coldStart(t)
+		d.tap(t, byID("menu"))
+		time.Sleep(time.Second) // the side menu is drawn under the page: it is in place once the page has moved aside
+		d.tap(t, byID("account"))
+		d.tap(t, byExactText("Settings")) // the menu's own window has no ids
+		time.Sleep(1500 * time.Millisecond)
+		d.tap(t, byID("account-card"))
+		time.Sleep(1200 * time.Millisecond)
+		d.tap(t, byID("back"))
+		time.Sleep(time.Second)
+		d.tap(t, byID("close"))
+		d.gone(t, 10*time.Second, "Settings", byID("account-card"))
+	}
+	// Back as it was: the side menu put away.
+	if _, ok := d.find(byID("menu")); !ok {
+		d.tap(t, byID("drawer-dim"))
+		d.wait(t, 10*time.Second, "the page", byID("menu"))
+	}
+	got := map[string][]motion{}
+	for _, l := range strings.Split(d.adb("logcat", "-d", "-s", "HermeshMotion:I"), "\n") {
+		if m := motionLine.FindStringSubmatch(l); m != nil {
+			waited, _ := strconv.Atoi(m[2])
+			longest, _ := strconv.Atoi(m[4])
+			step, _ := strconv.ParseFloat(m[6], 64)
+			got[m[1]] = append(got[m[1]], motion{waited, longest, step})
+		}
+	}
+	return got
+}
+
+// checkMoves holds each move to the standard in docs/android-performance.md: no more than one frame missed between
+// two of its frames (34 ms), and no step of more than a quarter of the way, in the median of its times.
+func checkMoves(t *testing.T, got map[string][]motion, note func(string, ...any)) {
+	t.Helper()
+	for _, name := range []string{"menu", "sheet", "push", "pop"} {
+		ms := got[name]
+		if len(ms) == 0 {
+			t.Errorf("no %s move was timed", name)
+			continue
+		}
+		med := func(f func(motion) float64) float64 {
+			v := make([]float64, len(ms))
+			for i, m := range ms {
+				v[i] = f(m)
+			}
+			sort.Float64s(v)
+			return v[len(v)/2]
+		}
+		waited := med(func(m motion) float64 { return float64(m.waited) })
+		longest := med(func(m motion) float64 { return float64(m.longest) })
+		step := med(func(m motion) float64 { return m.step })
+		note("%s: starts after %.0f ms, longest between frames %.0f ms, largest step %.2f of the way (medians of %d)", name, waited, longest, step, len(ms))
+		if longest > 34 || step > 0.25 {
+			t.Errorf("%s: %.0f ms between two of its frames, a step of %.2f of the way: over 34 ms or 0.25 (%+v)", name, longest, step, ms)
+		}
+	}
 }

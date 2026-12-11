@@ -193,7 +193,12 @@ private fun MenuPopup(items: List<MenuItem>, anchor: Rect, dismiss: () -> Unit, 
     var stack by remember { mutableStateOf(listOf<MenuItem.Sub>()) }
     val shown = stack.lastOrNull()?.items ?: items
     val grow = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { grow.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 700f)) }
+    LaunchedEffect(Unit) {
+        val probe = MotionProbe("menu", 0f, 1f)
+        afterFirstDraw()
+        grow.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 700f)) { probe.frame(value) }
+        probe.done()
+    }
     val density = LocalDensity.current
     val margin = with(density) { 12.dp.roundToPx() }
     val gap = with(density) { 8.dp.roundToPx() }

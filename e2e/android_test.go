@@ -70,6 +70,11 @@ func TestAndroid(t *testing.T) {
 		t.FailNow()
 	}
 
+	// The debug build is two to three times slower than the release build: it stands in for a slower phone.
+	t.Run("on a slower build, opening Settings, a page in it and a menu keeps every frame of the move", func(t *testing.T) {
+		checkMoves(t, d.moves(t, 5), t.Logf)
+	})
+
 	streamed := "这是一段慢慢写出来的回复，写完以后还要等一会儿，这一轮才结束。"
 	t.Run("a streamed reply is whole across Wi-Fi and cellular switches", func(t *testing.T) {
 		controlCall(t, control, "POST", "start?title="+url.QueryEscape("慢慢写"), nil)
